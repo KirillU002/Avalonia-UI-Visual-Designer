@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using System.Xml;
+using System.Xml.Linq;
 
 namespace FormDesigner.DesignerSystem.AxamlRoundTrip;
 
@@ -29,6 +30,7 @@ public sealed partial class AxamlPatchWriter
         try
         {
             var models=document.Controls.ToDictionary(c=>c.Id,StringComparer.Ordinal);
+            var namespacePlan = new AxamlInsertionNamespaces(source);
             var entries=source.RemovedSources.ToDictionary(p=>p.Key,p=>new SourceEntry(p.Value.Text,p.Value.Reference,p.Value.References),StringComparer.Ordinal);
             foreach(var r in source.SourceMap.Controls)entries[r.ControlId]=new(source.OriginalText,r,source.SourceMap.ByControlId);
             var children=models.Values.ToLookup(c=>c.ParentId??"");
@@ -82,10 +84,14 @@ public sealed partial class AxamlPatchWriter
                     if(AxamlStructuralPolicy.IsCollection(element.LocalName))
                     {
                         if(!cap.CanEditCollection)throw new InvalidOperationException("Source коллекция управляется выражением или имеет неподдерживаемую структуру.");
-                        var itemType=element.LocalName+"Item";
+                        var itemType=AxamlStructuralPolicy.CollectionItemType(element.LocalName);
                         if(desired.Any(id=>(entries.TryGetValue(id,out var item)?item.Reference.Element.LocalName:source.PendingTypes.GetValueOrDefault(id)??models[id].Type)!=itemType))
                             throw new InvalidOperationException("Source коллекция принимает только "+itemType+".");
                     }
+                    else if (desired.Except(original.Select(r => r.ControlId)).Any(id =>
+                        AxamlStructuralPolicy.IsCollectionChild(entries.TryGetValue(id, out var item) ? item.Reference.Element.LocalName
+                            : source.PendingTypes.GetValueOrDefault(id) ?? models[id].Type)))
+                        throw new InvalidOperationException("Элемент коллекции требует подходящий ItemsControl.");
                     var extraction=desired.SequenceEqual(original.Where(r=>desired.Contains(r.ControlId)).Select(r=>r.ControlId));
                     if(AxamlStructuralPolicy.IsSingleChildHost(element.LocalName) && desired.Length > 1 && !extraction)
                         throw new InvalidOperationException(element.LocalName + " принимает только один Child или Content.");
@@ -100,7 +106,7 @@ public sealed partial class AxamlPatchWriter
                     if(i<desired.Length&&old.ControlId==desired[i])edits.AddRange(Plan(desired[i],entries[desired[i]],old.Element));
                     else
                     {
-                        var fragment=i<desired.Length?Render(desired[i],element,AxamlSyntaxDocument.GetLineIndent(text,old.Element.ElementSpan.Start)):new Fragment("",new());
+                        var fragment=i<desired.Length?Render(desired[i],element,host,AxamlSyntaxDocument.GetLineIndent(text,old.Element.ElementSpan.Start)):new Fragment("",new());
                         edits.Add(new(old.Element.ElementSpan.Start,old.Element.ElementSpan.Length,fragment));
                     }
                 }
@@ -111,7 +117,7 @@ public sealed partial class AxamlPatchWriter
                     var value=new StringBuilder();var anchors=new Dictionary<string,int>();
                     foreach(var id in desired.Skip(original.Length))
                     {
-                        var f=Render(id,element,childIndent);value.Append(nl).Append(childIndent);
+                        var f=Render(id,element,host,childIndent);value.Append(nl).Append(childIndent);
                         foreach(var a in f.Starts)anchors[a.Key]=value.Length+a.Value;
                         value.Append(f.Text);
                     }
@@ -130,33 +136,38 @@ public sealed partial class AxamlPatchWriter
                 }
                 return edits;
             }
-            Fragment Render(string id,AxamlElementSyntax destination,string targetIndent)
+            Fragment Render(string id,AxamlElementSyntax destination,AxamlElementSyntax host,string targetIndent)
             {
                 if(!visited.Add(id))throw new InvalidOperationException("Повторная структурная ссылка.");
                 if(entries.TryGetValue(id,out var entry))
                 {
                     var moved=(models[id].ParentId??"")!=(entry.Reference.ParentId??"");
-                    if(moved&&!AxamlStructuralPolicy.CompatibleNamespaceScope(entry.Reference.Element,destination))throw new InvalidOperationException("Namespace scope изменяется при переносе.");
-                    var span=entry.Reference.Element.ElementSpan;var planned=Plan(id,entry,entry.Reference.Element);
-                    return ApplyFragment(Raw(entry,span),span.Start,planned);
+                    var span=entry.Reference.Element.ElementSpan;
+                    var archived = Raw(entry,span);
+                    var restoring = !source.SourceMap.ByControlId.ContainsKey(id);
+                    if (restoring) namespacePlan.RestoreMissing(entry.Reference.Element, host, archived.Text);
+                    if((moved || restoring) && !AxamlStructuralPolicy.CompatibleNamespaceScope(
+                        entry.Reference.Element,host,namespacePlan.Added))throw new InvalidOperationException("Namespace scope изменяется при переносе.");
+                    return ApplyFragment(archived,span.Start,Plan(id,entry,entry.Reference.Element));
                 }
                 var file=models[id];var type=source.PendingTypes.GetValueOrDefault(id)??file.Type;
                 var project = type.StartsWith("project-ui:", StringComparison.Ordinal)
                     ? source.Recognition.ProjectControls.FirstOrDefault(c => c.Id == type && c.CanInsert) : null;
-                if(project == null && !AxamlStructuralPolicy.CanCreate(type))throw new InvalidOperationException("Тип не поддерживает безопасную вставку: "+type);
-                var raw=project != null ? CreateProjectFragment(source.Recognition, project.Identity, destination)
+                if(project == null && !AxamlStructuralPolicy.CanCreate(type, source.Recognition))throw new InvalidOperationException("Тип не поддерживает безопасную вставку: "+type);
+                var raw=project != null ? CreateProjectFragment(source.Recognition, project.Identity, host, namespacePlan)
                     : factory?.Invoke(file,type)??CreateFragment(file,source.Syntax.NewLine,"",source.Syntax.IndentUnit,true);
-                var scope=AxamlStructuralPolicy.Namespaces(destination);
+                var scope=AxamlStructuralPolicy.Namespaces(host);
+                foreach (var addition in namespacePlan.Added) scope.TryAdd(addition.Key, addition.Value);
                 // Only new descriptor output is adapted; imported XML is never serialized.
                 var wrapper="<Window xmlns=\"https://github.com/avaloniaui\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\""
                     + (project == null ? "" : string.Concat(scope.Where(p => p.Key.StartsWith("xmlns:", StringComparison.Ordinal) && p.Key != "xmlns:x")
                         .Select(p => " " + p.Key + "=\"" + System.Security.SecurityElement.Escape(p.Value) + "\""))) + ">";
                 var parsed=AxamlSyntaxDocument.Parse(wrapper+raw+"</Window>");var node=parsed.Root.Children.Single();
-                var generated=new List<StructuralEdit>();AppendPlacement(generated,node,file,destination,rawOffset:wrapper.Length);
-                var namespaceText="";
-                if(!scope.TryGetValue("xmlns",out var ns)||ns!="https://github.com/avaloniaui")namespaceText+=" xmlns=\"https://github.com/avaloniaui\"";
-                if(project == null && (!scope.TryGetValue("xmlns:x",out var x)||x!="http://schemas.microsoft.com/winfx/2006/xaml"))namespaceText+=" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\"";
-                if(namespaceText.Length>0)generated.Add(new(node.OpeningTagSpan.Start+1+node.Name.Length-wrapper.Length,0,new(namespaceText,new())));
+                var frameworkPrefix = scope.GetValueOrDefault("xmlns") == AxamlTypeRecognition.FrameworkUri ? ""
+                    : namespacePlan.PrefixFor(host, "ava", AxamlTypeRecognition.FrameworkUri) + ":";
+                var generated=new List<StructuralEdit>();
+                AppendPlacement(generated,node,file,destination,rawOffset:wrapper.Length,layoutPrefix:frameworkPrefix);
+                AppendGeneratedNameEdits(node, host, namespacePlan, frameworkPrefix, wrapper.Length, generated);
                 var fragment=ApplyFragment(new(raw,new(){{id,raw.IndexOf('<')}}),0,generated);
                 var lines=fragment.Text.Replace("\r\n","\n",StringComparison.Ordinal).Split('\n');
                 var indentation=lines.Skip(1).Select(l=>l.TakeWhile(c=>c==' ').Count()).Where(n=>n>0).DefaultIfEmpty(4).Min();
@@ -169,7 +180,11 @@ public sealed partial class AxamlPatchWriter
             var root=source.SourceMap.CanvasElement??source.Syntax.Root;
             // The Window content root cannot be duplicated/reparented. Descend through its original slots.
             var styleEdits = AxamlStyleValues.Edits(source,document).Select(e => new StructuralEdit(e.Start,e.Length,new(e.NewText,new())));
-            var edits=Plan("",null,root).Concat(styleEdits).GroupBy(e=>e.Start).Select(group=>
+            var edits=Plan("",null,root).Concat(styleEdits).ToList();
+            if (namespacePlan.Added.Count > 0)
+                edits.Add(new(source.Syntax.Root.OpeningTagSpan.Start + source.Syntax.Root.Name.Length + 1, 0,
+                    new(namespacePlan.DeclarationText, new())));
+            edits=edits.GroupBy(e=>e.Start).Select(group=>
             {
                 var same=group.OrderBy(e=>e.Length).ToArray();
                 if(same.Length==1)return same[0];
@@ -185,28 +200,107 @@ public sealed partial class AxamlPatchWriter
             DesignerDocumentFormat.Validate(result.Text,DesignerDocumentKind.AxamlRoundTrip,nameof(CreateStructuralPatch));
             var parsed=AxamlSyntaxDocument.Parse(result.Text);
             var applied=AxamlPatchResult.Success(result.Text,edits.OrderByDescending(e=>e.Start).Select(e=>new AxamlTextEdit(e.Start,e.Length,e.Value.Text)).ToArray(),Array.Empty<AxamlRoundTripDiagnostic>());
-            applied.ControlElementStarts=result.Starts;applied.ParsedSyntax=parsed;return applied;
+            applied.ControlElementStarts=result.Starts;applied.ParsedSyntax=parsed;
+            return FinalizeInsertionNamespaces(source, namespacePlan, applied, full, edits);
         }
         catch(Exception error)when(error is InvalidOperationException or ArgumentException or FormatException or XmlException or AxamlSyntaxException)
         {return AxamlPatchResult.Unsafe(source.OriginalText,new[]{new AxamlRoundTripDiagnostic("AXAML_STRUCTURE_BLOCKED",AxamlDiagnosticSeverity.Warning,error.Message)});}
     }
 
-    private static string CreateProjectFragment(AxamlTypeRecognition recognition, AxamlTypeIdentity identity, AxamlElementSyntax destination)
+    private static void AppendGeneratedNameEdits(AxamlElementSyntax node, AxamlElementSyntax host,
+        AxamlInsertionNamespaces plan, string frameworkPrefix, int offset, List<StructuralEdit> edits)
+    {
+        string? directive = null;
+        foreach (var item in AxamlImportStructureReport.Descendants(node))
+        {
+            var prefix = item.Name.StartsWith("x:", StringComparison.Ordinal)
+                ? (directive ??= plan.PrefixFor(host, "x", AxamlInsertionNamespaces.XamlUri)) + ":"
+                : item.Name.Contains(':') ? null : frameworkPrefix;
+            if (!string.IsNullOrEmpty(prefix))
+            {
+                var name = prefix + AxamlSyntaxDocument.GetLocalName(item.Name);
+                Add(item.OpeningTagSpan.Start + 1, item.Name.Length, name);
+                if (!item.IsSelfClosing) Add(item.EndTagSpan.Start + 2, item.Name.Length, name);
+            }
+            foreach (var attribute in item.Attributes)
+            {
+                if (attribute.Name.StartsWith("x:", StringComparison.Ordinal))
+                    Add(attribute.FullSpan.Start, 2, (directive ??= plan.PrefixFor(host, "x", AxamlInsertionNamespaces.XamlUri)) + ":");
+                else if (frameworkPrefix.Length != 0 && attribute.Name.Contains('.') && !attribute.Name.Contains(':')
+                    && !edits.Any(edit => edit.Start == attribute.FullSpan.Start - offset && edit.Length > 0))
+                    Add(attribute.FullSpan.Start, 0, frameworkPrefix);
+            }
+        }
+        void Add(int start, int length, string value) => edits.Add(new(start - offset, length, new(value, new())));
+    }
+
+    private static AxamlPatchResult FinalizeInsertionNamespaces(AxamlRoundTripDocument source, AxamlInsertionNamespaces plan,
+        AxamlPatchResult patch, Fragment original, List<StructuralEdit> edits)
+    {
+        if (source.GeneratedNamespaces.Count != 0)
+        {
+            var unused = plan.RemoveUnused(patch.ParsedSyntax!).ToArray();
+            if (unused.Length != 0)
+            {
+                edits.AddRange(unused.Select(edit => new StructuralEdit(edit.Start, edit.Length, new(edit.NewText, new()))));
+                patch = FromEdits(edits);
+            }
+        }
+
+        if (source.InsertionUndo is { } history && source.SourceMap.Controls.Count > patch.ControlElementStarts.Count
+            && XNode.DeepEquals(ParseForComparison(patch.PatchedText),
+                ParseForComparison(ApplyEdits(source.OriginalText, history.Edits))))
+        {
+            patch = FromEdits(history.Edits.Select(edit => new StructuralEdit(edit.Start, edit.Length, new(edit.NewText, new()))));
+            patch.InsertionUndo = history.Previous;
+        }
+        else if (source.SourceMap.Controls.Count < patch.ControlElementStarts.Count &&
+            patch.Edits.All(edit => edit.Length == 0 || edit.Length == 2 &&
+                source.OriginalText.AsSpan(edit.Start, 2).SequenceEqual("/>") && edit.NewText.StartsWith('>')))
+        {
+            var inverse = new List<AxamlTextEdit>();
+            var shift = 0;
+            foreach (var edit in patch.Edits.OrderBy(edit => edit.Start))
+            {
+                inverse.Add(new(edit.Start + shift, edit.NewText.Length, source.OriginalText.Substring(edit.Start, edit.Length)));
+                shift += edit.NewText.Length - edit.Length;
+            }
+            patch.InsertionUndo = new(inverse, source.InsertionUndo);
+        }
+        patch.GeneratedNamespaces = plan.Added;
+        return patch;
+
+        static XDocument ParseForComparison(string text)
+        {
+            var document = XDocument.Parse(text);
+            foreach (var element in document.Descendants())
+                if (!element.IsEmpty && !element.Nodes().Any()) element.RemoveNodes();
+            return document;
+        }
+
+        AxamlPatchResult FromEdits(IEnumerable<StructuralEdit> changes)
+        {
+            var ordered = changes.OrderByDescending(edit => edit.Start).ToArray();
+            var result = ApplyFragment(original, 0, ordered);
+            var rebuilt = AxamlPatchResult.Success(result.Text, ordered.Select(edit =>
+                new AxamlTextEdit(edit.Start, edit.Length, edit.Value.Text)).ToArray(), Array.Empty<AxamlRoundTripDiagnostic>());
+            rebuilt.ParsedSyntax = AxamlSyntaxDocument.Parse(result.Text);
+            rebuilt.ControlElementStarts = result.Starts;
+            return rebuilt;
+        }
+    }
+
+    private static string CreateProjectFragment(AxamlTypeRecognition recognition, AxamlTypeIdentity identity,
+        AxamlElementSyntax destination, AxamlInsertionNamespaces namespaces)
     {
         XmlConvert.VerifyNCName(identity.Name);
-        var scope = AxamlStructuralPolicy.Namespaces(destination);
-        var existing = scope.FirstOrDefault(pair => pair.Key.StartsWith("xmlns:", StringComparison.Ordinal)
-            && pair.Key != "xmlns:x" && recognition.Resolve(pair.Value, identity.Name) == identity).Key;
-        if (existing != null)
-            return "<" + existing["xmlns:".Length..] + ":" + identity.Name + "/>";
-
         var uri = "clr-namespace:" + identity.Namespace + ";assembly=" + identity.AssemblyName;
         if (recognition.Resolve(uri, identity.Name) != identity)
             throw new InvalidOperationException("CLR-имя компонента неоднозначно.");
-        var prefix = "project";
-        for (var suffix = 2; scope.ContainsKey("xmlns:" + prefix); suffix++) prefix = "project" + suffix;
-        return "<" + prefix + ":" + identity.Name + " xmlns:" + prefix + "=\"" + System.Security.SecurityElement.Escape(uri) + "\"/>";
+        var prefix = namespaces.PrefixFor(destination, "project", uri, value => recognition.Resolve(value, identity.Name) == identity);
+        return "<" + prefix + ":" + identity.Name + "/>";
     }
+
     private static Fragment ApplyFragment(Fragment original,int offset,IEnumerable<StructuralEdit> changes)
     {
         var edits=changes.OrderBy(e=>e.Start).ThenBy(e=>e.Length).ToArray();var output=new StringBuilder();var anchors=new Dictionary<string,int>();var cursor=0;
@@ -220,7 +314,7 @@ public sealed partial class AxamlPatchWriter
         }
         Copy(original.Text.Length);return new(output.ToString(),anchors);
     }
-    private static void AppendPlacement(List<StructuralEdit> edits,AxamlElementSyntax element,DesignerControlFileModel model,AxamlElementSyntax? parent,int rawOffset=0)
+    private static void AppendPlacement(List<StructuralEdit> edits,AxamlElementSyntax element,DesignerControlFileModel model,AxamlElementSyntax? parent,int rawOffset=0,string layoutPrefix="")
     {
         if(parent is null)throw new InvalidOperationException("Нет поддерживаемого source parent.");
         var namespaces=AxamlStructuralPolicy.Namespaces(element);
@@ -239,9 +333,9 @@ public sealed partial class AxamlPatchWriter
             if(a.Value.TrimStart().StartsWith('{'))throw new InvalidOperationException("Attached layout expression нельзя удалять при переносе.");
             edits.Add(new(a.FullSpan.Start-rawOffset,a.FullSpan.Length,new("",new())));
         }
-        var values=type=="Canvas"?" Canvas.Left=\""+Num(model.X)+"\" Canvas.Top=\""+Num(model.Y)+"\""
-            :type=="Grid"?$" Grid.Row=\"{model.GridRow}\" Grid.Column=\"{model.GridColumn}\" Grid.RowSpan=\"{model.GridRowSpan}\" Grid.ColumnSpan=\"{model.GridColumnSpan}\""
-            :type=="DockPanel"?" DockPanel.Dock=\""+LayoutPlacementProperties.GetDock(ToRuntimeModel(model))+"\"":"";
+        var values=type=="Canvas"?$" {layoutPrefix}Canvas.Left=\"{Num(model.X)}\" {layoutPrefix}Canvas.Top=\"{Num(model.Y)}\""
+            :type=="Grid"?$" {layoutPrefix}Grid.Row=\"{model.GridRow}\" {layoutPrefix}Grid.Column=\"{model.GridColumn}\" {layoutPrefix}Grid.RowSpan=\"{model.GridRowSpan}\" {layoutPrefix}Grid.ColumnSpan=\"{model.GridColumnSpan}\""
+            :type=="DockPanel"?$" {layoutPrefix}DockPanel.Dock=\"{LayoutPlacementProperties.GetDock(ToRuntimeModel(model))}\"":"";
         if(values.Length>0)edits.Add(new(element.OpeningTagSpan.End-(element.IsSelfClosing?2:1)-rawOffset,0,new(values,new())));
     }
 }

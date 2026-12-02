@@ -57,6 +57,7 @@ internal static partial class Program
         if (args.Length == 3 && args[0] == "--phase7b-checks") return RunProjectControlChecks(args[1], args[2]);
         if (args.Length == 3 && args[0] == "--phase7c-checks") return RunNativePreviewChecks(args[1], args[2]);
         if (args.Length == 3 && args[0] == "--phase7c-profile") return ProfileNativePreview(args[1], args[2]);
+        if (args.Length == 3 && args[0] == "--phase7d-checks") return RunFunctionalParityChecks(args[1], args[2]);
         if (args.Length==2 && args[0] is "--phase7a-profile" or "--phase7a-catalog" or "--phase7a-views")
         {
             try { return args[0] switch { "--phase7a-profile" => ProfileRecognition(args[1]),

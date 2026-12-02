@@ -6,10 +6,15 @@ using Avalonia.Styling;
 using FormDesigner.DesignerSystem.AxamlRoundTrip;
 using FormDesigner.DesignerSystem.Hosting;
 using FormDesigner.DesignerSystem.NativePreview;
+using FormDesigner.DesignerSystem.Metadata;
 using FormDesigner.Models;
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
+using System.Net;
+using System.Text.Json;
 using System.Threading;
 
 namespace FormDesigner.Views;
@@ -33,16 +38,28 @@ public partial class MainWindow
         string? Literal(string name)
         {
             var value = reference.Element.GetAttributeValue(name);
-            return value is { Length: <= 2048 } && !value.TrimStart().StartsWith('{') ? value : null;
+            if (value is not { Length: <= 2048 } || value.TrimStart().StartsWith('{')) return null;
+            var property = reference.Capability.CanEditProperty(name)
+                ? AxamlRoundTripPropertyMap.PropertiesFor(reference.PropertyType).FirstOrDefault(p => p.Key == name)
+                : null;
+            return property?.Read(model) ?? WebUtility.HtmlDecode(value);
         }
         double Dimension(string name, double value) => reference.Capability.CanEditProperty(name) && Literal(name) != null ? value : 0;
         var opacity = double.TryParse(Literal("Opacity"), NumberStyles.Float, CultureInfo.InvariantCulture, out var parsedOpacity)
             ? (double?)parsedOpacity : null;
+        var custom = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        foreach (var attribute in reference.Element.Attributes)
+            if (custom.Count < 16 && attribute.Value.Length <= 1024 && !attribute.Value.TrimStart().StartsWith('{') &&
+                source.Recognition.SupportsNativeCustomLiteral(component.Identity, attribute.Name))
+                custom.Add(attribute.Name, WebUtility.HtmlDecode(attribute.Value));
         var values = new NativePreviewValues(Dimension("Width", model.Width), Dimension("Height", model.Height),
             Literal("Margin"), Literal("HorizontalAlignment"), Literal("VerticalAlignment"), opacity,
-            Literal("Background"), Literal("Foreground"), Literal("Text"), Literal("Content"));
+            Literal("Background"), Literal("Foreground"), Literal("Text"), Literal("Content"),
+            Literal("Padding"), Literal("BorderBrush"), Literal("BorderThickness"), Literal("CornerRadius"), Literal("FontSize"),
+            custom.Count == 0 ? null : JsonSerializer.Serialize(custom));
         return new(NativePreviewClient.ProtocolVersion, Guid.Empty, VM.DocumentSessionId, model.Id,
-            project, component.Identity.AssemblyName, component.Identity.FullName, values, ActualThemeVariant == ThemeVariant.Dark);
+            project, component.Identity.AssemblyName, component.Identity.FullName, values, ActualThemeVariant == ThemeVariant.Dark,
+            ReadApplicationResources: true);
     }
 
     private async void RenderNativePreview_Click(object? sender, RoutedEventArgs e)
@@ -103,7 +120,7 @@ public partial class MainWindow
     private void RefreshNativePreviewContext()
     {
         var current = GetNativePreviewRequest(_attachedViewModel?.SelectedControl);
-        RenderNativePreviewButton.IsVisible = current != null;
+        NativePreviewActions.IsVisible = current != null;
         if (_pendingNativePreview != null && _pendingNativePreview != current) _nativePreviewCancellation?.Cancel();
         if (!ReferenceEquals(_nativePreviewPermission, _attachedViewModel?.ActiveAxamlSourceDocument?.Recognition))
             ResetNativePreview();

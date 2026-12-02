@@ -172,6 +172,8 @@ public sealed class AxamlRoundTripDocument
     // Document-owned undo evidence. No project JSON, global Type or live control cache.
     internal Dictionary<string, AxamlArchivedSource> RemovedSources { get; } = new(StringComparer.Ordinal);
     internal Dictionary<string, string> PendingTypes { get; } = new(StringComparer.Ordinal);
+    internal Dictionary<string, string> GeneratedNamespaces { get; } = new(StringComparer.Ordinal);
+    internal AxamlInsertionUndo? InsertionUndo { get; set; }
     internal Dictionary<string,(IReadOnlyList<double> Rows,IReadOnlyList<double> Columns)> MeasuredGridTracks { get; } = new(StringComparer.Ordinal);
 
     public void SetTextEncoding(Encoding encoding)
@@ -238,6 +240,8 @@ public sealed class AxamlPatchResult
     public bool HasChanges => Edits.Count > 0;
     public IReadOnlyDictionary<string, int> ControlElementStarts { get; internal set; } = new Dictionary<string, int>();
     internal AxamlSyntaxDocument? ParsedSyntax { get; set; }
+    internal IReadOnlyDictionary<string, string>? GeneratedNamespaces { get; set; }
+    internal AxamlInsertionUndo? InsertionUndo { get; set; }
 
     public static AxamlPatchResult Success(string patchedText, IReadOnlyList<AxamlTextEdit> edits, IReadOnlyList<AxamlRoundTripDiagnostic> diagnostics) =>
         new(true, false, patchedText, edits, diagnostics);

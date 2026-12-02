@@ -174,6 +174,11 @@ public partial class MainWindowViewModel
         }
         var click = HasConfiguredInteractionEvent(control, InteractionModel.EventButtonClick) ? $" Click=\"{name}Click\"" : "";
         var text = string.IsNullOrEmpty(control.TextBindingPath) ? StandardContentLiteral(control.Text) : "{Binding " + EscapeXml(control.TextBindingPath) + "}";
+        if (_isAxamlFragmentExport)
+        {
+            sb.AppendLine($"{Indent(indent)}<{type} x:Name=\"{name}\" Content=\"{text}\" {appearance} />");
+            return;
+        }
         sb.AppendLine($"{Indent(indent)}<{type} x:Name=\"{name}\" Content=\"{text}\" {appearance}{click}>");
         sb.AppendLine($"{Indent(indent + 1)}<{type}.Flyout><Flyout Placement=\"{EscapeXml(StandardItemsProperties.Read(control, "Flyout.Placement", "Bottom"))}\"><StackPanel Spacing=\"3\">");
         foreach (var item in StandardItemsProperties.Menu(control))

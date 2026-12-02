@@ -12,7 +12,7 @@ namespace FormDesigner.DesignerSystem.Binding;
 public sealed partial class ReflectionBindingMetadataProvider
 {
     // Recognition never uses the runtime fallback of DiscoverSources.
-    internal static (string AssemblyName, string TargetFramework, IReadOnlyList<AxamlTypeIdentity> Types) ReadAxamlTypes(string path)
+    internal static (string AssemblyName, Version AssemblyVersion, string TargetFramework, IReadOnlyList<AxamlTypeIdentity> Types) ReadAxamlTypes(string path)
     {
         using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
         using var pe = new PEReader(stream);
@@ -67,7 +67,7 @@ public sealed partial class ReflectionBindingMetadataProvider
                 PropertyFields = fields
             });
         }
-        return (name, target, result);
+        return (name, assembly.Version, target, result);
     }
 
     private static bool IsPublicDefaultConstructor(MetadataReader reader, MethodDefinitionHandle handle)

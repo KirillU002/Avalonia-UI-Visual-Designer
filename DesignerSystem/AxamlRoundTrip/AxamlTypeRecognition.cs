@@ -25,7 +25,8 @@ public sealed record AxamlTypeIdentity(string Name, string Namespace, string Ass
         type.GetProperties(BindingFlags.Public | BindingFlags.Instance).Select(p => p.Name + " · " + p.PropertyType.Name);
 }
 
-public sealed record ProjectControlDescriptor(AxamlTypeIdentity Identity, ComponentAssemblySource Source, string Kind, bool CanInsert)
+public sealed record ProjectControlDescriptor(AxamlTypeIdentity Identity, ComponentAssemblySource Source, string Kind, bool CanInsert,
+    string? AssemblyVersion = null, string? PackageIdentity = null)
 {
     public string Id => "project-ui:" + Identity.AssemblyName + ":" + Identity.FullName;
 }
@@ -42,7 +43,8 @@ public sealed class AxamlTypeRecognition
     internal const string FrameworkUri = "https://github.com/avaloniaui";
     private const string XamlUri = "http://schemas.microsoft.com/winfx/2006/xaml";
     private static readonly Lazy<ILookup<string, AxamlTypeIdentity>> Framework = new(BuildFrameworkIndex);
-    private sealed record Library(string Name, ComponentAssemblySource Source, ILookup<string, AxamlTypeIdentity> Types);
+    private sealed record Library(string Name, ComponentAssemblySource Source, ILookup<string, AxamlTypeIdentity> Types,
+        Version Version, string? PackageIdentity);
     private readonly Dictionary<string, Library> _libraries = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<(string,string),AxamlTypeIdentity?> _resolved = new();
     private static readonly Lazy<ILookup<(string, string), AxamlTypeIdentity>> FrameworkByIdentity =
@@ -55,10 +57,11 @@ public sealed class AxamlTypeRecognition
     public List<string> Diagnostics { get; } = new();
     public IReadOnlyList<ProjectControlDescriptor> ProjectControls => _components ??= GetProjectControls();
     internal ProjectAssemblyContext? RuntimeContext { get; set; }
+    internal HashSet<string> ProjectFrameworkAssemblies { get; } = new(StringComparer.OrdinalIgnoreCase);
 
     internal string? FindRuntimeAssembly(string name) => _libraries
         .Where(pair => string.Equals(pair.Value.Name, name, StringComparison.OrdinalIgnoreCase) &&
-            pair.Value.Source is ComponentAssemblySource.Project or ComponentAssemblySource.ProjectReference or ComponentAssemblySource.Package)
+            IsProjectDependency(pair.Value.Source))
         .Select(pair => pair.Key).Take(2).ToArray() is [var path] ? path : null;
 
     internal ProjectControlDescriptor? ProjectControl(AxamlElementSyntax element)
@@ -68,8 +71,12 @@ public sealed class AxamlTypeRecognition
         // A DLL picked in the read-only inspector must not change the document's projection
         // during the next scalar ACK. Projection uses the evaluated project snapshot.
         return identity is { FrameworkType: null } ? ProjectControls.FirstOrDefault(c => c.Identity == identity &&
-            c.Source is ComponentAssemblySource.Project or ComponentAssemblySource.ProjectReference or ComponentAssemblySource.Package) : null;
+            IsProjectDependency(c.Source)) : null;
     }
+
+    internal static bool IsProjectDependency(ComponentAssemblySource source) =>
+        source is ComponentAssemblySource.Project or ComponentAssemblySource.ProjectReference
+            or ComponentAssemblySource.Package or ComponentAssemblySource.RuntimeReference;
 
     public ProjectControlDescriptor? ResolveRootClass(AxamlElementSyntax root)
     {
@@ -120,7 +127,8 @@ public sealed class AxamlTypeRecognition
         InspectAssembly(path, ComponentAssemblySource.ImportedDll);
     }
 
-    internal string InspectAssembly(string file, ComponentAssemblySource source, string? expectedName = null, string? expectedFramework = null)
+    internal string InspectAssembly(string file, ComponentAssemblySource source, string? expectedName = null,
+        string? expectedFramework = null, string? packageIdentity = null)
     {
         var path = Path.GetFullPath(file);
         if (ProjectAssemblyDiscovery.IsNetworkOrDevicePath(path))
@@ -130,7 +138,8 @@ public sealed class AxamlTypeRecognition
             throw new InvalidDataException("Имя сборки не соответствует контексту проекта.");
         if (!string.IsNullOrWhiteSpace(expectedFramework) && !FrameworkMatches(expectedFramework, metadata.TargetFramework))
             throw new InvalidDataException("TargetFramework сборки не совпадает с активным проектом.");
-        _libraries[path] = new(metadata.AssemblyName, source, metadata.Types.ToLookup(t => t.Name, StringComparer.Ordinal));
+        _libraries[path] = new(metadata.AssemblyName, source, metadata.Types.ToLookup(t => t.Name, StringComparer.Ordinal),
+            metadata.AssemblyVersion, packageIdentity);
         if (source == ComponentAssemblySource.Project) _projectAssembly = metadata.AssemblyName;
         Invalidate();
         return metadata.AssemblyName;
@@ -189,6 +198,11 @@ public sealed class AxamlTypeRecognition
     public IEnumerable<string> GetProperties(AxamlTypeIdentity identity) =>
         Inheritance(identity).SelectMany(type => type.Properties.Concat(type.PropertyFields)).Distinct(StringComparer.Ordinal);
 
+    internal bool SupportsNativeCustomLiteral(AxamlTypeIdentity identity, string name) =>
+        Inheritance(identity).TakeWhile(type => type.FrameworkType == null).Any(type =>
+            type.DeclaredProperties.Any(property => property.StartsWith(name + " · ", StringComparison.Ordinal))
+            && type.PropertyFields.Any(field => field.StartsWith(name + "Property · Avalonia.StyledProperty", StringComparison.Ordinal)));
+
     internal bool CanEditProjectLiteral(AxamlTypeIdentity identity, string name) =>
         name.Contains('.') || !Inheritance(identity).TakeWhile(type => type.FrameworkType == null).Any(type =>
             type.DeclaredProperties.Any(property => property.StartsWith(name + " · ", StringComparison.Ordinal))
@@ -221,7 +235,7 @@ public sealed class AxamlTypeRecognition
                 if (kind.Length == 0) continue;
                 var canInsert = kind != "Window" && type.Namespace.Length != 0 && type.HasPublicDefaultConstructor
                     && library.Source is ComponentAssemblySource.Project or ComponentAssemblySource.ProjectReference;
-                results.Add(new(type, library.Source, kind, canInsert));
+                results.Add(new(type, library.Source, kind, canInsert, library.Version.ToString(), library.PackageIdentity));
             }
         }
         return results.OrderBy(item => item.Id, StringComparer.Ordinal).ToArray();

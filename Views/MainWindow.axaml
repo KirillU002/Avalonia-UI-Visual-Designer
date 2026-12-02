@@ -2645,12 +2645,6 @@
                              FontSize="12"
                              Foreground="#64748B"
                              TextTrimming="CharacterEllipsis"/>
-                  <StackPanel Spacing="4" Orientation="Horizontal">
-                    <Button x:Name="RenderNativePreviewButton" Content="Нативный снимок…" IsVisible="False"
-                            Click="RenderNativePreview_Click"/>
-                    <Button x:Name="ResetNativePreviewButton" Content="Сбросить разрешение" IsVisible="False"
-                            Click="ResetNativePreview_Click"/>
-                  </StackPanel>
                 </StackPanel>
               </Border>
 
@@ -3004,6 +2998,12 @@
               <ScrollViewer Grid.Row="1"
                             VerticalScrollBarVisibility="Auto">
                 <StackPanel Spacing="4">
+                  <WrapPanel x:Name="NativePreviewActions" IsVisible="False">
+                    <Button x:Name="RenderNativePreviewButton" Content="Нативный снимок…"
+                            Click="RenderNativePreview_Click"/>
+                    <Button x:Name="ResetNativePreviewButton" Content="Сбросить разрешение" IsVisible="False"
+                            Click="ResetNativePreview_Click"/>
+                  </WrapPanel>
                   <Border Background="#F8FAFC"
                           BorderBrush="#D7E2EE"
                           BorderThickness="1"

@@ -8,9 +8,11 @@ namespace FormDesigner.ViewModels;
 public partial class MainWindowViewModel
 {
     internal string ImportedCollectionKind(DesignControlModel control,string property)=>IsAxamlRoundTripDocument&&property=="Items"
-        ?AxamlSourceType(control) switch{"ComboBox"=>"ComboBoxItem","ListBox"=>"ListBoxItem",_=>""}:"";
+        ? AxamlStructuralPolicy.CollectionItemType(AxamlSourceType(control)) ?? "" : "";
+    private static string ImportedCollectionCaption(string kind) =>
+        kind is "TabItem" or "MenuItem" or "TreeViewItem" ? "Header" : "Content";
     internal CollectionItemsContract ReadImportedCollection(DesignControlModel owner,string kind)=>new(){Items=GetChildControls(owner.Id).OrderBy(c=>c.StackOrder)
-        .Select(c=>new StandardMenuItem{Id=c.Id,Kind=kind,Name=c.Name,Text=AxamlControlMetadata.Find(kind)!.LiteralProperties.First(p=>p.Key=="Content").Read(c),
+        .Select(c=>new StandardMenuItem{Id=c.Id,Kind=kind,Name=c.Name,Text=AxamlControlMetadata.Find(kind)!.LiteralProperties.First(p=>p.Key==ImportedCollectionCaption(kind)).Read(c),
             IsEnabled=!c.CustomProperties.Any(p=>p.Key=="IsEnabled"&&p.ValueJson=="false")}).ToList()};
     private bool WriteImportedCollection(CollectionEditorSession session,CollectionItemsContract data)
     {
@@ -25,7 +27,8 @@ public partial class MainWindowViewModel
             var item=data.Items[i];var file=candidate.Controls.FirstOrDefault(c=>c.Id==item.Id);
             if(file is null)
             {
-                var model=CreateDefaultControl("Group");model.Id=item.Id;model.ParentId=owner.Id;model.ChildLayoutMode=session.ItemKind=="ListBoxItem"?DesignerLayoutModes.Absolute:"";
+                var model=CreateDefaultControl("Group");model.Id=item.Id;model.ParentId=owner.Id;
+                model.ChildLayoutMode=AxamlControlMetadata.Find(session.ItemKind)!.ContainerKind != AxamlContainerKind.None ? DesignerLayoutModes.Absolute : "";
                 model.Name=GetUniqueAxamlControlName(session.ItemKind);model.Text=item.Text;
                 file=ToControlFileModel(model);candidate.Controls.Add(file);
                 baseline.PendingTypes[item.Id]=session.ItemKind;newIds.Add(item.Id);
@@ -33,7 +36,7 @@ public partial class MainWindowViewModel
             else
             {
                 if(item.Name.Length>0)file.Name=item.Name;
-                var runtime=FromControlFileModel(file);var content=AxamlRoundTripPropertyMap.PropertiesFor(session.ItemKind).First(p=>p.Key=="Content");
+                var runtime=FromControlFileModel(file);var content=AxamlRoundTripPropertyMap.PropertiesFor(session.ItemKind).First(p=>p.Key==ImportedCollectionCaption(session.ItemKind));
                 if(content.Read(runtime)!=item.Text)
                 {
                     if(!content.TryWrite(runtime,item.Text))throw new FormatException("Content не является безопасным literal.");
@@ -51,10 +54,17 @@ public partial class MainWindowViewModel
     }
     private IEnumerable<PropertyGridRowViewModel> ImportedCollectionRows(DesignControlModel control)
     {
+        if (IsAxamlRoundTripDocument && AxamlSourceType(control) == "DataGrid")
+        {
+            var documentId = ActiveDocumentId;
+            foreach (var field in StyleFields.Where(field => field.DataGridOwner == control.Name))
+                yield return CreateTextRow(PropertyGridCategoryData, field.Id, field.Label, field.Value,
+                    "Изменение локального литерала колонки AXAML.", value => SaveSourceStyleValue(documentId, field, value));
+        }
         if(ImportedCollectionKind(control,"Items").Length==0)yield break;
         var reason=CollectionReadOnlyReason(control,"Items");
         yield return reason.Length==0?CreateActionRow(PropertyGridCategoryData,"Items","Items","",
-            "Source-preserving Items: Add/Remove/Reorder для простых ComboBoxItem/ListBoxItem.","Изменить коллекцию…")
+            "Точечное добавление, удаление и перемещение простых элементов Items.", "Изменить коллекцию…")
             :CreateReadOnlyRow(PropertyGridCategoryData,"Items","Items","Source collection",reason);
     }
 }

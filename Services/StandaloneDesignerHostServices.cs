@@ -1,4 +1,8 @@
+using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Input;
+using Avalonia.Layout;
+using Avalonia.Media;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using FormDesigner.DesignerSystem.Hosting;
@@ -186,13 +190,41 @@ public sealed class StandaloneDesignerDialogService : IDesignerDialogService
         {
             Title = request.Title,
             Width = 460,
-            Height = 220,
+            SizeToContent = SizeToContent.Height,
             CanResize = false,
-            WindowStartupLocation = WindowStartupLocation.CenterOwner,
-            Content = new TextBlock { Text = request.Message, Margin = new Avalonia.Thickness(20), TextWrapping = Avalonia.Media.TextWrapping.Wrap }
+            WindowStartupLocation = WindowStartupLocation.CenterOwner
         };
-        dialog.KeyDown += (_, _) => dialog.Close(DesignerDialogResult.Accepted);
-        return await dialog.ShowDialog<DesignerDialogResult>(owner);
+        var content = new StackPanel { Margin = new Thickness(20), Spacing = 12 };
+        content.Children.Add(new TextBlock { Text = request.Message, TextWrapping = TextWrapping.Wrap });
+        if (!string.IsNullOrWhiteSpace(request.Details))
+            content.Children.Add(new TextBlock { Text = request.Details, TextWrapping = TextWrapping.Wrap });
+
+        var actions = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Right };
+        var accept = new Button { Content = request.AcceptText, Margin = new Thickness(0, 0, 8, 0) };
+        accept.Click += (_, _) => dialog.Close(DesignerDialogResult.Accepted);
+        actions.Children.Add(accept);
+        if (request.Kind == DesignerDialogKind.Confirmation)
+        {
+            var reject = new Button { Content = request.RejectText };
+            reject.Click += (_, _) => dialog.Close(DesignerDialogResult.Cancelled);
+            actions.Children.Add(reject);
+            dialog.Opened += (_, _) => reject.Focus();
+        }
+        content.Children.Add(actions);
+        dialog.Content = content;
+        dialog.KeyDown += (_, e) =>
+        {
+            if (e.Key != Key.Escape) return;
+            e.Handled = true;
+            dialog.Close(DesignerDialogResult.Cancelled);
+        };
+
+        using var cancellation = cancellationToken.Register(() => Dispatcher.UIThread.Post(() =>
+        {
+            if (dialog.IsVisible) dialog.Close(DesignerDialogResult.Cancelled);
+        }));
+        var decision = await dialog.ShowDialog<DesignerDialogResult?>(owner);
+        return cancellationToken.IsCancellationRequested ? DesignerDialogResult.Cancelled : decision ?? DesignerDialogResult.Cancelled;
     }
 }
 

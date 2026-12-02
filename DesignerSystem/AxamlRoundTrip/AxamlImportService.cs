@@ -1,4 +1,5 @@
 using FormDesigner.Models;
+using FormDesigner.DesignerSystem.Metadata;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -116,7 +117,7 @@ public sealed class AxamlImportService
                         "Компонент проекта. Проекция показывает обозначение компонента.");
                     var placeholder = CreateControl(ProjectPlaceholderType, element, knownControlIdsByName, diagnostics, projectCapability);
                     placeholder.Type = "TextBlock"; // Existing DTO carrier. Source identity lives on the reference.
-                    placeholder.Name = element.GetAttributeValue("x:Name") ?? element.GetAttributeValue("Name") ?? component.Identity.Name;
+                    placeholder.Name = PropertyExpressionProjection.XamlAttribute(element, "Name") ?? element.GetAttributeValue("Name") ?? component.Identity.Name;
                     placeholder.Text = component.Identity.FullName;
                     placeholder.ParentId = parentId ?? "";
                     var projectReference = new AxamlSourceReference(placeholder.Id, placeholder.Type, element, projectCapability)
@@ -427,7 +428,7 @@ public sealed class AxamlImportService
 
         if (string.IsNullOrWhiteSpace(control.Name))
             control.Name = controlType;
-        var identity = element.GetAttributeValue("x:Name") ?? element.GetAttributeValue("Name")
+        var identity = PropertyExpressionProjection.XamlAttribute(element, "Name") ?? element.GetAttributeValue("Name")
             ?? "@path:" + AxamlImportStructureReport.PathOf(element);
         if (knownControlIdsByName is not null && knownControlIdsByName.TryGetValue(identity, out var existingId))
             control.Id = existingId;
@@ -628,6 +629,8 @@ internal sealed class AxamlRoundTripProperty
 
     public AxamlAttributeSyntax? ResolveExistingAttribute(AxamlElementSyntax element)
     {
+        if (Key == "Name") return element.Attributes.FirstOrDefault(attribute => IsXamlName(element, attribute))
+            ?? element.FindAttribute("Name");
         for (var i = 0; i < AttributeNames.Count; i++)
             if (element.FindAttribute(AttributeNames[i]) is { } attribute) return attribute;
         return null;
@@ -635,10 +638,23 @@ internal sealed class AxamlRoundTripProperty
 
     public bool HasAmbiguousAttribute(AxamlElementSyntax element)
     {
+        if (Key == "Name")
+            return element.Attributes.Count(attribute => attribute.Name == "Name" || IsXamlName(element, attribute)) > 1;
         var count = 0;
         foreach (var attribute in element.Attributes)
             for (var i = 0; i < AttributeNames.Count; i++)
                 if (attribute.Name == AttributeNames[i] && ++count > 1) return true;
+        return false;
+    }
+
+    private static bool IsXamlName(AxamlElementSyntax element, AxamlAttributeSyntax attribute)
+    {
+        var colon = attribute.Name.IndexOf(':');
+        if (colon < 1 || attribute.Name[(colon + 1)..] != "Name") return false;
+        var declaration = "xmlns:" + attribute.Name[..colon];
+        for (AxamlElementSyntax? current = element; current != null; current = current.Parent)
+            if (current.GetAttributeValue(declaration) is { } uri)
+                return uri == AxamlInsertionNamespaces.XamlUri;
         return false;
     }
 }

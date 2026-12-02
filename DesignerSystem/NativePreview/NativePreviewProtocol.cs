@@ -10,10 +10,13 @@ namespace FormDesigner.DesignerSystem.NativePreview;
 
 public sealed record NativePreviewValues(double Width, double Height, string? Margin = null,
     string? HorizontalAlignment = null, string? VerticalAlignment = null, double? Opacity = null,
-    string? Background = null, string? Foreground = null, string? Text = null, string? Content = null);
+    string? Background = null, string? Foreground = null, string? Text = null, string? Content = null,
+    string? Padding = null, string? BorderBrush = null, string? BorderThickness = null,
+    string? CornerRadius = null, string? FontSize = null, string? CustomLiterals = null);
 
 public sealed record NativePreviewRequest(int Version, Guid RequestId, string DocumentId, string ComponentId,
-    ProjectAssemblyContext Project, string AssemblyName, string TypeName, NativePreviewValues Values, bool Dark);
+    ProjectAssemblyContext Project, string AssemblyName, string TypeName, NativePreviewValues Values, bool Dark,
+    bool ReadApplicationResources = false);
 
 public sealed record NativePreviewResult(int Version, Guid RequestId, string TypeName, byte[]? Png,
     string Diagnostic, string[] VisualTypes, double RenderMilliseconds);

@@ -9,8 +9,10 @@ using Avalonia.Threading;
 using Avalonia.Themes.Fluent;
 using Avalonia.VisualTree;
 using FormDesigner.DesignerSystem.AxamlRoundTrip;
+using FormDesigner.DesignerSystem.Metadata;
 using System;
 using System.Diagnostics;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -73,6 +75,7 @@ internal static class NativePreviewWorker
             throw new InvalidDataException("Тип не является размещаемым Avalonia Control.");
         AppBuilder.Configure<WorkerApplication>().UsePlatformDetect().SetupWithoutStarting();
         Application.Current!.RequestedThemeVariant = request.Dark ? ThemeVariant.Dark : ThemeVariant.Light;
+        var resources = request.ReadApplicationResources ? LoadApplicationResources(project.ProjectPath) : "Контекст App.axaml не запрошен.";
         var control = (Control)Activator.CreateInstance(type)!;
         ApplyValues(control, request.Values);
         var root = new Decorator { Child = control };
@@ -105,7 +108,7 @@ internal static class NativePreviewWorker
                 throw new InvalidDataException("Компонент не сформировал видимый снимок.");
         }
         finally { window.Close(); }
-        var diagnostic = "Статический снимок 96 DPI. Ресурсы приложения и DataContext документа не загружены.";
+        var diagnostic = "Статический снимок 96 DPI, тема Fluent. " + resources + " DataContext документа не загружен.";
         return new(NativePreviewProtocol.Version, request.RequestId, type.FullName!, image, diagnostic,
             visualTypes, Stopwatch.GetElapsedTime(start).TotalMilliseconds);
     }
@@ -130,7 +133,8 @@ internal static class NativePreviewWorker
     {
         if (double.IsFinite(values.Width) && values.Width > 0) control.Width = Math.Min(values.Width, NativePreviewProtocol.MaximumWidth);
         if (double.IsFinite(values.Height) && values.Height > 0) control.Height = Math.Min(values.Height, NativePreviewProtocol.MaximumHeight);
-        if (values.Margin is { } margin) control.Margin = Thickness.Parse(margin);
+        if (values.Margin is { } margin && MetadataValueCodec.TryParse(typeof(Thickness), margin, out var thickness))
+            control.Margin = (Thickness)thickness!;
         if (Enum.TryParse<HorizontalAlignment>(values.HorizontalAlignment, out var horizontal)) control.HorizontalAlignment = horizontal;
         if (Enum.TryParse<VerticalAlignment>(values.VerticalAlignment, out var vertical)) control.VerticalAlignment = vertical;
         if (values.Opacity is double opacity && double.IsFinite(opacity)) control.Opacity = Math.Clamp(opacity, 0, 1);
@@ -138,10 +142,66 @@ internal static class NativePreviewWorker
         {
             if (values.Background is { } background) templated.Background = new SolidColorBrush(Color.Parse(background));
             if (values.Foreground is { } foreground) templated.Foreground = new SolidColorBrush(Color.Parse(foreground));
+            if (values.BorderBrush is { } border) templated.BorderBrush = new SolidColorBrush(Color.Parse(border));
+            if (values.Padding is { } padding && MetadataValueCodec.TryParse(typeof(Thickness), padding, out var paddingValue))
+                templated.Padding = (Thickness)paddingValue!;
+            if (values.BorderThickness is { } borderThickness && MetadataValueCodec.TryParse(typeof(Thickness), borderThickness, out var borderValue))
+                templated.BorderThickness = (Thickness)borderValue!;
+            if (values.CornerRadius is { } corners && MetadataValueCodec.TryParse(typeof(CornerRadius), corners, out var cornerValue))
+                templated.CornerRadius = (CornerRadius)cornerValue!;
+            if (double.TryParse(values.FontSize, NumberStyles.Float, CultureInfo.InvariantCulture, out var size) && double.IsFinite(size) && size > 0)
+                templated.FontSize = size;
         }
         if (control is TextBlock block && values.Text is { } blockText) block.Text = blockText;
         if (control is TextBox box && values.Text is { } boxText) box.Text = boxText;
         if (control is ContentControl content && control is not UserControl && values.Content is { } literal) content.Content = literal;
+        if (values.CustomLiterals is { } literals)
+        {
+            var requested = JsonSerializer.Deserialize<System.Collections.Generic.Dictionary<string, string>>(literals)
+                ?? throw new InvalidDataException("Пустой набор пользовательских свойств.");
+            if (requested.Count > 16) throw new InvalidDataException("Превышено число свойств Preview.");
+            var registered = AvaloniaPropertyRegistry.Instance.GetRegistered(control.GetType());
+            foreach (var (name, value) in requested)
+            {
+                var property = registered.FirstOrDefault(p => p.Name == name && !p.IsDirect && !p.IsAttached
+                    && !AvaloniaMetadataCatalog.IsStandard(p.OwnerType));
+                if (property is null || value.Length > 1024 || !IsSupportedCustomLiteral(property.PropertyType) ||
+                    !MetadataValueCodec.TryParse(property.PropertyType, value, out var parsed) || !property.IsValidValue(parsed))
+                    throw new InvalidDataException("Литерал нативного Preview не поддерживается: " + name);
+                control.SetValue(property, parsed);
+            }
+        }
+    }
+
+    private static bool IsSupportedCustomLiteral(Type type) => type.IsEnum ||
+        type == typeof(string) || type == typeof(bool) || type == typeof(int) || type == typeof(double) ||
+        type == typeof(Color) || type == typeof(IBrush) || type == typeof(Thickness) || type == typeof(CornerRadius);
+
+    private static string LoadApplicationResources(string projectPath)
+    {
+        var path = Path.Combine(Path.GetDirectoryName(projectPath)!, "App.axaml");
+        if (!File.Exists(path)) return "App.axaml рядом с проектом отсутствует.";
+        using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        if (stream.Length > 512 * 1024) return "App.axaml превышает лимит контекста Preview.";
+        using var reader = new StreamReader(stream);
+        var syntax = AxamlSyntaxDocument.Parse(reader.ReadToEnd());
+        if (syntax.Root.LocalName != "Application" || syntax.Root.NamespaceUri != AxamlTypeRecognition.FrameworkUri)
+            return "App.axaml не содержит стандартный Application.";
+        var sheet = AxamlStyleValues.Read(syntax).Sheet;
+        var target = Application.Current!.Resources;
+        foreach (var resource in sheet.Resources)
+        {
+            if (resource.Variant.Length == 0) target[resource.Key] = FormStyleAuthoring.ResourceValue(resource);
+            else
+            {
+                var variant = resource.Variant == "Dark" ? ThemeVariant.Dark
+                    : resource.Variant == "Light" ? ThemeVariant.Light : ThemeVariant.Default;
+                if (!target.ThemeDictionaries.TryGetValue(variant, out var dictionary))
+                    target.ThemeDictionaries[variant] = dictionary = new ResourceDictionary();
+                ((ResourceDictionary)dictionary)[resource.Key] = FormStyleAuthoring.ResourceValue(resource);
+            }
+        }
+        return $"App.axaml: {sheet.Resources.Count} литералов ресурсов. App startup, Styles и Include не загружены.";
     }
 
     private sealed class WorkerApplication : Application

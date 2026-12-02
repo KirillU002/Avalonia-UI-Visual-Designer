@@ -3335,7 +3335,11 @@ public partial class MainWindowViewModel : ObservableObject
                 Category = descriptor.Category,
                 Description = descriptor.Description,
                 ProviderId = provider.ProviderId,
-                ProviderBadge = provider.Badge
+                ProviderBadge = provider.Badge,
+                ProjectInsertionAvailable = descriptor.TypeKey == "DataGrid" && CanInsertAxamlToolboxItem("DataGrid"),
+                InsertionRestriction = descriptor.TypeKey == "DataGrid" ? "вставка требует сборки проекта с Avalonia.Controls.DataGrid."
+                    : descriptor.TypeKey == "GridSplitter" ? "вставка требует проверки строк или столбцов родительского Grid."
+                    : null
             };
 
             ToolboxItems.Add(item);
@@ -9547,6 +9551,8 @@ public partial class MainWindowViewModel : ObservableObject
         var key = propertyKey switch { "X" => "Canvas.Left", "Y" => "Canvas.Top", _ => propertyKey };
         if (axaml.SourceMap.TryGet(control.Id, out var reference))
         {
+            if (reference.Element.LocalName == "DataGrid" && key.StartsWith("column/", StringComparison.Ordinal))
+                return axaml.StyleCatalog.Fields.Any(field => field.Id == key && field.DataGridOwner == control.Name);
             var nativeKey = NativeInspectorKey(key, reference.Element.LocalName);
             if (FormDesigner.DesignerSystem.Metadata.PropertyExpressions.TryRead(control.CustomProperties,nativeKey,out var expression)
                 && expression.Kind != FormDesigner.DesignerSystem.Metadata.PropertyValueKind.Literal) return false;

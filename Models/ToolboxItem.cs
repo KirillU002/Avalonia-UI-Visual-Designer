@@ -16,9 +16,10 @@ public class ToolboxItem
     public string ProviderId { get; set; } = "";
 
     public string ProviderBadge { get; set; } = "";
+    public string? InsertionRestriction { get; set; }
     public string OperationHint => (ProjectInsertionAvailable || DesignerSystem.AxamlRoundTrip.AxamlStructuralPolicy.CanInsertToolboxItem(Type))
         ? Description + "\nAXAML · вставка в поддерживаемый контейнер."
-        : Description + "\nAXAML · вставка этого компонента пока недоступна.";
+        : Description + "\nAXAML · " + (InsertionRestriction ?? "вставка этого компонента пока недоступна.");
     public string Icon => Type switch
     {
         "ReversibleStackPanel"=>"⇅", "LayoutTransformControl"=>"⤢", "TransitioningContentControl"=>"↝",

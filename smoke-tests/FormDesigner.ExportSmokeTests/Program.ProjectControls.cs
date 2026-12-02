@@ -160,7 +160,8 @@ internal static partial class Program
                 var inserted = vm.InsertAxamlControl(Card("LibraryButton").Id, root.Id, 0, 0);
                 RequireCapability(inserted != null, vm.StatusText);
                 var patch = vm.CreateActiveAxamlPatch();
-                RequireCapability(patch.CanApply && patch.PatchedText.Contains("<project2:LibraryButton xmlns:project2=\"clr-namespace:Fixture.Shared;assembly=Fixture.Library\"", StringComparison.Ordinal)
+                RequireCapability(patch.CanApply && patch.PatchedText.Contains("<project2:LibraryButton", StringComparison.Ordinal)
+                    && AxamlSyntaxDocument.Parse(patch.PatchedText).Root.GetAttributeValue("xmlns:project2") == "clr-namespace:Fixture.Shared;assembly=Fixture.Library"
                     && patch.PatchedText.Contains("xmlns:project=\"urn:occupied\"", StringComparison.Ordinal), patch.PatchedText);
             });
             Check("standard expansion and project isolation", () =>

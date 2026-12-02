@@ -6,7 +6,7 @@ using System.Text.Json;
 
 namespace FormDesigner.DesignerSystem.AxamlRoundTrip;
 
-public enum ComponentAssemblySource { Project, ProjectReference, Package, ImportedDll, Plugin }
+public enum ComponentAssemblySource { Project, ProjectReference, Package, ImportedDll, Plugin, RuntimeReference }
 
 public sealed record ProjectAssemblyContext(string ProjectPath, string TargetPath, string OutputPath,
     string AssemblyName, string TargetFramework, string AssetsFile);
@@ -55,6 +55,7 @@ public static class ProjectAssemblyDiscovery
                 {
                     "project" => ComponentAssemblySource.ProjectReference,
                     "package" => ComponentAssemblySource.Package,
+                    "reference" => ComponentAssemblySource.RuntimeReference,
                     _ => (ComponentAssemblySource?)null
                 };
                 // Core Avalonia runtime assets are represented by the shipped framework catalog.
@@ -63,14 +64,24 @@ public static class ProjectAssemblyDiscovery
                 {
                     if (!asset.Name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)) continue;
                     var assemblyName = Path.GetFileNameWithoutExtension(asset.Name);
-                    if (assemblyName.Equals(name, StringComparison.OrdinalIgnoreCase) || AxamlTypeRecognition.IsFrameworkAssembly(assemblyName))
+                    if (assemblyName.Equals(name, StringComparison.OrdinalIgnoreCase))
                         continue;
                     var file = Path.Combine(outputDirectory, Path.GetFileName(asset.Name));
                     if (!File.Exists(file) && source == ComponentAssemblySource.Package && info.TryGetProperty("path", out var packagePath))
                         file = roots.Select(folder => ContainedPath(folder, packagePath.GetString() + "/" + asset.Name))
                             .FirstOrDefault(candidate => candidate != null && File.Exists(candidate)) ?? "";
                     if (!File.Exists(file) || !inspected.Add(file)) continue;
-                    try { catalog.InspectAssembly(file, source.Value, assemblyName); }
+                    try
+                    {
+                        if (AxamlTypeRecognition.IsFrameworkAssembly(assemblyName))
+                        {
+                            var identity = System.Reflection.AssemblyName.GetAssemblyName(file);
+                            if (string.Equals(identity.Name, assemblyName, StringComparison.OrdinalIgnoreCase))
+                                catalog.ProjectFrameworkAssemblies.Add(assemblyName);
+                        }
+                        else catalog.InspectAssembly(file, source.Value, assemblyName,
+                            packageIdentity: source == ComponentAssemblySource.Package ? library.Name : null);
+                    }
                     catch (Exception error) when (IsReadError(error)) { catalog.Diagnostics.Add(Path.GetFileName(file) + " · " + error.Message); }
                 }
             }

@@ -29,8 +29,18 @@ public partial class MainWindowViewModel
     {
         var model=FromControlFileModel(file);model.Type=type;
         var sb=new StringBuilder();var writer=new StringBuilderXamlWriter(sb);
-        if(type is "ComboBoxItem" or "ListBoxItem")
+        if(AxamlStructuralPolicy.IsCollectionChild(type))
             CollectionControlFactory.AppendItems(sb,file.ParentId,new[]{new StandardMenuItem{Id=file.Id,Kind=type,Name=file.Name,Text=file.Text}},0);
+        else if (type is "DataGrid" or "Image")
+        {
+            // These export descriptors can wrap native controls or refer to Designer-owned assets.
+            sb.Append('<').Append(type).Append(" x:Name=\"").Append(EscapeXml(file.Name)).Append('"');
+            sb.Append(" Width=\"").Append(ToInvariant(file.Width)).Append("\" Height=\"").Append(ToInvariant(file.Height)).Append('"');
+            sb.Append(" HorizontalAlignment=\"").Append(EscapeXml(model.HorizontalAlignment))
+                .Append("\" VerticalAlignment=\"").Append(EscapeXml(model.VerticalAlignment)).Append('"');
+            if (type == "DataGrid") sb.Append(" AutoGenerateColumns=\"False\"");
+            sb.Append(" />");
+        }
         else
         {
             var services=new DesignerServiceProvider().Add<IBuiltInXamlBridge>(new BuiltInXamlBridge(this));
@@ -67,6 +77,12 @@ public partial class MainWindowViewModel
         var expected=model.Controls.ToDictionary(c=>c.Id);
         if(imported.Document.Controls.Any(c=>(c.ParentId??"")!=(expected[c.Id].ParentId??"")))throw new InvalidOperationException("Source ParentId не соответствует структурной операции.");
         imported.RoundTripDocument.SetTextEncoding(baseline.TextEncoding);
+        foreach (var declaration in baseline.GeneratedNamespaces)
+            imported.RoundTripDocument.GeneratedNamespaces.TryAdd(declaration.Key, declaration.Value);
+        if (patch.GeneratedNamespaces is { } generated)
+            foreach (var declaration in generated)
+                imported.RoundTripDocument.GeneratedNamespaces.TryAdd(declaration.Key, declaration.Value);
+        imported.RoundTripDocument.InsertionUndo = patch.HasChanges ? patch.InsertionUndo : baseline.InsertionUndo;
         AxamlPatchWriter.RebaseExpressionSnapshots(imported.RoundTripDocument,model);
         return imported.RoundTripDocument;
     }
@@ -101,6 +117,8 @@ public partial class MainWindowViewModel
             file.CustomProperties=ToControlFileModel(runtime).CustomProperties;
         }
         _axamlBufferSource=baseline;
+        foreach (var declaration in projection.GeneratedNamespaces)
+            baseline.GeneratedNamespaces.TryAdd(declaration.Key, declaration.Value);
         // Pending fragments are also undo evidence before the first VS acknowledgement.
         foreach(var r in projection.SourceMap.Controls.Where(r=>!baseline.SourceMap.ByControlId.ContainsKey(r.ControlId)))
             baseline.RemovedSources.TryAdd(r.ControlId,new(projection.OriginalText,r,projection.SourceMap.ByControlId));
@@ -145,7 +163,7 @@ public partial class MainWindowViewModel
         if(type=="Group")type="Canvas";
         if (_activeAxamlRoundTripDocument == null) return null;
         var project = FindToolboxProjectComponent(type);
-        if (!AxamlStructuralPolicy.CanCreate(type) && project?.CanInsert != true)
+        if (!AxamlStructuralPolicy.CanCreate(type, _activeAxamlRoundTripDocument.Recognition) && project?.CanInsert != true)
         {
             StatusText = $"Для {type} вставка в исходный AXAML пока недоступна.";
             return null;
@@ -153,10 +171,19 @@ public partial class MainWindowViewModel
         var cap=GetAxamlStructuralCapability(parentId);
         if(!cap.CanAddChild){StatusText=cap.Reason;return null;}
         var parent=GetControl(parentId);var parentType=parent is null?"Canvas":AxamlSourceType(parent);
-        if(AxamlStructuralPolicy.IsCollection(parentType)&&type!=(parentType=="ComboBox"?"ComboBoxItem":"ListBoxItem"))
+        var itemType = AxamlStructuralPolicy.CollectionItemType(parentType);
+        if(itemType != null ? type != itemType : AxamlStructuralPolicy.IsCollectionChild(type))
         {StatusText="Коллекция принимает только поддерживаемый Item type.";return null;}
-        var model = project == null ? CreateDefaultControl(type is "Canvas" or "ComboBoxItem" or "ListBoxItem"?"Group":type)
+        var model = project == null ? CreateDefaultControl(type == "Canvas" || AxamlStructuralPolicy.IsCollectionChild(type) ? "Group":type)
             : AxamlImportService.CreateSourceControlDefaults("TextBlock");
+        if (type is "DataGrid" or "Image")
+        {
+            var sourceDefaults = AxamlImportService.CreateSourceControlDefaults(type);
+            sourceDefaults.Width = model.Width;
+            sourceDefaults.Height = model.Height;
+            if (type == "DataGrid") sourceDefaults.AutoGenerateColumns = false;
+            model = sourceDefaults;
+        }
         model.Name = project?.Identity.Name ?? GetUniqueAxamlControlName(type);
         model.ParentId=parentId??"";
         if (project != null) model.Text = project.Identity.FullName;
@@ -169,6 +196,9 @@ public partial class MainWindowViewModel
         }
         model.UsesSourceLayout = true;
         var candidate=AxamlCandidate();var file=ToControlFileModel(model);
+        if (type == "ListBox") file.CustomProperties.RemoveAll(property => property.Key == "Items");
+        if (type is "DropDownButton" or "SplitButton")
+            file.CustomProperties.RemoveAll(property => property.Key == StandardItemsProperties.MenuKey);
         PlaceAxamlCandidate(file,parentId,x,y,candidate,index);
         candidate.Controls.Add(file);
         var baseline=_axamlBufferSource??_activeAxamlRoundTripDocument;baseline.PendingTypes[model.Id]=type;

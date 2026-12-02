@@ -30,8 +30,18 @@ public static class AxamlPhase4Projection
                 DataGridColumn? column = type == typeof(DataGridTextColumn) ? new DataGridTextColumn() :
                     type == typeof(DataGridCheckBoxColumn) ? new DataGridCheckBoxColumn() : null;
                 if (column == null) continue;
-                var header = child.GetAttributeValue("Header");
-                if (header != null && !header.TrimStart().StartsWith('{')) column.Header = header;
+                foreach (var attribute in child.Attributes)
+                {
+                    if (!AxamlStyleValues.TryReadDataGridColumnValue(attribute.Name,
+                            System.Net.WebUtility.HtmlDecode(attribute.Value), out var value)) continue;
+                    switch (attribute.Name)
+                    {
+                        case "Header": column.Header = value; break;
+                        case "Width": column.Width = (DataGridLength)value!; break;
+                        case "SortMemberPath": column.SortMemberPath = (string)value!; break;
+                        case "CanUserSort": column.CanUserSort = (bool)value!; break;
+                    }
+                }
                 grid.Columns.Add(column);
             }
         }

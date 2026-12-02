@@ -7,7 +7,7 @@ using System.Linq;
 namespace FormDesigner.DesignerSystem.AxamlRoundTrip;
 
 public sealed record StyleSourceValue(string Id, string Label, string Value, AxamlTextSpan Span, char Quote,
-    FormResource? Resource, string? Target, string? Property, string? TemplateOwner = null);
+    FormResource? Resource, string? Target, string? Property, string? TemplateOwner = null, string? DataGridOwner = null);
 
 // Only direct Window declarations participate. Paths are local to the fixed Styles/Resources
 // slot, independent of offsets and of insertions/reorders in the visual tree.
@@ -39,12 +39,14 @@ public sealed partial class AxamlStyleValues
     {
         var result = new AxamlStyleValues();
         var root = syntax.Root;
-        if (!Is(root,"Window")) return result;
-        foreach (var group in root.Children.Where(n => Is(n,"Window.Resources") || Is(n,"Window.Styles")).GroupBy(n => n.LocalName))
+        var application = Is(root, "Application");
+        if (!application && !Is(root,"Window")) return result;
+        var resourcesSlot = application ? "Application.Resources" : "Window.Resources";
+        foreach (var group in root.Children.Where(n => Is(n,resourcesSlot) || Is(n,"Window.Styles")).GroupBy(n => n.LocalName))
         {
             if (group.Count() != 1) result.Notices.Add(group.Key + " — неоднозначная область.");
         }
-        var resources = root.Children.Where(n => Is(n,"Window.Resources")).ToArray();
+        var resources = root.Children.Where(n => Is(n,resourcesSlot)).ToArray();
         if (resources.Length == 1)
         {
             var entries = resources[0].Children;
@@ -80,7 +82,11 @@ public sealed partial class AxamlStyleValues
             for (var i = 0; i < styles[0].Children.Count; i++)
                 result.ReadStyle(syntax,styles[0].Children[i],i);
         }
-        result.ReadItemTemplateValues(syntax);
+        if (!application)
+        {
+            result.ReadItemTemplateValues(syntax);
+            result.ReadDataGridColumnValues(syntax);
+        }
         var ambiguous = result.Fields.GroupBy(f => f.Id).Where(g => g.Count() > 1).Select(g => g.Key).ToHashSet();
         result.Fields.RemoveAll(f => ambiguous.Contains(f.Id));
         if (ambiguous.Count != 0) result.Notices.Add("Повторяющиеся ключи доступны только для чтения.");
@@ -211,6 +217,11 @@ public sealed partial class AxamlStyleValues
                         if (PropertyExpressions.TryResource(setter.Value,PropertyExpressions.Classify(setter.Value),out var key) && key == r.Key)
                             FormStyleAuthoring.CheckSetter(candidate,style.Target,setter);
             }
+            else if (field.DataGridOwner != null)
+            {
+                if (!TryReadDataGridColumnValue(field.Property!, value, out _))
+                    throw new InvalidOperationException("Недопустимый литерал свойства колонки DataGrid.");
+            }
             else if (field.TemplateOwner != null)
             {
                 if (!CanEditTemplateValue(field.Target!, field.Property!, value))
@@ -222,8 +233,18 @@ public sealed partial class AxamlStyleValues
                 throw new InvalidOperationException("Изменение невозможно точно восстановить после Undo.");
             edits.Add(new(field.Span.Start,field.Span.Length,escaped));
         }
-        if (values.Keys.Except(catalog.Fields.Select(f => f.Id)).Any() || catalog.Fields.Select(f=>f.Id).Distinct().Count()!=catalog.Fields.Count)
+        if (values.Keys.Except(catalog.Fields.Select(f => f.Id)).Any(id => !IsArchivedColumnField(id, source)) ||
+            catalog.Fields.Select(f=>f.Id).Distinct().Count()!=catalog.Fields.Count)
             throw new InvalidOperationException("Неоднозначное соответствие исходному стилю или ресурсу.");
         return edits;
+    }
+
+    private static bool IsArchivedColumnField(string id, AxamlRoundTripDocument source)
+    {
+        if (!id.StartsWith("column/", StringComparison.Ordinal)) return false;
+        var owner = id.Split('/').ElementAtOrDefault(1);
+        return source.RemovedSources.Values.Any(archived => archived.Reference.Element.LocalName == "DataGrid" &&
+            (PropertyExpressionProjection.XamlAttribute(archived.Reference.Element, "Name") ??
+             archived.Reference.Element.GetAttributeValue("Name")) == owner);
     }
 }

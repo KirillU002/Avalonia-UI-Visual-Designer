@@ -1,0 +1,8 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="Fixture.FunctionalParity.ResourceCard">
+  <Grid RowDefinitions="*,Auto" Background="{DynamicResource FixtureFill}">
+    <Image Grid.Row="0" />
+    <TextBlock Grid.Row="1" Text="Application resource" Foreground="{StaticResource FixtureForeground}" />
+  </Grid>
+</UserControl>

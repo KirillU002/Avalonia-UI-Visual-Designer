@@ -27,7 +27,8 @@ public partial class MainWindowViewModel
         IsProjectToolboxId(id) ? ActiveUiCatalog?.ProjectControls.FirstOrDefault(c => c.Id == id) : null;
 
     public bool CanInsertAxamlToolboxItem(string type) => AxamlStructuralPolicy.CanInsertToolboxItem(type)
-        || IsAxamlRoundTripDocument && FindToolboxProjectComponent(type)?.CanInsert == true;
+        || ActiveAxamlSourceDocument is { } source && (AxamlStructuralPolicy.CanCreate(type, source.Recognition)
+            || FindToolboxProjectComponent(type)?.CanInsert == true);
 
     private void AddProjectToolboxItems(Dictionary<string, ToolboxGroupModel> groups)
     {
@@ -42,7 +43,7 @@ public partial class MainWindowViewModel
             {
                 ComponentAssemblySource.Project => "Компоненты проекта",
                 ComponentAssemblySource.ProjectReference => "Компоненты зависимых проектов",
-                ComponentAssemblySource.Package => "Сторонние библиотеки",
+                ComponentAssemblySource.Package or ComponentAssemblySource.RuntimeReference => "Сторонние библиотеки",
                 _ => "Импортированные DLL"
             };
             if (query.Length > 0 && !identity.FullName.Contains(query, StringComparison.OrdinalIgnoreCase)
@@ -62,7 +63,10 @@ public partial class MainWindowViewModel
                 TypeLabel = identity.AssemblyName,
                 Category = component.Kind,
                 Description = identity.FullName + " · " + identity.AssemblyName + "\n" + title + " · " + component.Kind
-                    + "\nМетаданные читаются без загрузки типа. Для размещённого компонента может быть доступен нативный снимок.",
+                    + (component.AssemblyVersion is { } version ? " · " + version : "")
+                    + (component.PackageIdentity is { } package ? "\nNuGet · " + package : "")
+                    + (catalog.RuntimeContext is not null && AxamlTypeRecognition.IsProjectDependency(component.Source) && identity.HasPublicDefaultConstructor
+                        ? "\nНативный снимок размещённого компонента требует разрешения." : "\nМетаданные доступны для просмотра."),
                 ProviderId = group.ProviderId,
                 ProviderBadge = "DLL",
                 ProjectInsertionAvailable = component.CanInsert && IsAxamlRoundTripDocument

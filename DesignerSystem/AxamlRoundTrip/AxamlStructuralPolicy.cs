@@ -8,10 +8,24 @@ namespace FormDesigner.DesignerSystem.AxamlRoundTrip;
 public static class AxamlStructuralPolicy
 {
     public static bool IsPanel(string type) => type is "Grid" or "Canvas" or "StackPanel" or "DockPanel" or "WrapPanel";
-    public static bool IsCollection(string type) => type is "ComboBox" or "ListBox";
+    public static bool IsCollection(string type) => CollectionItemType(type) != null;
+    internal static string? CollectionItemType(string type) => type switch
+    {
+        "ComboBox" => "ComboBoxItem",
+        "ListBox" => "ListBoxItem",
+        "TabControl" => "TabItem",
+        "TabStrip" => "TabStripItem",
+        "Menu" => "MenuItem",
+        "TreeView" => "TreeViewItem",
+        _ => null
+    };
+    internal static bool IsCollectionChild(string type) =>
+        type is "ComboBoxItem" or "ListBoxItem" or "TabItem" or "TabStripItem" or "MenuItem" or "TreeViewItem";
     internal static bool IsSingleChildHost(string type) => type is "Border" or "ContentControl" or "Viewbox"
-        or "ScrollViewer" or "LayoutTransformControl";
+        or "ScrollViewer" or "LayoutTransformControl" or "Expander" or "TransitioningContentControl";
     public static bool CanInsertToolboxItem(string type) => CanCreate(type == "Group" ? "Canvas" : type);
+    internal static bool CanCreate(string type, AxamlTypeRecognition recognition) =>
+        CanCreate(type) || type == "DataGrid" && recognition.ProjectFrameworkAssemblies.Contains("Avalonia.Controls.DataGrid");
 
     public static bool CanCreate(string type) => type is "Button" or "TextBox" or "TextBlock" or "CheckBox" or "Border" or "StackPanel" or "Grid" or "Canvas"
         or "ComboBoxItem" or "ListBoxItem" or "WrapPanel" or "UniformGrid" or "Label" or "ToggleButton" or "Separator"
@@ -20,7 +34,10 @@ public static class AxamlStructuralPolicy
         or "Rectangle" or "Ellipse" or "Line" or "Polygon" or "Polyline" or "Path" or "PathIcon" or "Arc" or "Sector"
         or "HyperlinkButton" or "RepeatButton" or "ScrollViewer" or "Expander" or "Viewbox"
         or "ReversibleStackPanel" or "LayoutTransformControl" or "TransitioningContentControl"
-        or "ContentControl" or "ButtonSpinner";
+        or "ContentControl" or "ButtonSpinner"
+        or "Carousel" or "ComboBox" or "ItemsControl" or "Menu" or "TabControl" or "TabStrip" or "TreeView" or "ListBox"
+        or "AccessText" or "ScrollBar" or "Image" or "DropDownButton" or "SplitButton"
+        or "TabItem" or "TabStripItem" or "MenuItem" or "TreeViewItem";
     public static AxamlElementSyntax? Host(AxamlElementSyntax parent)
     {
         var metadata=AxamlControlMetadata.Find(parent.LocalName);
@@ -44,8 +61,9 @@ public static class AxamlStructuralPolicy
             && !(k=="Items" && element.Children.Any(c=>AxamlControlMetadata.Find(element.LocalName)!.IsChildProperty(c))));
         var mapped=document.SourceMap.Controls.Select(r=>r.Element).ToHashSet();
         var unknown=host is not null && host.Children.Any(c=>!AxamlImportStructureReport.IsPropertyElement(c)&&!mapped.Contains(c));
-        var simpleItems=!collection||host is not null&&host.Children.Where(c=>!AxamlImportStructureReport.IsPropertyElement(c))
-            .All(c=>c.LocalName==element.LocalName+"Item"&&c.Children.Count==0);
+        var simpleItems = !collection || host is not null && host.Children.Where(c=>!AxamlImportStructureReport.IsPropertyElement(c))
+            .All(c=>c.LocalName==CollectionItemType(element.LocalName) && c.Children.Count==0 &&
+                string.IsNullOrWhiteSpace(host.IsSelfClosing ? "" : document.OriginalText[c.ContentStart..(c.IsSelfClosing ? c.ContentStart : c.EndTagSpan.Start)]));
         var text=host is null||host.IsSelfClosing?"":document.OriginalText.Substring(host.ContentStart,host.EndTagSpan.Start-host.ContentStart);
         // Text/CDATA and processing instructions have ambiguous ownership; comments stay at their original slots.
         var residual=host is null?"":text;
@@ -78,9 +96,12 @@ public static class AxamlStructuralPolicy
             foreach(var a in e.Attributes.Where(a=>a.Name=="xmlns"||a.Name.StartsWith("xmlns:",StringComparison.Ordinal)))scope.TryAdd(a.Name,a.Value);
         return scope;
     }
-    internal static bool CompatibleNamespaceScope(AxamlElementSyntax element,AxamlElementSyntax target)
+    internal static bool CompatibleNamespaceScope(AxamlElementSyntax element,AxamlElementSyntax target,
+        IReadOnlyDictionary<string,string>? rootAdditions = null)
     {
         var destination=Namespaces(target);
+        if (rootAdditions != null)
+            foreach (var addition in rootAdditions) destination.TryAdd(addition.Key, addition.Value);
         string? Inherited(AxamlElementSyntax? e,string key){for(;e is not null;e=e.Parent)if(e.GetAttributeValue(key)is {} v)return v;return null;}
         foreach(var key in new[]{"xml:space"})
             if(element.FindAttribute(key)is null&&Inherited(element.Parent,key)!=Inherited(target,key))return false;
