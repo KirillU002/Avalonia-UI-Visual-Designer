@@ -103,6 +103,7 @@ public static partial class AxamlLayoutProjection
             }
             if (view is ComboBox or ListBox or Carousel or TabStrip && view is SelectingItemsControl combo)
                 AxamlPhase4Projection.SelectStaticItem(combo, reference!, model, children, source.SourceMap);
+            if (reference?.ProjectComponent != null) return view;
             FormDesigner.DesignerSystem.Metadata.PropertyExpressions.ApplyPreview(view,model,type);
             if (reference != null && view is ItemsControl templateOwner) source.StyleCatalog.ProjectItemTemplate(reference.Element,templateOwner,source.OriginalText);
             if (reference != null) FormDesigner.DesignerSystem.Metadata.FormStyleProjection.Apply(view,source.StyleCatalog.Sheet,model.Id,model.Name,type,reference);
@@ -222,7 +223,7 @@ public static partial class AxamlLayoutProjection
 
     private static bool IsExplicitOrChanged(AxamlSourceReference reference, DesignControlModel model, string key)
     {
-        var property = AxamlRoundTripPropertyMap.PropertiesFor(reference.Element.LocalName).FirstOrDefault(p => p.Key == key);
+        var property = AxamlRoundTripPropertyMap.PropertiesFor(reference.PropertyType).FirstOrDefault(p => p.Key == key);
         return property is not null && reference.Capability.CanEditProperty(key) && (reference.Element.FindAttribute(key) is not null
             || reference.SnapshotValues.TryGetValue(key, out var before) && before != property.Read(model));
     }
@@ -232,7 +233,7 @@ public static partial class AxamlLayoutProjection
         var literal = reference?.Element.GetAttributeValue(name);
         if (reference is not null && reference.Capability.CanEditProperty(name))
         {
-            var property = AxamlRoundTripPropertyMap.PropertiesFor(reference.Element.LocalName).FirstOrDefault(p => p.Key == name);
+            var property = AxamlRoundTripPropertyMap.PropertiesFor(reference.PropertyType).FirstOrDefault(p => p.Key == name);
             if (property?.Metadata is not null && !model.CustomProperties.Any(p => p.Key == name)) return; // Pending Reset: leave native style/inheritance intact.
             if (property is not null && reference.SnapshotValues.TryGetValue(name, out var before) && before != property.Read(model)) literal = property.Read(model);
         }

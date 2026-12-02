@@ -181,6 +181,7 @@ internal static partial class Program
         private readonly VsHostWindow _window;
         private readonly VsHostBridge _bridge;
         private NamedPipeProtocolConnection? _wire;
+        private MemoryStream? _responseStream;
         public bool IsDisposed => (bool)typeof(VsHostBridge).GetField("_disposed", BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(_bridge)!;
         public Bridge4FFixture()
         {
@@ -192,19 +193,30 @@ internal static partial class Program
                 ? Send(kind, id, new DocumentChangedPayload { Text = text, Version = version, Checksum = DesignerHostProtocol.ComputeChecksum(text) })!
                 : Send(kind, id, CreateVsHostOpenDocumentPayload(text, version))!;
         public T? Payload<T>(DesignerHostEnvelope response) => _wire!.GetPayload<T>(response);
-        public DesignerHostEnvelope? Send<T>(string kind, string id, T payload, bool responseExpected = true)
+        public DesignerHostEnvelope Apply()
+        {
+            Pump(_bridge.ApplyAsync());
+            _responseStream!.Position = _responseOffset;
+            return _wire!.ReceiveAsync().GetAwaiter().GetResult()!;
+        }
+
+        private long _responseOffset;
+
+        public DesignerHostEnvelope? Send<T>(string kind, string id, T payload, bool responseExpected = true, string? requestId = null)
         {
             // Serialize the request through the production codec as well.
             using var requestStream = new MemoryStream();
             using var requestWire = new NamedPipeProtocolConnection(requestStream);
-            requestWire.SendAsync(kind, Guid.NewGuid().ToString("N"), id, payload).GetAwaiter().GetResult();
+            requestWire.SendAsync(kind, requestId ?? Guid.NewGuid().ToString("N"), id, payload).GetAwaiter().GetResult();
             requestStream.Position = 0;
             var request = requestWire.ReceiveAsync().GetAwaiter().GetResult()!;
             _wire?.Dispose();
             var stream = new MemoryStream(); _wire = new NamedPipeProtocolConnection(stream);
+            _responseStream = stream;
             typeof(VsHostBridge).GetField("_connection", BindingFlags.NonPublic | BindingFlags.Instance)!.SetValue(_bridge, _wire);
             Pump((Task)typeof(VsHostBridge).GetMethod("HandleMessageAsync", BindingFlags.NonPublic | BindingFlags.Instance)!.Invoke(_bridge, new object[] { request })!);
             if (!responseExpected) return null;
+            _responseOffset = stream.Position;
             stream.Position = 0;
             return _wire.ReceiveAsync().GetAwaiter().GetResult();
         }

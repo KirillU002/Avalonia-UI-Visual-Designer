@@ -69,7 +69,7 @@ public sealed partial class AxamlPatchWriter
             }
 
             var control = ToRuntimeModel(fileControl);
-            if (AxamlRoundTripPropertyMap.PropertiesFor(reference.Element.LocalName).Any(p => reference.Capability.CanEditProperty(p.Key) && !ExpressionManaged(reference,control,p)
+            if (AxamlRoundTripPropertyMap.PropertiesFor(reference.PropertyType).Any(p => reference.Capability.CanEditProperty(p.Key) && !ExpressionManaged(reference,control,p)
                 && reference.SnapshotValues.TryGetValue(p.Key, out var before) && p.Read(control) != before
                 && !p.TryWrite(new DesignControlModel { UsesSourceLayout = true }, p.Read(control))))
             {
@@ -78,7 +78,7 @@ public sealed partial class AxamlPatchWriter
             }
             if (fileControl.Type != reference.ControlType || (fileControl.ParentId ?? "") != (reference.ParentId ?? "")
                 || reference.SnapshotValues.TryGetValue("@ChildLayoutMode", out var layout) && layout != fileControl.ChildLayoutMode
-                || AxamlRoundTripPropertyMap.PropertiesFor(reference.Element.LocalName).Any(property =>
+                || AxamlRoundTripPropertyMap.PropertiesFor(reference.PropertyType).Any(property =>
                     !reference.Capability.CanEditProperty(property.Key) && !ExpressionManaged(reference,control,property)
                     && reference.SnapshotValues.TryGetValue(property.Key, out var original) && property.Read(control) != original))
             {
@@ -87,7 +87,7 @@ public sealed partial class AxamlPatchWriter
             }
             // A new x:Null literal requires the matching namespace in the original scope.
             // Do not generate an undefined prefix or regenerate the user's document.
-            var addsNull = AxamlRoundTripPropertyMap.PropertiesFor(reference.Element.LocalName).Any(p =>
+            var addsNull = AxamlRoundTripPropertyMap.PropertiesFor(reference.PropertyType).Any(p =>
                 !IsMetadataReset(p, reference, control) && p.Read(control) == "{x:Null}" && reference.SnapshotValues.TryGetValue(p.Key, out var beforeNull)
                     && (beforeNull != "{x:Null}" || AddsMetadataLocal(p, reference, control)));
             if (addsNull)
@@ -185,7 +185,7 @@ public sealed partial class AxamlPatchWriter
     {
         var additions = new List<(string Name, string Value)>();
         AppendExpressionEdits(reference,current,edits,additions);
-        foreach (var property in AxamlRoundTripPropertyMap.PropertiesFor(reference.Element.LocalName))
+        foreach (var property in AxamlRoundTripPropertyMap.PropertiesFor(reference.PropertyType))
         {
             if (ExpressionManaged(reference,current,property)
                 || skipPlacement && Placement(property.Key) || !reference.Capability.CanEditProperty(property.Key))

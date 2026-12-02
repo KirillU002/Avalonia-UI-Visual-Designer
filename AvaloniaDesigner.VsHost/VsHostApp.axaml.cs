@@ -35,6 +35,7 @@ public sealed class VsHostApp : Application
             var bridge = new VsHostBridge(viewModel, window, VsHostStartupOptions.Current.PipeName);
             window.ApplyRequested += async (_, _) => await bridge.ApplyAsync();
             window.ReloadRequested += async (_, _) => await bridge.RequestReloadAsync();
+            window.ProjectRefreshRequested += async (_, _) => await bridge.RequestProjectRefreshAsync();
             window.Closed += (_, _) => bridge.Dispose();
             bridge.Start();
             desktop.MainWindow = window;

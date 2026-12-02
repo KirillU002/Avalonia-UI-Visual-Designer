@@ -56,7 +56,7 @@ public sealed partial class AxamlPatchWriter
                     var moved=(file.ParentId??"")!=(reference.ParentId??"");
                     if(file.Type!=reference.ControlType)throw new InvalidOperationException("Изменение типа существующего AXAML узла запрещено.");
                     if(reference.SnapshotValues.TryGetValue("@ChildLayoutMode",out var mode)&&mode!=file.ChildLayoutMode)throw new InvalidOperationException("Изменение layout semantics существующего узла запрещено.");
-                    foreach(var p in AxamlRoundTripPropertyMap.PropertiesFor(element.LocalName))
+                    foreach(var p in AxamlRoundTripPropertyMap.PropertiesFor(reference.PropertyType))
                     {
                         if(moved&&Placement(p.Key)||ExpressionManaged(reference,runtime,p))continue;
                         if(reference.SnapshotValues.TryGetValue(p.Key,out var before)&&p.Read(runtime)!=before
@@ -139,16 +139,21 @@ public sealed partial class AxamlPatchWriter
                     return ApplyFragment(Raw(entry,span),span.Start,planned);
                 }
                 var file=models[id];var type=source.PendingTypes.GetValueOrDefault(id)??file.Type;
-                if(!AxamlStructuralPolicy.CanCreate(type))throw new InvalidOperationException("Тип не поддерживает безопасную вставку: "+type);
-                var raw=factory?.Invoke(file,type)??CreateFragment(file,source.Syntax.NewLine,"",source.Syntax.IndentUnit,true);
+                var project = type.StartsWith("project-ui:", StringComparison.Ordinal)
+                    ? source.Recognition.ProjectControls.FirstOrDefault(c => c.Id == type && c.CanInsert) : null;
+                if(project == null && !AxamlStructuralPolicy.CanCreate(type))throw new InvalidOperationException("Тип не поддерживает безопасную вставку: "+type);
+                var raw=project != null ? CreateProjectFragment(source.Recognition, project.Identity, destination)
+                    : factory?.Invoke(file,type)??CreateFragment(file,source.Syntax.NewLine,"",source.Syntax.IndentUnit,true);
+                var scope=AxamlStructuralPolicy.Namespaces(destination);
                 // Only new descriptor output is adapted; imported XML is never serialized.
-                var wrapper="<Window xmlns=\"https://github.com/avaloniaui\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\">";
+                var wrapper="<Window xmlns=\"https://github.com/avaloniaui\" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\""
+                    + (project == null ? "" : string.Concat(scope.Where(p => p.Key.StartsWith("xmlns:", StringComparison.Ordinal) && p.Key != "xmlns:x")
+                        .Select(p => " " + p.Key + "=\"" + System.Security.SecurityElement.Escape(p.Value) + "\""))) + ">";
                 var parsed=AxamlSyntaxDocument.Parse(wrapper+raw+"</Window>");var node=parsed.Root.Children.Single();
                 var generated=new List<StructuralEdit>();AppendPlacement(generated,node,file,destination,rawOffset:wrapper.Length);
                 var namespaceText="";
-                var scope=AxamlStructuralPolicy.Namespaces(destination);
                 if(!scope.TryGetValue("xmlns",out var ns)||ns!="https://github.com/avaloniaui")namespaceText+=" xmlns=\"https://github.com/avaloniaui\"";
-                if(!scope.TryGetValue("xmlns:x",out var x)||x!="http://schemas.microsoft.com/winfx/2006/xaml")namespaceText+=" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\"";
+                if(project == null && (!scope.TryGetValue("xmlns:x",out var x)||x!="http://schemas.microsoft.com/winfx/2006/xaml"))namespaceText+=" xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\"";
                 if(namespaceText.Length>0)generated.Add(new(node.OpeningTagSpan.Start+1+node.Name.Length-wrapper.Length,0,new(namespaceText,new())));
                 var fragment=ApplyFragment(new(raw,new(){{id,raw.IndexOf('<')}}),0,generated);
                 var lines=fragment.Text.Replace("\r\n","\n",StringComparison.Ordinal).Split('\n');
@@ -182,6 +187,23 @@ public sealed partial class AxamlPatchWriter
         }
         catch(Exception error)when(error is InvalidOperationException or ArgumentException or FormatException or XmlException or AxamlSyntaxException)
         {return AxamlPatchResult.Unsafe(source.OriginalText,new[]{new AxamlRoundTripDiagnostic("AXAML_STRUCTURE_BLOCKED",AxamlDiagnosticSeverity.Warning,error.Message)});}
+    }
+
+    private static string CreateProjectFragment(AxamlTypeRecognition recognition, AxamlTypeIdentity identity, AxamlElementSyntax destination)
+    {
+        XmlConvert.VerifyNCName(identity.Name);
+        var scope = AxamlStructuralPolicy.Namespaces(destination);
+        var existing = scope.FirstOrDefault(pair => pair.Key.StartsWith("xmlns:", StringComparison.Ordinal)
+            && pair.Key != "xmlns:x" && recognition.Resolve(pair.Value, identity.Name) == identity).Key;
+        if (existing != null)
+            return "<" + existing["xmlns:".Length..] + ":" + identity.Name + "/>";
+
+        var uri = "clr-namespace:" + identity.Namespace + ";assembly=" + identity.AssemblyName;
+        if (recognition.Resolve(uri, identity.Name) != identity)
+            throw new InvalidOperationException("CLR-имя компонента неоднозначно.");
+        var prefix = "project";
+        for (var suffix = 2; scope.ContainsKey("xmlns:" + prefix); suffix++) prefix = "project" + suffix;
+        return "<" + prefix + ":" + identity.Name + " xmlns:" + prefix + "=\"" + System.Security.SecurityElement.Escape(uri) + "\"/>";
     }
     private static Fragment ApplyFragment(Fragment original,int offset,IEnumerable<StructuralEdit> changes)
     {

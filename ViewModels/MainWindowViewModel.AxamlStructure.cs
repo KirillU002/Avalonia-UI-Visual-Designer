@@ -23,7 +23,7 @@ public partial class MainWindowViewModel
     public bool IsAxamlStructureBusy { get; private set; }
     public AxamlStructuralCapability GetAxamlStructuralCapability(string? id)=>_activeAxamlRoundTripDocument is {} source
         ?AxamlStructuralPolicy.Inspect(source,id):new(false,false,false,false,false,false,false,false,"Не AXAML document.");
-    private string AxamlSourceType(DesignControlModel control)=>_activeAxamlRoundTripDocument?.SourceMap.TryGet(control.Id,out var r)==true?r.Element.LocalName
+    private string AxamlSourceType(DesignControlModel control)=>_activeAxamlRoundTripDocument?.SourceMap.TryGet(control.Id,out var r)==true?r.PropertyType
         :(_axamlBufferSource??_activeAxamlRoundTripDocument)?.PendingTypes.GetValueOrDefault(control.Id)??control.Type;
     private string CreateAxamlDescriptorFragment(DesignerControlFileModel file,string type)
     {
@@ -60,13 +60,12 @@ public partial class MainWindowViewModel
             var moved=start+patch.Edits.Where(e=>e.Start<start&&e.End<=start).Sum(e=>e.NewText.Length-e.Length);
             if(elements.TryGetValue(moved,out var element))identities["@path:"+AxamlImportStructureReport.PathOf(element)]=r.ControlId;
         }
-        var imported=_axamlImportService.ImportParsed(syntax,baseline.SourcePath,identities);
+        var imported=_axamlImportService.ImportParsed(syntax,baseline.SourcePath,identities,baseline.Recognition);
         if(!imported.CapabilityReport.CanOpen||imported.Document.Controls.Count!=model.Controls.Count
             ||!imported.Document.Controls.Select(c=>c.Id).ToHashSet().SetEquals(model.Controls.Select(c=>c.Id)))
             throw new InvalidOperationException("Структурная операция не сохранила однозначные source identities.");
         var expected=model.Controls.ToDictionary(c=>c.Id);
         if(imported.Document.Controls.Any(c=>(c.ParentId??"")!=(expected[c.Id].ParentId??"")))throw new InvalidOperationException("Source ParentId не соответствует структурной операции.");
-        imported.RoundTripDocument.Recognition = baseline.Recognition;
         imported.RoundTripDocument.SetTextEncoding(baseline.TextEncoding);
         AxamlPatchWriter.RebaseExpressionSnapshots(imported.RoundTripDocument,model);
         return imported.RoundTripDocument;
@@ -96,7 +95,7 @@ public partial class MainWindowViewModel
         foreach(var file in candidate.Controls.Where(c=>!existingIds.Contains(c.Id)))
         {
             var reference=projection.SourceMap.ByControlId[file.Id];var runtime=FromControlFileModel(file);
-            foreach(var property in AxamlRoundTripPropertyMap.PropertiesFor(reference.Element.LocalName)
+            foreach(var property in AxamlRoundTripPropertyMap.PropertiesFor(reference.PropertyType)
                 .Where(p=>p.Metadata is not null&&(p.ResolveExistingAttribute(reference.Element)is not null||reference.PropertyElements.ContainsKey(p.Key))))
                 if(!property.TryWrite(runtime,reference.SnapshotValues[property.Key])){StatusText="Невозможно восстановить literal нового source узла: "+property.Key;return false;}
             file.CustomProperties=ToControlFileModel(runtime).CustomProperties;
@@ -145,7 +144,8 @@ public partial class MainWindowViewModel
     {
         if(type=="Group")type="Canvas";
         if (_activeAxamlRoundTripDocument == null) return null;
-        if (!AxamlStructuralPolicy.CanCreate(type))
+        var project = FindToolboxProjectComponent(type);
+        if (!AxamlStructuralPolicy.CanCreate(type) && project?.CanInsert != true)
         {
             StatusText = $"Для {type} вставка в исходный AXAML пока недоступна.";
             return null;
@@ -155,11 +155,19 @@ public partial class MainWindowViewModel
         var parent=GetControl(parentId);var parentType=parent is null?"Canvas":AxamlSourceType(parent);
         if(AxamlStructuralPolicy.IsCollection(parentType)&&type!=(parentType=="ComboBox"?"ComboBoxItem":"ListBoxItem"))
         {StatusText="Коллекция принимает только поддерживаемый Item type.";return null;}
-        var model=CreateDefaultControl(type is "Canvas" or "ComboBoxItem" or "ListBoxItem"?"Group":type);
-        model.Name=GetUniqueAxamlControlName(type);model.ParentId=parentId??"";
+        var model = project == null ? CreateDefaultControl(type is "Canvas" or "ComboBoxItem" or "ListBoxItem"?"Group":type)
+            : AxamlImportService.CreateSourceControlDefaults("TextBlock");
+        model.Name = project?.Identity.Name ?? GetUniqueAxamlControlName(type);
+        model.ParentId=parentId??"";
+        if (project != null) model.Text = project.Identity.FullName;
         if(type is "Border" or "StackPanel" or "Grid" or "Canvas")model.Text="";
-        if(type=="Canvas")model.Type="Group";
-        model.UsesSourceLayout=true;model.ChildLayoutMode=AxamlStructuralPolicy.IsPanel(type)?SourceLayoutMode(type):type is "Border" or "ListBoxItem"?DesignerLayoutModes.Absolute:"";
+        if (project == null && AxamlControlMetadata.Find(type) is { } sourceType)
+        {
+            model.Type = sourceType.ProjectionType;
+            model.ChildLayoutMode = sourceType.ContainerKind != AxamlContainerKind.None && type != "Button"
+                ? DesignerLayoutModes.GetModeForControlType(model.Type) : "";
+        }
+        model.UsesSourceLayout = true;
         var candidate=AxamlCandidate();var file=ToControlFileModel(model);
         PlaceAxamlCandidate(file,parentId,x,y,candidate,index);
         candidate.Controls.Add(file);

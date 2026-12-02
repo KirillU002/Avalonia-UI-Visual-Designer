@@ -24,6 +24,8 @@ public partial class MainWindowViewModel
     private void RefreshSourceTree(bool force = false)
     {
         var syntax = ActiveAxamlSourceDocument?.Syntax;
+        if (!ReferenceEquals(_toolboxAxamlCatalog, ActiveAxamlSourceDocument?.Recognition))
+            RefreshToolboxItemsFromRegistry();
         if (!force && ReferenceEquals(syntax,_sourceTreeSyntax)) return;
         _sourceTreeSyntax = syntax;
         if (ActiveAxamlSourceDocument is {} active && Registry is DesignerSystem.Infrastructure.DesignerRegistry registry)
@@ -77,13 +79,19 @@ public partial class MainWindowViewModel
             {
                 lines.Add(identity.FullName + " · " + identity.AssemblyName);
                 if (identity.BaseType.Length != 0) lines.Add("Базовый тип · " + identity.BaseType);
+                if (document.Recognition.ProjectControls.FirstOrDefault(c => c.Identity == identity) is { } component)
+                    lines.Add("Компонент · " + component.Kind + " · " + component.Source);
             }
             else lines.Add("Тип или свойство не разрешены. Исходный XML сохранён.");
+            if (document.Recognition.ResolveRootClass(node) is { } rootClass)
+                lines.Add("x:Class · " + rootClass.Identity.FullName + " · " + rootClass.Identity.AssemblyName);
             if (node == document.SourceMap.CanvasElement)
                 lines.Add("Корневой Canvas показан в Preview. Вставка дочернего узла · " +
                     (GetAxamlStructuralCapability(null).CanAddChild ? "да" : "нет"));
             else if (reference == null)
                 lines.Add("Исходный узел доступен для просмотра. Отдельная визуальная проекция и структурные операции недоступны.");
+            else if (reference.ProjectComponent != null)
+                lines.Add("На поверхности показано обозначение компонента. Нативный Preview недоступен.");
             else
             {
                 var edits = reference.EditableProperties.ToArray();
@@ -94,7 +102,7 @@ public partial class MainWindowViewModel
             lines.Add("Экспорт через дескриптор в JSON Designer · " + (capabilities.DescriptorExportable ? "доступен" : "отсутствует"));
             foreach(var attr in node.Attributes)
                 lines.Add(attr.Name + " = " + document.OriginalText.Substring(attr.ValueSpan.Start,attr.ValueSpan.Length));
-            if (identity != null) lines.Add("Метаданные · " + string.Join(", ",identity.Properties));
+            if (identity != null) lines.Add("Метаданные · " + string.Join(", ", document.Recognition.GetProperties(identity)));
             lines.AddRange(document.Recognition.Diagnostics);
             return string.Join(Environment.NewLine,lines);
         }
@@ -112,6 +120,7 @@ public partial class MainWindowViewModel
         {
             document.Recognition.InspectAssembly(path);
             NotifySourceInspector();
+            RefreshToolboxItemsFromRegistry();
             StatusText = "Прочитаны метаданные " + Path.GetFileName(path);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or BadImageFormatException or InvalidOperationException)

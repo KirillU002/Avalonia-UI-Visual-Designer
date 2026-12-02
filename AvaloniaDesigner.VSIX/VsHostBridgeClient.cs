@@ -88,13 +88,7 @@ internal sealed class VsHostBridgeClient : IDisposable
         await EnsureConnectedAsync().ConfigureAwait(false);
         Log?.Invoke($"VSIX_OPEN_DOCUMENT_SENT path={snapshot.FilePath}; version={snapshot.Version}");
         Log?.Invoke($"IPC_OPEN_DOCUMENT_SEND documentId={snapshot.DocumentId}; version={snapshot.Version}; textLength={snapshot.Text.Length}; checksum={snapshot.Checksum}");
-        var response = await SendRequestAsync(DesignerHostMessageTypes.OpenDocument, snapshot.DocumentId, new OpenDocumentPayload
-        {
-            FilePath = snapshot.FilePath,
-            Text = snapshot.Text,
-            Version = snapshot.Version,
-            Checksum = snapshot.Checksum
-        }).ConfigureAwait(false);
+        var response = await SendRequestAsync(DesignerHostMessageTypes.OpenDocument, snapshot.DocumentId, ToOpenDocument(snapshot)).ConfigureAwait(false);
 
         if (string.Equals(response.MessageType, DesignerHostMessageTypes.Error, StringComparison.Ordinal))
             throw new InvalidOperationException(_connection!.GetPayload<ErrorPayload>(response)?.Message ?? "VsHost failed to open AXAML.");
@@ -108,16 +102,22 @@ internal sealed class VsHostBridgeClient : IDisposable
     {
         await EnsureConnectedAsync().ConfigureAwait(false);
         Log?.Invoke($"IPC_RELOAD_DOCUMENT_SEND documentId={snapshot.DocumentId}; version={snapshot.Version}; textLength={snapshot.Text.Length}; checksum={snapshot.Checksum}");
-        var response = await SendRequestAsync(DesignerHostMessageTypes.ReloadDocument, snapshot.DocumentId, new OpenDocumentPayload
-        {
-            FilePath = snapshot.FilePath,
-            Text = snapshot.Text,
-            Version = snapshot.Version,
-            Checksum = snapshot.Checksum
-        }).ConfigureAwait(false);
+        var response = await SendRequestAsync(DesignerHostMessageTypes.ReloadDocument, snapshot.DocumentId, ToOpenDocument(snapshot)).ConfigureAwait(false);
         if (response.MessageType == DesignerHostMessageTypes.Error)
             throw new InvalidOperationException(_connection!.GetPayload<ErrorPayload>(response)?.Message ?? "AXAML reload failed.");
     }
+
+    private static OpenDocumentPayload ToOpenDocument(VsDocumentSnapshot snapshot) => new()
+    {
+        FilePath = snapshot.FilePath,
+        Text = snapshot.Text,
+        Version = snapshot.Version,
+        Checksum = snapshot.Checksum,
+        ProjectPath = snapshot.Project?.ProjectPath ?? string.Empty,
+        ProjectName = snapshot.Project?.ProjectName ?? string.Empty,
+        TargetFramework = snapshot.Project?.TargetFramework ?? string.Empty,
+        ProjectContext = snapshot.Project?.ProjectContext
+    };
 
     private async Task<DesignerHostEnvelope> SendRequestAsync<TPayload>(string messageType, string documentId, TPayload payload)
     {

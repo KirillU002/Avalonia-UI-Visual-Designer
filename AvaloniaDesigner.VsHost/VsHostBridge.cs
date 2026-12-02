@@ -132,6 +132,16 @@ public sealed partial class VsHostBridge : IDisposable
         SetStatus("Запрошен актуальный AXAML из Visual Studio...");
     }
 
+    public Task RequestProjectRefreshAsync()
+    {
+        if (_pendingPatch != null || HasUnappliedSourceChanges())
+        {
+            SetStatus("Перед обновлением компонентов примените изменения AXAML и дождитесь подтверждения Visual Studio.");
+            return Task.CompletedTask;
+        }
+        return RequestReloadAsync();
+    }
+
     private string _documentId = string.Empty;
 
     private async Task AcceptAndRunAsync()
@@ -301,7 +311,31 @@ public sealed partial class VsHostBridge : IDisposable
             }
             Log("VSHOST_DOCUMENT_RECEIVED", $"path={document.FilePath}; version={document.Version}; targetFramework={document.TargetFramework}");
             Log("VSHOST_AXAML_IMPORT_START", $"path={document.FilePath}; length={document.Text.Length}");
-            var result = _importService.Import(document.Text, document.FilePath);
+            AxamlTypeRecognition? recognition = null;
+            if (document.ProjectContext is { } context && !string.IsNullOrWhiteSpace(document.ProjectPath))
+            {
+                var activeSession = _viewModel.ActiveSession;
+                var revision = activeSession.Revision;
+                var activeDocument = _document;
+                var inputs = new ProjectAssemblyContext(document.ProjectPath, context.TargetPath, context.OutputPath,
+                    context.AssemblyName, document.TargetFramework, context.AssetsFile);
+                recognition = await Task.Run(() =>
+                {
+                    var catalog = ProjectAssemblyDiscovery.Discover(inputs);
+                    _ = catalog.ProjectControls.Count;
+                    return catalog;
+                }, _cancellation.Token);
+                if (_disposed || _pendingPatch != null || !ReferenceEquals(activeDocument, _document)
+                    || !ReferenceEquals(activeSession, _viewModel.ActiveSession) || revision != activeSession.Revision
+                    || request.MessageType != DesignerHostMessageTypes.ReloadDocument && HasUnappliedSourceChanges())
+                {
+                    if (!_disposed)
+                        await SendErrorAsync(request, "PROJECT_CONTEXT_STALE", "Документ изменился при обнаружении компонентов. Откройте его заново после применения правок.");
+                    return;
+                }
+                Log("VSHOST_PROJECT_COMPONENTS", $"count={recognition.ProjectControls.Count}; diagnostics={recognition.Diagnostics.Count}");
+            }
+            var result = _importService.Import(document.Text, document.FilePath, recognition: recognition);
             if (!result.CapabilityReport.CanOpen)
             {
                 var details = string.Join(Environment.NewLine, result.CapabilityReport.Entries.Select(entry => entry.Message));
@@ -322,7 +356,8 @@ public sealed partial class VsHostBridge : IDisposable
             _documentId = documentId;
             _sessionId = _viewModel.DocumentSessionId;
             Log("AXAML_SESSION_CREATED", $"documentId={documentId}; session={_sessionId}; kind={_viewModel.DocumentKind}; version={document.Version}; checksum={document.Checksum}");
-            SetStatus(result.CapabilityReport.StatusMessage);
+            SetStatus(recognition is { Diagnostics.Count: > 0 }
+                ? result.CapabilityReport.StatusMessage + " " + recognition.Diagnostics[0] : result.CapabilityReport.StatusMessage);
             Log("AXAML_IMPORT_CAPABILITY", $"level={result.CapabilityReport.Level}; supported={result.Document.Controls.Count}; opaque={result.Diagnostics.Count(d => d.Code == "AXAML_IMPORT_UNKNOWN_NODE_PRESERVED")}; warnings={result.CapabilityReport.Entries.Count(e => e.Level != AxamlCapabilityLevel.FullyEditable)}; errors=0");
             Log("VSHOST_AXAML_IMPORT_SUCCESS", $"controls={result.Document.Controls.Count}; capability={result.CapabilityReport.Level}");
             Log("VSHOST_SURFACE_ATTACHED", $"document={documentId}; surface=FormDesigner.Views.DesignerSurface");

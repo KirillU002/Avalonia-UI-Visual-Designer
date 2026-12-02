@@ -2645,6 +2645,7 @@ public partial class MainWindow : Window
     {
         if (DataContext is not MainWindowViewModel || VM.IsUserPreviewMode) return;
         if (sender is not Border border || border.DataContext is not ToolboxItem item || !e.GetCurrentPoint(border).Properties.IsLeftButtonPressed) return;
+        if (!VM.TryBeginProjectToolboxDrag(item)) { e.Handled = true; return; }
         TraceDesignerInteraction("DESIGNER_POINTER_PRESSED", e, "toolbox");
         BeginToolboxInteraction(e);
         var data = new DataObject();
@@ -2751,7 +2752,7 @@ public partial class MainWindow : Window
         }
 
         if (VM.IsAxamlRoundTripDocument && e.Data.Get(ControlTypeDataFormat) is string sourceType &&
-            !FormDesigner.DesignerSystem.AxamlRoundTrip.AxamlStructuralPolicy.CanInsertToolboxItem(sourceType))
+            !VM.CanInsertAxamlToolboxItem(sourceType))
         {
             e.DragEffects = DragDropEffects.None;
             e.Handled = true;
@@ -2787,7 +2788,7 @@ public partial class MainWindow : Window
             return;
 
         if (VM.IsAxamlRoundTripDocument && e.Data.Get(ControlTypeDataFormat) is string sourceType &&
-            !FormDesigner.DesignerSystem.AxamlRoundTrip.AxamlStructuralPolicy.CanInsertToolboxItem(sourceType))
+            !VM.CanInsertAxamlToolboxItem(sourceType))
         {
             e.DragEffects = DragDropEffects.None;
             e.Handled = true;

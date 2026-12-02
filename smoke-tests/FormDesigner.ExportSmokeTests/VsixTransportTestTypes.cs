@@ -13,5 +13,6 @@ namespace AvaloniaDesigner.VSIX
         public string Text { get; set; } = string.Empty;
         public long Version { get; set; }
         public string Checksum { get; set; } = string.Empty;
+        public AvaloniaDesigner.Host.Protocol.OpenDocumentPayload? Project { get; set; }
     }
 }

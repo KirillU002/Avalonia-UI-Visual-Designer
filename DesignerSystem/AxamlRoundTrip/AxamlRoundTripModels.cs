@@ -106,6 +106,8 @@ public sealed class AxamlSourceReference
     public string ControlType { get; }
     public string? ParentId { get; internal set; }
     public AxamlElementSyntax Element { get; }
+    public ProjectControlDescriptor? ProjectComponent { get; internal init; }
+    internal string PropertyType => ProjectComponent is null ? Element.LocalName : AxamlImportService.ProjectPlaceholderType;
     public Dictionary<string, string> SnapshotValues { get; } = new(StringComparer.Ordinal);
     public Dictionary<string, FormDesigner.DesignerSystem.Metadata.PropertyExpressionValue> ExpressionValues { get; } = new(StringComparer.Ordinal);
     public Dictionary<string, AxamlPropertyElementInfo> PropertyElements { get; } = new(StringComparer.Ordinal);

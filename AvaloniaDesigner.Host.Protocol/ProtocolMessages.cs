@@ -84,6 +84,20 @@ public sealed class OpenDocumentPayload
     public string ProjectName { get; set; } = string.Empty;
     public string TargetFramework { get; set; } = string.Empty;
     public string AvaloniaVersion { get; set; } = string.Empty;
+    public ProjectContextPayload? ProjectContext { get; set; }
+}
+
+// Optional v1 extension. Paths and evaluated identifiers only; never build inputs or credentials.
+public sealed class ProjectContextPayload
+{
+    public string SolutionPath { get; set; } = string.Empty;
+    public string AssemblyName { get; set; } = string.Empty;
+    public string RootNamespace { get; set; } = string.Empty;
+    public string Configuration { get; set; } = string.Empty;
+    public string Platform { get; set; } = string.Empty;
+    public string OutputPath { get; set; } = string.Empty;
+    public string TargetPath { get; set; } = string.Empty;
+    public string AssetsFile { get; set; } = string.Empty;
 }
 
 public sealed class DocumentOpenedPayload

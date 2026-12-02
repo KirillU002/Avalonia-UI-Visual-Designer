@@ -40,6 +40,19 @@ public static class AxamlPhase4Projection
 
     public static Control? Create(AxamlSourceReference? reference, DesignControlModel model, bool isDesignMode = false, bool realizeOffscreen = true)
     {
+        if (reference?.ProjectComponent is { } component)
+        {
+            var marker = new Border
+            {
+                BorderThickness = new Avalonia.Thickness(1),
+                BorderBrush = Avalonia.Media.Brushes.SlateGray,
+                Padding = new Avalonia.Thickness(4),
+                Child = new TextBlock { Text = "Метаданные · " + component.Identity.Name }
+            };
+            ToolTip.SetTip(marker, component.Identity.FullName + " · " + component.Identity.AssemblyName);
+            AxamlLayoutProjection.ApplySourceLayout(reference, model, marker);
+            return marker;
+        }
         var type = reference?.Element.LocalName;
         if (type is not null && StandardControlProperties.SupportedTypes.ContainsKey(type))
         {

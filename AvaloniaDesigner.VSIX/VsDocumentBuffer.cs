@@ -1,5 +1,7 @@
 using EnvDTE;
+using AvaloniaDesigner.Host.Protocol;
 using Microsoft.VisualStudio.Shell;
+using Microsoft.VisualStudio.Shell.Interop;
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -13,6 +15,7 @@ internal sealed class VsDocumentSnapshot
     public string Text { get; set; } = string.Empty;
     public long Version { get; set; }
     public string Checksum { get; set; } = string.Empty;
+    public OpenDocumentPayload? Project { get; set; }
 }
 
 /// <summary>
@@ -24,9 +27,12 @@ internal sealed class VsDocumentBuffer
     private readonly DTE _dte;
     private long _version;
 
-    public VsDocumentBuffer(DTE dte)
+    private readonly IVsSolution? _solution;
+
+    public VsDocumentBuffer(DTE dte, IVsSolution? solution)
     {
         _dte = dte ?? throw new ArgumentNullException(nameof(dte));
+        _solution = solution;
     }
 
     public bool TryCaptureActiveAxaml(out VsDocumentSnapshot snapshot, out string error)
@@ -60,7 +66,8 @@ internal sealed class VsDocumentBuffer
             FilePath = document.FullName,
             Text = text,
             Version = ++_version,
-            Checksum = AvaloniaDesigner.Host.Protocol.DesignerHostProtocol.ComputeChecksum(text)
+            Checksum = DesignerHostProtocol.ComputeChecksum(text),
+            Project = VsProjectContext.Capture(document, _solution)
         };
         return true;
     }
@@ -118,7 +125,8 @@ internal sealed class VsDocumentBuffer
             FilePath = openedSnapshot.FilePath,
             Text = patchedText,
             Version = ++_version,
-            Checksum = AvaloniaDesigner.Host.Protocol.DesignerHostProtocol.ComputeChecksum(patchedText)
+            Checksum = DesignerHostProtocol.ComputeChecksum(patchedText),
+            Project = openedSnapshot.Project
         };
         return true;
     }

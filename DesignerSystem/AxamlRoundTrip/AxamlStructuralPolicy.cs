@@ -11,7 +11,8 @@ public static class AxamlStructuralPolicy
     public static bool IsCollection(string type) => type is "ComboBox" or "ListBox";
     public static bool CanInsertToolboxItem(string type) => CanCreate(type == "Group" ? "Canvas" : type);
 
-    public static bool CanCreate(string type) => type is "Button" or "TextBox" or "TextBlock" or "CheckBox" or "Border" or "StackPanel" or "Grid" or "Canvas" or "ComboBoxItem" or "ListBoxItem";
+    public static bool CanCreate(string type) => type is "Button" or "TextBox" or "TextBlock" or "CheckBox" or "Border" or "StackPanel" or "Grid" or "Canvas"
+        or "ComboBoxItem" or "ListBoxItem" or "WrapPanel" or "UniformGrid" or "Label" or "ToggleButton" or "Separator";
     public static AxamlElementSyntax? Host(AxamlElementSyntax parent)
     {
         var metadata=AxamlControlMetadata.Find(parent.LocalName);
@@ -28,7 +29,8 @@ public static class AxamlStructuralPolicy
         if(parent is not null && AxamlImportStructureReport.IsPropertyElement(parent)) parent=parent.Parent;
         var host=Host(element);
         var collection=IsCollection(element.LocalName);
-        var supported=IsPanel(element.LocalName)||collection;
+        var supported=(IsPanel(element.LocalName)||collection) &&
+            (string.IsNullOrEmpty(id) || document.SourceMap.ByControlId[id].ProjectComponent == null);
         var conflicting=collection && new[]{"ItemsSource","Items","ItemTemplate","SelectedItem","SelectedValue"}.Any(k=>AxamlControlMetadata.HasSourceValue(element,k)
             && !(k=="Items" && element.Children.Any(c=>AxamlControlMetadata.Find(element.LocalName)!.IsChildProperty(c))));
         var mapped=document.SourceMap.Controls.Select(r=>r.Element).ToHashSet();

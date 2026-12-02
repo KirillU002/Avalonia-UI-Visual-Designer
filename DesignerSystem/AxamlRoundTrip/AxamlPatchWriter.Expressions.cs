@@ -13,7 +13,7 @@ public sealed partial class AxamlPatchWriter
     {
         foreach(var attribute in reference.Element.Attributes.Where(a=>a.Value.Contains('{')||a.Value.Contains("&#",StringComparison.Ordinal)))
         {
-            var mapped=AxamlRoundTripPropertyMap.PropertiesFor(reference.Element.LocalName).FirstOrDefault(p=>p.AttributeNames.Contains(attribute.Name));
+            var mapped=AxamlRoundTripPropertyMap.PropertiesFor(reference.PropertyType).FirstOrDefault(p=>p.AttributeNames.Contains(attribute.Name));
             if(mapped is null)continue;
             var key=mapped.PreferredAttributeName;var native=PropertyExpressions.Find(reference.Element.LocalName,key);
             var raw=WebUtility.HtmlDecode(attribute.Value);var value=new PropertyExpressionValue(PropertyExpressions.Classify(raw),raw);
@@ -62,7 +62,7 @@ public sealed partial class AxamlPatchWriter
         reason = ""; return true;
     }
     private static AxamlRoundTripProperty? ExpressionProperty(AxamlSourceReference reference, string nativeKey) =>
-        AxamlRoundTripPropertyMap.PropertiesFor(reference.Element.LocalName).FirstOrDefault(p => p.PreferredAttributeName == nativeKey);
+        AxamlRoundTripPropertyMap.PropertiesFor(reference.PropertyType).FirstOrDefault(p => p.PreferredAttributeName == nativeKey);
     private static void ValidateExpressionChanges(AxamlSourceReference reference, DesignControlModel current)
     {
         foreach (var entry in current.CustomProperties.Where(p => p.Key.StartsWith(PropertyExpressions.Prefix,StringComparison.Ordinal)))

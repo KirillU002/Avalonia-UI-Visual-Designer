@@ -54,6 +54,7 @@ internal static partial class Program
         }
         EnsureAvaloniaRuntimeInitialized();
         if (args.Length==2 && args[0]=="--phase7a-checks") return RunRecognitionChecks(args[1]);
+        if (args.Length == 3 && args[0] == "--phase7b-checks") return RunProjectControlChecks(args[1], args[2]);
         if (args.Length==2 && args[0] is "--phase7a-profile" or "--phase7a-catalog" or "--phase7a-views")
         {
             try { return args[0] switch { "--phase7a-profile" => ProfileRecognition(args[1]),
@@ -8832,10 +8833,7 @@ Diagnostics:
         if (LinqToSqlSmokeDllCache.TryGetValue(cacheKey, out var cachedPath) && File.Exists(cachedPath))
             return cachedPath;
 
-        var root = Path.Combine(Path.GetTempPath(), "FormDesignerSmokeDlls", assemblyName);
-        if (Directory.Exists(root))
-            Directory.Delete(root, recursive: true);
-
+        var root = Path.Combine(Path.GetTempPath(), "FormDesignerSmokeDlls", Guid.NewGuid().ToString("N"), assemblyName);
         Directory.CreateDirectory(root);
         File.WriteAllText(
             Path.Combine(root, $"{assemblyName}.csproj"),
@@ -8912,10 +8910,8 @@ Diagnostics:
         if (LinqToSqlSmokeDllCache.TryGetValue(cacheKey, out var cachedPath) && File.Exists(cachedPath))
             return cachedPath;
 
-        var root = Path.Combine(Path.GetTempPath(), "FormDesignerSmokeDlls", assemblyName);
-        if (Directory.Exists(root))
-            Directory.Delete(root, recursive: true);
-
+        // A separate smoke process can still have a same-named fixture DLL mapped.
+        var root = Path.Combine(Path.GetTempPath(), "FormDesignerSmokeDlls", Guid.NewGuid().ToString("N"), assemblyName);
         Directory.CreateDirectory(root);
         File.WriteAllText(
             Path.Combine(root, $"{assemblyName}.csproj"),
@@ -8996,10 +8992,7 @@ Diagnostics:
         if (LinqToSqlSmokeDllCache.TryGetValue(cacheKey, out var cachedPath) && File.Exists(cachedPath))
             return cachedPath;
 
-        var root = Path.Combine(Path.GetTempPath(), "FormDesignerSmokeDlls", assemblyName);
-        if (Directory.Exists(root))
-            Directory.Delete(root, recursive: true);
-
+        var root = Path.Combine(Path.GetTempPath(), "FormDesignerSmokeDlls", Guid.NewGuid().ToString("N"), assemblyName);
         Directory.CreateDirectory(root);
         File.WriteAllText(
             Path.Combine(root, $"{assemblyName}.csproj"),

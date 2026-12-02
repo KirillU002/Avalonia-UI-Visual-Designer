@@ -34,6 +34,8 @@ public sealed class VsHostWindow : MainWindow
             Classes = { "toolbar-button" }
         };
         reloadButton.Click += (_, _) => ReloadRequested?.Invoke(this, EventArgs.Empty);
+        var refreshComponents = new Button { Content = "Обновить компоненты", Classes = { "toolbar-button" } };
+        refreshComponents.Click += (_, _) => ProjectRefreshRequested?.Invoke(this, EventArgs.Empty);
         var detailsButton = new Button { Content = "Подробнее", Classes = { "toolbar-button" } };
         detailsButton.Click += (_, _) => ShowAxamlImportReport();
 
@@ -61,7 +63,7 @@ public sealed class VsHostWindow : MainWindow
             {
                 Orientation = Orientation.Horizontal,
                 Spacing = 8,
-                Children = { _statusText, detailsButton, applyButton, reloadButton }
+                Children = { _statusText, detailsButton, applyButton, reloadButton, refreshComponents }
             }
         };
 
@@ -70,6 +72,7 @@ public sealed class VsHostWindow : MainWindow
 
     public event EventHandler? ApplyRequested;
     public event EventHandler? ReloadRequested;
+    public event EventHandler? ProjectRefreshRequested;
 
     protected override Task<bool> ApplyHostDocumentAsync()
     {

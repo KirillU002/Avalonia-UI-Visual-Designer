@@ -23,7 +23,8 @@ public sealed partial class VsHostBridge
             ProjectPath = _document.ProjectPath,
             ProjectName = _document.ProjectName,
             TargetFramework = _document.TargetFramework,
-            AvaloniaVersion = _document.AvaloniaVersion
+            AvaloniaVersion = _document.AvaloniaVersion,
+            ProjectContext = _document.ProjectContext
         };
         await OpenDocumentAsync(message.DocumentId, document, message);
     }

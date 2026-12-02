@@ -193,7 +193,7 @@ internal sealed class OpenInAvaloniaDesignerCommand
             return (null, "Visual Studio DTE service is unavailable.");
         }
 
-        _buffer = new VsDocumentBuffer(dte);
+        _buffer = new VsDocumentBuffer(dte, await _package.GetServiceAsync(typeof(SVsSolution)) as IVsSolution);
         Log("VSIX_DTE_SERVICE_RESOLVED");
         return (_buffer, string.Empty);
     }

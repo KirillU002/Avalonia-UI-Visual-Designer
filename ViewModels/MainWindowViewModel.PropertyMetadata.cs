@@ -23,7 +23,7 @@ public partial class MainWindowViewModel
     private static readonly Lazy<IReadOnlyDictionary<string, Type>> InspectorStandardTypes = new(() =>
         AvaloniaMetadataCatalog.DiscoverControls().GroupBy(t => t.Name).ToDictionary(g => g.Key, g => g.First(), StringComparer.Ordinal));
     private string InspectorSourceType => SelectedControl is { } target && _activeAxamlRoundTripDocument?.SourceMap.TryGet(target.Id, out var source) == true
-        ? source.Element.LocalName : SelectedControl?.Type == "Group" ? "Canvas" : SelectedControl?.Type ?? "Window";
+        ? source.PropertyType : SelectedControl?.Type == "Group" ? "Canvas" : SelectedControl?.Type ?? "Window";
     private static string NativeInspectorKey(string key, string type) => key switch
     {
         "Text" when type is "Button" or "CheckBox" or "SplitButton" or "DropDownButton" || StandardControlProperties.HasLiteralContent(type) => "Content",

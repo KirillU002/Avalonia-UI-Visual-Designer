@@ -17,19 +17,23 @@ namespace FormDesigner.DesignerSystem.AxamlRoundTrip;
 /// </summary>
 public sealed class AxamlImportService
 {
+    internal const string ProjectPlaceholderType = "@ProjectControl";
+
     public AxamlImportResult Import(
         string sourceText,
         string? sourcePath = null,
         IReadOnlyDictionary<string, string>? knownControlIdsByName = null,
-        bool detailedDiagnostics = false)
-        => ImportCore(sourceText,sourcePath,knownControlIdsByName,detailedDiagnostics,null);
+        bool detailedDiagnostics = false,
+        AxamlTypeRecognition? recognition = null)
+        => ImportCore(sourceText,sourcePath,knownControlIdsByName,detailedDiagnostics,null,recognition);
 
     internal AxamlImportResult ImportParsed(AxamlSyntaxDocument syntax,string? sourcePath,
-        IReadOnlyDictionary<string,string>? knownControlIdsByName)
-        => ImportCore(syntax.Text,sourcePath,knownControlIdsByName,false,syntax);
+        IReadOnlyDictionary<string,string>? knownControlIdsByName, AxamlTypeRecognition recognition)
+        => ImportCore(syntax.Text,sourcePath,knownControlIdsByName,false,syntax,recognition);
 
     private AxamlImportResult ImportCore(string sourceText,string? sourcePath,
-        IReadOnlyDictionary<string,string>? knownControlIdsByName,bool detailedDiagnostics,AxamlSyntaxDocument? preparedSyntax)
+        IReadOnlyDictionary<string,string>? knownControlIdsByName,bool detailedDiagnostics,AxamlSyntaxDocument? preparedSyntax,
+        AxamlTypeRecognition? recognition)
     {
         detailedDiagnostics |= string.Equals(Environment.GetEnvironmentVariable("FORMDESIGNER_AXAML_IMPORT_DIAGNOSTICS"), "verbose", StringComparison.OrdinalIgnoreCase);
         var diagnostics = new List<AxamlRoundTripDiagnostic>
@@ -105,6 +109,39 @@ public sealed class AxamlImportService
                 metadata = AxamlControlMetadata.FindSourceElement(element, parentType);
             if (metadata is null)
             {
+                if (recognition?.ProjectControl(element) is { Kind: not "Window" } component &&
+                    (AxamlStructuralPolicy.IsPanel(parentType) || parentType is "Window" or "UserControl"))
+                {
+                    var projectCapability = new AxamlElementCapability(element, AxamlElementCapabilityMode.PartiallyEditable,
+                        "Компонент проекта. Проекция показывает обозначение компонента.");
+                    var placeholder = CreateControl(ProjectPlaceholderType, element, knownControlIdsByName, diagnostics, projectCapability);
+                    placeholder.Type = "TextBlock"; // Existing DTO carrier. Source identity lives on the reference.
+                    placeholder.Name = element.GetAttributeValue("x:Name") ?? element.GetAttributeValue("Name") ?? component.Identity.Name;
+                    placeholder.Text = component.Identity.FullName;
+                    placeholder.ParentId = parentId ?? "";
+                    var projectReference = new AxamlSourceReference(placeholder.Id, placeholder.Type, element, projectCapability)
+                    {
+                        ParentId = parentId,
+                        ProjectComponent = component
+                    };
+                    foreach (var property in AxamlRoundTripPropertyMap.PropertiesFor(ProjectPlaceholderType))
+                    {
+                        projectReference.SnapshotValues[property.Key] = property.Read(placeholder);
+                        var index = projectCapability.Properties.FindIndex(p => p.Key == property.Key);
+                        if (element.FindAttribute(property.PreferredAttributeName) is null ||
+                            !recognition.CanEditProjectLiteral(component.Identity, property.PreferredAttributeName) ||
+                            AxamlControlMetadata.HasSourceValue(element, property.PreferredAttributeName) && element.Children.Any(c =>
+                                c.LocalName.EndsWith("." + property.PreferredAttributeName, StringComparison.Ordinal)))
+                            projectCapability.Properties[index] = projectCapability.Properties[index] with { Mode = AxamlPropertyCapabilityMode.Preserved };
+                    }
+                    projectReference.SnapshotValues["@ChildLayoutMode"] = placeholder.ChildLayoutMode;
+                    importedControls.Add((ToFileModel(placeholder), sourceOrder, sourceOrder));
+                    sourceOrder++;
+                    sourceMap.Add(projectReference);
+                    report.AddElement(projectCapability);
+                    foreach (var child in element.Children) AddOpaqueSubtree(child, "ProjectContentPreserved", report, diagnostics);
+                    return;
+                }
                 AddOpaqueSubtree(element, IsAvaloniaElement(element) ? "UnsupportedControl" : "UnsupportedCustomControl", report, diagnostics);
                 return;
             }
@@ -285,6 +322,7 @@ public sealed class AxamlImportService
             report.DocumentReadOnly ? AxamlDiagnosticSeverity.Warning : AxamlDiagnosticSeverity.Information,
             $"level={report.Level}; controls={document.Controls.Count}; entries={report.Entries.Count}"));
         var mapped = new AxamlRoundTripDocument(sourcePath ?? string.Empty, syntax, sourceMap, report);
+        if (recognition is not null) mapped.Recognition = recognition;
         var fields = mapped.StyleCatalog.Fields;
         if (fields.Count != 0)
             document.StyleSourceValues = fields.ToDictionary(f => f.Id, f => f.Value, StringComparer.Ordinal);
@@ -660,7 +698,7 @@ internal static class AxamlRoundTripPropertyMap
     private sealed record PropertySet(IReadOnlyList<AxamlRoundTripProperty> Properties, IReadOnlySet<string> AttributeNames);
     private static readonly IReadOnlySet<string> EmptyNames = new HashSet<string>(StringComparer.Ordinal);
     private static readonly Lazy<IReadOnlyDictionary<string, PropertySet>> SourceProperties = new(() =>
-        AxamlControlMetadata.SourceTypeNames.Append("Group").ToDictionary(type => type, type =>
+        AxamlControlMetadata.SourceTypeNames.Append("Group").Append(AxamlImportService.ProjectPlaceholderType).ToDictionary(type => type, type =>
         {
             var properties = BuildPropertiesFor(type);
             return new PropertySet(properties, properties.SelectMany(p => p.AttributeNames).ToHashSet(StringComparer.Ordinal));
@@ -673,6 +711,9 @@ internal static class AxamlRoundTripPropertyMap
 
     private static IReadOnlyList<AxamlRoundTripProperty> BuildPropertiesFor(string controlType)
     {
+        if (controlType == AxamlImportService.ProjectPlaceholderType)
+            return Common.Where(p => p.Key is "Width" or "Height" or "Canvas.Left" or "Canvas.Top"
+                or "GridRow" or "GridColumn" or "GridRowSpan" or "GridColumnSpan").ToArray();
         var literals = AxamlControlMetadata.Find(controlType)?.LiteralProperties ?? Array.Empty<AxamlLiteralProperty>();
         var keys = literals.Select(p => p.Key).ToHashSet(StringComparer.Ordinal);
         var nativeType=AxamlControlMetadata.Find(controlType)?.NativeType

@@ -5,6 +5,9 @@ public class ToolboxItem
     public string Title { get; set; } = "";
 
     public string Type { get; set; } = "";
+    public string? TypeLabel { get; set; }
+    public bool ProjectInsertionAvailable { get; set; }
+    public string DisplayType => TypeLabel ?? Type;
 
     public string Category { get; set; } = "General";
 
@@ -13,7 +16,7 @@ public class ToolboxItem
     public string ProviderId { get; set; } = "";
 
     public string ProviderBadge { get; set; } = "";
-    public string OperationHint => DesignerSystem.AxamlRoundTrip.AxamlStructuralPolicy.CanInsertToolboxItem(Type)
+    public string OperationHint => (ProjectInsertionAvailable || DesignerSystem.AxamlRoundTrip.AxamlStructuralPolicy.CanInsertToolboxItem(Type))
         ? Description + "\nAXAML · вставка в поддерживаемый контейнер."
         : Description + "\nAXAML · вставка этого компонента пока недоступна.";
     public string Icon => Type switch

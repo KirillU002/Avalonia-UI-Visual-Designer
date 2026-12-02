@@ -3349,6 +3349,7 @@ public partial class MainWindowViewModel : ObservableObject
             group.Items.Add(item);
         }
 
+        AddProjectToolboxItems(groups);
         foreach (var group in groups.Values
                      .OrderBy(group => group.SortOrder)
                      .ThenBy(group => group.Title, StringComparer.OrdinalIgnoreCase))
@@ -5581,11 +5582,13 @@ public partial class MainWindowViewModel : ObservableObject
     {
         var isGroup = string.Equals(control.Type, DesignerControlTypes.Group, StringComparison.OrdinalIgnoreCase);
         var isMissingPlugin = !_registry.TryGetControl(control.Type, out _);
+        var sourceType = _activeAxamlRoundTripDocument?.SourceMap.TryGet(control.Id, out var reference) == true
+            ? reference.ProjectComponent?.Identity.Name : null;
         return new StructureTreeItemModel(
             control,
             control.Id,
             control.Name,
-            control.Type,
+            sourceType ?? control.Type,
             control.Text,
             CanHostChildren(control),
             isGroup,
@@ -6923,6 +6926,11 @@ public partial class MainWindowViewModel : ObservableObject
             if(!IsActiveDocumentTarget(targetDocumentId,out _)){StatusText="Drop отменён: активная форма изменилась.";return null;}
             return InsertAxamlControl(type,parentId,x,y);
         }
+        if (IsProjectToolboxId(type))
+        {
+            StatusText = "Для компонента DLL доступен просмотр метаданных. Вставка в JSON-проект отключена до проверки экспортируемых зависимостей.";
+            return null;
+        }
         if (_activeAxamlRoundTripDocument is { } axaml && (!axaml.SourceMap.CanInsertControls
             || !axaml.CapabilityReport.CanSafelyPatch || !string.IsNullOrEmpty(parentId)
             || !AxamlRoundTripPropertyMap.CanInsertControl(type)))
@@ -8166,7 +8174,11 @@ public partial class MainWindowViewModel : ObservableObject
     {
         _projectWorkspaceService.EnsureWorkspaceDefaults(workspace);
         ValidateWorkspaceDocuments(workspace);
-        if (clearAxamlContext) ClearAxamlRoundTripContext();
+        if (clearAxamlContext)
+        {
+            ClearAxamlRoundTripContext();
+            ClearStandaloneUiLibraries();
+        }
         PersistActiveFormDocumentState(refreshProjectViews: false);
         DisposeAllDocumentSessions("ApplyWorkspace");
 
@@ -8768,6 +8780,7 @@ public partial class MainWindowViewModel : ObservableObject
         string reason)
     {
         ClearAxamlRoundTripContext();
+        ClearStandaloneUiLibraries();
         TraceDocumentDebug(
             "NEW_PROJECT_RESET_STATE_START",
             $"reason={reason}; forms={CurrentProject.Forms.Count}; active={ActiveDocumentName}:{ActiveDocumentId}; selected={SelectedControl?.Name ?? "-"}:{SelectedControl?.Id ?? "-"}",
@@ -9508,6 +9521,7 @@ public partial class MainWindowViewModel : ObservableObject
             sourcePath,
             markAsSaved: true);
         OnPropertyChanged(nameof(IsAxamlRoundTripDocument));
+        OnPropertyChanged(nameof(CanManageImportedUiLibraries));
         OnPropertyChanged(nameof(DocumentKind));
         OnPropertyChanged(nameof(ActiveAxamlCapabilityReport));
         StatusText = result.CapabilityReport.StatusMessage;
@@ -9551,6 +9565,7 @@ public partial class MainWindowViewModel : ObservableObject
 
     private PropertyGridRowViewModel ApplyAxamlPropertyCapability(PropertyGridRowViewModel row)
     {
+        if (row.IsReadOnly && SelectedProjectSource != null) return row;
         if(IsAxamlRoundTripDocument&&row.Key=="Items"&&SelectedControl is {} collectionOwner&&ImportedCollectionKind(collectionOwner,"Items").Length>0)return row;
         if (_activeAxamlRoundTripDocument is null)
             return row;
@@ -9622,9 +9637,8 @@ public partial class MainWindowViewModel : ObservableObject
                 throw new InvalidOperationException("AXAML source identity could not be rebased safely.");
             idsByName["@path:" + AxamlImportStructureReport.PathOf(element)] = reference.ControlId;
         }
-        var refreshed = _axamlImportService.Import(patchedText, path, idsByName);
+        var refreshed = _axamlImportService.Import(patchedText, path, idsByName, recognition: _activeAxamlRoundTripDocument.Recognition);
         AxamlPatchWriter.RebaseExpressionSnapshots(refreshed.RoundTripDocument,acknowledgedDocument);
-        refreshed.RoundTripDocument.Recognition = _activeAxamlRoundTripDocument.Recognition;
         refreshed.RoundTripDocument.SetTextEncoding(_activeAxamlRoundTripDocument.TextEncoding);
         _activeAxamlRoundTripDocument = refreshed.RoundTripDocument;
         RefreshSourceTree();
@@ -9653,6 +9667,7 @@ public partial class MainWindowViewModel : ObservableObject
 
         _activeAxamlRoundTripDocument = null;
         OnPropertyChanged(nameof(IsAxamlRoundTripDocument));
+        OnPropertyChanged(nameof(CanManageImportedUiLibraries));
         OnPropertyChanged(nameof(DocumentKind));
         OnPropertyChanged(nameof(ActiveAxamlCapabilityReport));
     }
@@ -10725,6 +10740,11 @@ public partial class MainWindowViewModel : ObservableObject
 
     private IEnumerable<PropertyGridRowViewModel> BuildPropertyGridRows()
     {
+        if (SelectedControl is { } projectControl && SelectedControlIds.Count <= 1 && SelectedProjectSource is { } projectReference)
+        {
+            foreach (var row in ProjectComponentRows(projectReference, projectControl)) yield return row;
+            yield break;
+        }
         if (ActiveCollectionEditor is { } collection)
         {
             if (collection.IsCurrent) { foreach (var row in CollectionItemRows(collection)) yield return row; yield break; }
@@ -13688,6 +13708,9 @@ public partial class MainWindowViewModel : ObservableObject
     {
         if (ActiveAxamlSourceDocument is {} source)
         {
+            var projectComponent = source.SourceMap.Controls.FirstOrDefault(r => r.ProjectComponent != null)?.ProjectComponent;
+            if (projectComponent != null)
+                throw new InvalidOperationException($"Для экспорта {projectComponent.Identity.FullName} нужна зависимость {projectComponent.Identity.AssemblyName}. Примените изменения к исходному AXAML открытого проекта.");
             var opaque = source.CapabilityReport.Elements.FirstOrDefault(e => e.Mode == AxamlElementCapabilityMode.Opaque ||
                 e.Properties.Any(p => p.Mode != AxamlPropertyCapabilityMode.Editable &&
                     AxamlControlMetadata.HasSourceValue(e.Element, p.SourceName)));
@@ -18278,7 +18301,7 @@ public partial class MainWindowViewModel : ObservableObject
 
         public void AppendXaml(string typeKey, IXamlWriter writer, IDesignControlNode control, int indentLevel, IXamlExportContext context)
         {
-            if(_owner._isAxamlFragmentExport&&typeKey is "Grid" or "StackPanel" or "Canvas"&&control is DesignControlNodeAdapter sourceNode)
+            if(_owner._isAxamlFragmentExport&&typeKey is "Grid" or "StackPanel" or "WrapPanel" or "Canvas"&&control is DesignControlNodeAdapter sourceNode)
             {
                 var fragment=new StringBuilder();var model=sourceNode.Model;
                 _owner.AppendLayoutHostOpening(fragment,model,indentLevel,model.Name,_owner.PlacementAttributes(model),CommonVisibilityAttributes(model),clipCanvas:false);

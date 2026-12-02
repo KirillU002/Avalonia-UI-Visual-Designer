@@ -47,7 +47,8 @@
   <Target Name="CollectExternalVsHostRuntime" BeforeTargets="GetVsixSourceItems" DependsOnTargets="BuildExternalVsHost">
     <Error Condition="!Exists('$(VsHostPackageDirectory)\AvaloniaDesigner.VsHost.exe')" Text="VsHost runtime was not prepared: $(VsHostPackageDirectory)" />
     <ItemGroup>
-      <_VsHostPayload Include="$(VsHostPackageDirectory)\**\*" Exclude="$(VsHostPackageDirectory)\**\*.pdb;$(VsHostPackageDirectory)\**\*.log;$(VsHostPackageDirectory)\**\*.tmp" />
+      <!-- RID and publish builds can leave independent host copies under bin. Package the selected host root and its runtime assets. -->
+      <_VsHostPayload Include="$(VsHostPackageDirectory)\**\*" Exclude="$(VsHostPackageDirectory)\**\*.pdb;$(VsHostPackageDirectory)\**\*.log;$(VsHostPackageDirectory)\**\*.tmp;$(VsHostPackageDirectory)\win-*\**\*;$(VsHostPackageDirectory)\publish\**\*" />
       <VSIXSourceItem Include="@(_VsHostPayload)">
         <VSIXSubPath>VsHost\%(_VsHostPayload.RecursiveDir)</VSIXSubPath>
       </VSIXSourceItem>
