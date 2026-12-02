@@ -18,7 +18,8 @@ public partial class MainWindowViewModel
     private AxamlTypeRecognition? _toolboxAxamlCatalog;
     private long _standaloneUiCatalogRevision;
     public ObservableCollection<string> ImportedUiLibraries { get; } = new();
-    public bool CanManageImportedUiLibraries => _hostServices is StandaloneDesignerHostServices && !IsAxamlRoundTripDocument;
+    public bool CanOpenAxamlProject => _hostServices is StandaloneDesignerHostServices;
+    public bool CanManageImportedUiLibraries => CanOpenAxamlProject && !IsAxamlRoundTripDocument;
     private AxamlTypeRecognition? ActiveUiCatalog => ActiveAxamlSourceDocument?.Recognition ?? _standaloneUiCatalog;
 
     internal static bool IsProjectToolboxId(string type) => type.StartsWith("project-ui:", StringComparison.Ordinal);
@@ -61,7 +62,7 @@ public partial class MainWindowViewModel
                 TypeLabel = identity.AssemblyName,
                 Category = component.Kind,
                 Description = identity.FullName + " · " + identity.AssemblyName + "\n" + title + " · " + component.Kind
-                    + "\nNative Preview и экспорт DLL недоступны. Метаданные читаются без загрузки типа.",
+                    + "\nМетаданные читаются без загрузки типа. Для размещённого компонента может быть доступен нативный снимок.",
                 ProviderId = group.ProviderId,
                 ProviderBadge = "DLL",
                 ProjectInsertionAvailable = component.CanInsert && IsAxamlRoundTripDocument
@@ -89,7 +90,7 @@ public partial class MainWindowViewModel
         var source = ActiveAxamlSourceDocument!;
         var identity = reference.ProjectComponent!.Identity;
         yield return CreateReadOnlyRow(PropertyGridCategoryCommon, "ProjectComponent", "Тип", identity.FullName,
-            identity.AssemblyName + " · На поверхности показано обозначение компонента.");
+            identity.AssemblyName + " · Нативный снимок запрашивается отдельно.");
         var editedAttributes = new HashSet<string>(StringComparer.Ordinal);
         foreach (var property in AxamlRoundTripPropertyMap.PropertiesFor(reference.PropertyType))
         {

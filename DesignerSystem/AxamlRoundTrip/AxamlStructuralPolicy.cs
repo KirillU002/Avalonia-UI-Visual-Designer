@@ -9,10 +9,18 @@ public static class AxamlStructuralPolicy
 {
     public static bool IsPanel(string type) => type is "Grid" or "Canvas" or "StackPanel" or "DockPanel" or "WrapPanel";
     public static bool IsCollection(string type) => type is "ComboBox" or "ListBox";
+    internal static bool IsSingleChildHost(string type) => type is "Border" or "ContentControl" or "Viewbox"
+        or "ScrollViewer" or "LayoutTransformControl";
     public static bool CanInsertToolboxItem(string type) => CanCreate(type == "Group" ? "Canvas" : type);
 
     public static bool CanCreate(string type) => type is "Button" or "TextBox" or "TextBlock" or "CheckBox" or "Border" or "StackPanel" or "Grid" or "Canvas"
-        or "ComboBoxItem" or "ListBoxItem" or "WrapPanel" or "UniformGrid" or "Label" or "ToggleButton" or "Separator";
+        or "ComboBoxItem" or "ListBoxItem" or "WrapPanel" or "UniformGrid" or "Label" or "ToggleButton" or "Separator"
+        or "RadioButton" or "ToggleSwitch" or "NumericUpDown" or "Slider" or "ProgressBar"
+        or "Calendar" or "CalendarDatePicker" or "DatePicker" or "TimePicker" or "MaskedTextBox" or "SelectableTextBlock"
+        or "Rectangle" or "Ellipse" or "Line" or "Polygon" or "Polyline" or "Path" or "PathIcon" or "Arc" or "Sector"
+        or "HyperlinkButton" or "RepeatButton" or "ScrollViewer" or "Expander" or "Viewbox"
+        or "ReversibleStackPanel" or "LayoutTransformControl" or "TransitioningContentControl"
+        or "ContentControl" or "ButtonSpinner";
     public static AxamlElementSyntax? Host(AxamlElementSyntax parent)
     {
         var metadata=AxamlControlMetadata.Find(parent.LocalName);
@@ -29,7 +37,8 @@ public static class AxamlStructuralPolicy
         if(parent is not null && AxamlImportStructureReport.IsPropertyElement(parent)) parent=parent.Parent;
         var host=Host(element);
         var collection=IsCollection(element.LocalName);
-        var supported=(IsPanel(element.LocalName)||collection) &&
+        var singleChild = IsSingleChildHost(element.LocalName);
+        var supported=(IsPanel(element.LocalName)||collection||singleChild) &&
             (string.IsNullOrEmpty(id) || document.SourceMap.ByControlId[id].ProjectComponent == null);
         var conflicting=collection && new[]{"ItemsSource","Items","ItemTemplate","SelectedItem","SelectedValue"}.Any(k=>AxamlControlMetadata.HasSourceValue(element,k)
             && !(k=="Items" && element.Children.Any(c=>AxamlControlMetadata.Find(element.LocalName)!.IsChildProperty(c))));
@@ -43,14 +52,22 @@ public static class AxamlStructuralPolicy
         if(host is not null && !host.IsSelfClosing)
             foreach(var child in host.Children.OrderByDescending(c=>c.ElementSpan.Start)) residual=residual.Remove(child.ElementSpan.Start-host.ContentStart,child.ElementSpan.Length);
         residual=System.Text.RegularExpressions.Regex.Replace(residual,@"<!--[\s\S]*?-->","");
-        var add=supported&&host is not null&&!conflicting&&!unknown&&simpleItems&&string.IsNullOrWhiteSpace(residual)
+        var reservedChild = singleChild && (host is null ||
+            host.Children.Any(c => !AxamlImportStructureReport.IsPropertyElement(c)) ||
+            element.Attributes.Any(a => a.Name == AxamlControlMetadata.Find(element.LocalName)?.ChildProperty ||
+                a.Name.EndsWith("." + AxamlControlMetadata.Find(element.LocalName)?.ChildProperty, StringComparison.Ordinal)));
+        // A property wrapper can introduce a different namespace or inherited value context.
+        var opaqueSingleChildWrapper = singleChild && host is not null && host != element && host.Attributes.Count > 0;
+        var add=supported&&host is not null&&!conflicting&&!unknown&&!reservedChild&&!opaqueSingleChildWrapper&&simpleItems&&string.IsNullOrWhiteSpace(residual)
             && !element.Attributes.Any(a=>a.Name is "Children" or "Content");
         var parentCollection=parent is not null&&IsCollection(parent.LocalName);
         var parentReference=parent is null?null:document.SourceMap.Controls.FirstOrDefault(r=>ReferenceEquals(r.Element,parent));
         var parentEditable=parentReference is not null?Inspect(document,parentReference.ControlId).CanAddChild
             :parent is not null&&ReferenceEquals(parent,document.SourceMap.CanvasElement)&&Inspect(document,null).CanAddChild;
-        var removable=!string.IsNullOrEmpty(id)&&parent is not null&&(IsPanel(parent.LocalName)||parentCollection)&&(!parentCollection||parentEditable);
-        var reason=add?"":conflicting?"ItemsSource/Selection/Template управляет коллекцией; локальное структурное редактирование запрещено.":"Неподдерживаемое или неоднозначное содержимое; исходный XML сохранён.";
+        var removable=!string.IsNullOrEmpty(id)&&parent is not null
+            && (IsPanel(parent.LocalName)||parentCollection||IsSingleChildHost(parent.LocalName)) && (!parentCollection||parentEditable);
+        var reason=add?"":conflicting?"ItemsSource/Selection/Template управляет коллекцией; локальное структурное редактирование запрещено."
+            :reservedChild?"Контейнер принимает только один Child или Content.":"Неподдерживаемое или неоднозначное содержимое; исходный XML сохранён.";
         return new(add,removable,removable&&parentEditable,removable&&!parentCollection,add,add&&collection,removable&&parentEditable,removable,reason);
     }
     private static AxamlStructuralCapability Denied(string reason)=>new(false,false,false,false,false,false,false,false,reason);

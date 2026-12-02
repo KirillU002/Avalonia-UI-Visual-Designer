@@ -224,6 +224,7 @@ public partial class MainWindow : Window
         };
         Opened += MainWindow_Opened;
         Closed += (_, _) => StopWindowTimers();
+        Closed += (_, _) => ResetNativePreview();
         InitializeInputDiagnostics();
         Closing += MainWindow_Closing;
         PositionChanged += (_, _) =>
@@ -478,6 +479,9 @@ public partial class MainWindow : Window
     {
         if (sender is not MainWindowViewModel viewModel)
             return;
+        if (e.PropertyName is nameof(MainWindowViewModel.SelectedControl) or nameof(MainWindowViewModel.DocumentSessionId)
+            or nameof(MainWindowViewModel.ActiveAxamlCapabilityReport) or nameof(MainWindowViewModel.SelectedControlSummary))
+            RefreshNativePreviewContext();
 
         if (e.PropertyName is nameof(MainWindowViewModel.SelectedLayoutGridRow) or nameof(MainWindowViewModel.SelectedLayoutGridColumn) or nameof(MainWindowViewModel.SelectedGridTrackIsRow))
         {
@@ -4336,7 +4340,7 @@ public partial class MainWindow : Window
             preview.Width = renderedWidth; preview.Height = renderedHeight;
         }
         if (VM.ActiveAxamlSourceDocument?.SourceMap.TryGet(model.Id, out var phase4Reference) == true
-            && AxamlPhase4Projection.Create(phase4Reference, model, isDesignMode: !VM.IsUserPreviewMode) is { } nativePreview)
+            && (NativePreviewImage(model) ?? AxamlPhase4Projection.Create(phase4Reference, model, isDesignMode: !VM.IsUserPreviewMode)) is { } nativePreview)
         {
             preview = nativePreview;
             preview.Width = renderedWidth;
@@ -10361,7 +10365,11 @@ public partial class MainWindow : Window
         finally { LogStartupEvent("COMMAND_EXECUTION_FINISHED", "command=Open; scope=operation"); }
     }
 
-    private async void OpenAxamlDocumentButton_Click(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    private async void OpenAxamlDocumentButton_Click(object? sender, RoutedEventArgs e) => await OpenAxamlDocumentAsync(false);
+
+    private async void OpenAxamlProjectButton_Click(object? sender, RoutedEventArgs e) => await OpenAxamlDocumentAsync(true);
+
+    private async Task OpenAxamlDocumentAsync(bool withProject)
     {
         if (UsesHostDocumentBuffer) { ReloadHostDocument(); return; }
         if (!await EnsureUnsavedChangesHandledAsync())
@@ -10369,6 +10377,8 @@ public partial class MainWindow : Window
 
         try
         {
+            var session = VM.ActiveSession;
+            var revision = session.Revision;
             VM.LogWorkspace(WorkspaceLogLevel.Info, MainWindowViewModel.OutputCategoryDiagnostics, "HOST_FILE_PICKER_REQUEST", "operation=OpenAxamlDocument");
             var files = await _hostServices.FilePicker.OpenFilesAsync(new DesignerOpenFilePickerOptions(
                 "Открыть AXAML (Experimental)",
@@ -10379,9 +10389,29 @@ public partial class MainWindow : Window
 
             var source = await ReadAxamlSourceAsync(file);
             var localPath = file.LocalPath ?? file.Name;
-            var result = new AxamlImportService().Import(source.Text, localPath);
+            AxamlTypeRecognition? recognition = null;
+            if (withProject)
+            {
+                var projects = await _hostServices.FilePicker.OpenFilesAsync(new DesignerOpenFilePickerOptions(
+                    "Выберите файл проекта", new[] { DesignerFileTypeFilter.Create("Проект C#", "*.csproj") }));
+                if (projects.FirstOrDefault()?.LocalPath is not { } projectPath) return;
+                var outputs = await _hostServices.FilePicker.OpenFilesAsync(new DesignerOpenFilePickerOptions(
+                    "Выберите DLL нужной конфигурации .NET 8", new[] { AssemblyFileType }, InitialDirectory: System.IO.Path.GetDirectoryName(projectPath)));
+                if (outputs.FirstOrDefault()?.LocalPath is not { } targetPath) return;
+                var context = new ProjectAssemblyContext(projectPath, targetPath, "", "", "net8.0", "obj/project.assets.json");
+                recognition = await Task.Run(() =>
+                {
+                    var catalog = ProjectAssemblyDiscovery.Discover(context);
+                    _ = catalog.ProjectControls.Count;
+                    return catalog;
+                });
+            }
+            if (_attachedViewModel == null || !ReferenceEquals(session, VM.ActiveSession) || session.Revision != revision)
+                return;
+            var result = new AxamlImportService().Import(source.Text, localPath, recognition: recognition);
             result.RoundTripDocument.SetTextEncoding(source.Encoding);
             VM.LoadAxamlImportedDocument(result, localPath);
+            if (recognition is { Diagnostics.Count: > 0 }) VM.StatusText = recognition.Diagnostics[0];
             if (TryDeleteCurrentRecoveryDraft())
                 VM.AutosaveStatusText = "Черновик очищен после открытия AXAML.";
             VM.ShowWorkspaceToast(WorkspaceToastLevel.Info, "AXAML Import — Experimental", file.Name);

@@ -665,6 +665,11 @@
                           Click="OpenAxamlDocumentButton_Click"
                           HorizontalAlignment="Stretch"
                           ToolTip.Tip="Открыть Window/UserControl с Canvas без полной регенерации AXAML."/>
+                  <Button Content="Открыть AXAML с контекстом проекта…"
+                          Classes="data-action-button"
+                          IsVisible="{Binding CanOpenAxamlProject}"
+                          Click="OpenAxamlProjectButton_Click"
+                          HorizontalAlignment="Stretch"/>
                   <Button Content="{Binding SaveAsEditorCommand.Title}"
                           Classes="data-action-button"
                           Command="{Binding SaveAsEditorCommand}"
@@ -2640,6 +2645,12 @@
                              FontSize="12"
                              Foreground="#64748B"
                              TextTrimming="CharacterEllipsis"/>
+                  <StackPanel Spacing="4" Orientation="Horizontal">
+                    <Button x:Name="RenderNativePreviewButton" Content="Нативный снимок…" IsVisible="False"
+                            Click="RenderNativePreview_Click"/>
+                    <Button x:Name="ResetNativePreviewButton" Content="Сбросить разрешение" IsVisible="False"
+                            Click="ResetNativePreview_Click"/>
+                  </StackPanel>
                 </StackPanel>
               </Border>
 

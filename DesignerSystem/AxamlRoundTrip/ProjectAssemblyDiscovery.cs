@@ -29,6 +29,7 @@ public static class ProjectAssemblyDiscovery
             }
 
             var name = catalog.InspectAssembly(target, ComponentAssemblySource.Project, context.AssemblyName, context.TargetFramework);
+            catalog.RuntimeContext = context with { ProjectPath = LocalPath(context.ProjectPath), TargetPath = target, AssemblyName = name };
             var dependencies = Path.ChangeExtension(target, ".deps.json");
             if (!File.Exists(dependencies))
             {

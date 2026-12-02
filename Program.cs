@@ -9,6 +9,11 @@ sealed class Program
     public static void Main(string[] args)
     {
         Services.NativeCrashDiagnostics.InitializeFromEnvironment();
+        if (args is [DesignerSystem.NativePreview.NativePreviewWorker.Argument])
+        {
+            DesignerSystem.NativePreview.NativePreviewWorker.Run();
+            return;
+        }
         BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
     }
 

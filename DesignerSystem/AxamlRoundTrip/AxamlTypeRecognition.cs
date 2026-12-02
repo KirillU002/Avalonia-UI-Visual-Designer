@@ -54,6 +54,12 @@ public sealed class AxamlTypeRecognition
     private bool _pluginsRead;
     public List<string> Diagnostics { get; } = new();
     public IReadOnlyList<ProjectControlDescriptor> ProjectControls => _components ??= GetProjectControls();
+    internal ProjectAssemblyContext? RuntimeContext { get; set; }
+
+    internal string? FindRuntimeAssembly(string name) => _libraries
+        .Where(pair => string.Equals(pair.Value.Name, name, StringComparison.OrdinalIgnoreCase) &&
+            pair.Value.Source is ComponentAssemblySource.Project or ComponentAssemblySource.ProjectReference or ComponentAssemblySource.Package)
+        .Select(pair => pair.Key).Take(2).ToArray() is [var path] ? path : null;
 
     internal ProjectControlDescriptor? ProjectControl(AxamlElementSyntax element)
     {

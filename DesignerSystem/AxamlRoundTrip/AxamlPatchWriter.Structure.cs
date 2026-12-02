@@ -87,6 +87,8 @@ public sealed partial class AxamlPatchWriter
                             throw new InvalidOperationException("Source коллекция принимает только "+itemType+".");
                     }
                     var extraction=desired.SequenceEqual(original.Where(r=>desired.Contains(r.ControlId)).Select(r=>r.ControlId));
+                    if(AxamlStructuralPolicy.IsSingleChildHost(element.LocalName) && desired.Length > 1 && !extraction)
+                        throw new InvalidOperationException(element.LocalName + " принимает только один Child или Content.");
                     if(!cap.CanAddChild&&!extraction)throw new InvalidOperationException(element.LocalName+" (parent="+parent+"): "+cap.Reason);
                     foreach(var old in original.Where(r=>!models.ContainsKey(r.ControlId)))
                         if(AxamlImportStructureReport.Descendants(old.Element).Any(e=>source.CapabilityReport.Elements.Any(c=>c.Element==e&&c.Mode==AxamlElementCapabilityMode.Opaque)))

@@ -8,6 +8,10 @@ namespace Fixture.Shared;
 
 public class LibraryButton : Button
 {
+    protected override System.Type StyleKeyOverride => typeof(Button);
+
+    public LibraryButton() => Content = "Library button";
+
     public static readonly StyledProperty<string> DisplayTextProperty =
         AvaloniaProperty.Register<LibraryButton, string>(nameof(DisplayText), "");
 
