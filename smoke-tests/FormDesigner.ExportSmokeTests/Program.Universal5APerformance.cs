@@ -14,6 +14,7 @@ internal static partial class Program
     {
         var types = (Environment.GetEnvironmentVariable("UNIVERSAL5A_PROFILE_TYPES") ??
             "Button,NumericUpDown,ScrollBar,GridSplitter,Rectangle,Ellipse,HyperlinkButton,RepeatButton").Split(',');
+        var inspectorOnly = Environment.GetEnvironmentVariable("UNIVERSAL5A_INSPECTOR_ONLY") == "1";
         var samples = new List<object>();
         foreach (var type in types)
         {
@@ -43,8 +44,26 @@ internal static partial class Program
                             PeakWorkingSet = process.PeakWorkingSet64 });
                     }
                     Measure("ToolboxCreate", () => { vm.CreateControl(type, 0, 0); window.UpdateLayout(); });
-                    var target = vm.Controls.Single(); vm.CreateControl(Environment.GetEnvironmentVariable("UNIVERSAL5A_SELECTION_SOURCE") ?? "TextBox", 0, 0); window.UpdateLayout();
-                    Measure("Inspector", () => { var start=Stopwatch.GetTimestamp(); vm.SelectSingleControl(target); var selected=Stopwatch.GetTimestamp(); window.UpdateLayout(); var laidOut=Stopwatch.GetTimestamp(); selectionMs=Stopwatch.GetElapsedTime(start,selected).TotalMilliseconds;layoutMs=Stopwatch.GetElapsedTime(selected,laidOut).TotalMilliseconds; });
+                    var target = vm.Controls.Single();
+                    var anchor = vm.CreateControl(Environment.GetEnvironmentVariable("UNIVERSAL5A_SELECTION_SOURCE") ?? "TextBox", 0, 0);
+                    window.UpdateLayout();
+                    void SelectTarget()
+                    {
+                        var start = Stopwatch.GetTimestamp();
+                        vm.SelectSingleControl(target);
+                        var selected = Stopwatch.GetTimestamp();
+                        window.UpdateLayout();
+                        selectionMs = Stopwatch.GetElapsedTime(start, selected).TotalMilliseconds;
+                        layoutMs = Stopwatch.GetElapsedTime(selected).TotalMilliseconds;
+                    }
+                    Measure("Inspector", SelectTarget);
+                    if (inspectorOnly)
+                    {
+                        vm.SelectSingleControl(anchor);
+                        window.UpdateLayout();
+                        Measure("InspectorRepeat", SelectTarget);
+                        continue;
+                    }
                     Measure("SaveLoad", () => { var json = vm.ExportWorkspaceJson(); var copy = GridFirstVm();
                         try { copy.LoadDocumentJson(json); RequireCapability(copy.Controls.Any(c => c.Id == target.Id && c.Type == type), "Save/load identity lost."); }
                         finally { Dispose5AProfileVm(copy); } });

@@ -31,6 +31,7 @@ public sealed record AvaloniaTypeInfo(Type Type, string ContainerKind, string? C
     bool IsVisual, bool ToolboxCandidate, string CandidateReason, IReadOnlyList<AvaloniaPropertyInfo> Properties)
 {
     public IReadOnlyList<CollectionPropertyMetadata> Collections { get; init; } = Array.Empty<CollectionPropertyMetadata>();
+    internal IReadOnlyDictionary<string, AvaloniaPropertyInfo>? PropertiesByKey { get; init; }
 }
 
 /// <summary>
@@ -57,6 +58,8 @@ public static class AvaloniaMetadataCatalog
         .OrderBy(t => t.FullName, StringComparer.Ordinal).ToArray();
     public static AvaloniaTypeInfo Get(Type type) => Cache.GetValue(type,
         key => new Lazy<AvaloniaTypeInfo>(() => Build(key), LazyThreadSafetyMode.ExecutionAndPublication)).Value;
+
+    internal static AvaloniaPropertyInfo? FindProperty(Type type, string key) => Get(type).PropertiesByKey!.GetValueOrDefault(key);
 
     private static IReadOnlySet<AvaloniaProperty> CreateAttachedIndex()
     {
@@ -124,7 +127,11 @@ public static class AvaloniaMetadataCatalog
         return new(type, container.Item1, container.Item2, typeof(Control).IsAssignableFrom(type), candidate,
             !trusted ? "Plugin boundary" : type.IsAbstract ? "Abstract" : infrastructure ? "Infrastructure" : popup ? "Popup; specialized attachment workflow"
                 : candidate ? "Candidate; pipeline verification required" : "Root/base/constructor policy",
-            properties.Values.OrderBy(p => p.Key, StringComparer.Ordinal).ToArray()) { Collections = CollectionMetadataCatalog.Discover(type) };
+            properties.Values.OrderBy(p => p.Key, StringComparer.Ordinal).ToArray())
+        {
+            Collections = CollectionMetadataCatalog.Discover(type),
+            PropertiesByKey = properties
+        };
 
         void Add(AvaloniaProperty property, bool attached)
         {

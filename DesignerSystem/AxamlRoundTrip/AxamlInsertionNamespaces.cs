@@ -5,7 +5,8 @@ using System.Security;
 
 namespace FormDesigner.DesignerSystem.AxamlRoundTrip;
 
-internal sealed record AxamlInsertionUndo(IReadOnlyList<AxamlTextEdit> Edits, AxamlInsertionUndo? Previous);
+internal sealed record AxamlInsertionUndo(IReadOnlyList<AxamlTextEdit> Edits, AxamlInsertionUndo? Previous,
+    IReadOnlyDictionary<string, int>? RestoredStarts = null);
 
 internal sealed class AxamlInsertionNamespaces(AxamlRoundTripDocument source)
 {

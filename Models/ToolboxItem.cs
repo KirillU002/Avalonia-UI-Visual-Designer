@@ -17,7 +17,9 @@ public class ToolboxItem
 
     public string ProviderBadge { get; set; } = "";
     public string? InsertionRestriction { get; set; }
-    public string OperationHint => (ProjectInsertionAvailable || DesignerSystem.AxamlRoundTrip.AxamlStructuralPolicy.CanInsertToolboxItem(Type))
+    public string OperationHint => Type == "GridSplitter"
+        ? Description + "\nAXAML · " + DesignerSystem.AxamlRoundTrip.AxamlStructuralPolicy.GridSplitterPlacementHint
+        : (ProjectInsertionAvailable || DesignerSystem.AxamlRoundTrip.AxamlStructuralPolicy.CanInsertToolboxItem(Type))
         ? Description + "\nAXAML · вставка в поддерживаемый контейнер."
         : Description + "\nAXAML · " + (InsertionRestriction ?? "вставка этого компонента пока недоступна.");
     public string Icon => Type switch

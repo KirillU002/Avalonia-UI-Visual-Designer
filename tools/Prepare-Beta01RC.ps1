@@ -18,6 +18,15 @@ try{
   $plugins=Join-Path $stage 'Plugins'
   if(Test-Path -LiteralPath $plugins){$resolved=(Resolve-Path -LiteralPath $plugins).Path;if(-not $resolved.StartsWith($output+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)){throw 'Unexpected plugin stage'};Remove-Item -LiteralPath $resolved -Recurse -Force}
  }
+ # VsHost publish carries FormDesigner.exe through its project reference.
+ # Native Preview launches that apphost, which needs its own dependency manifest.
+ $standaloneStage=Join-Path $output 'staging/Standalone'
+ $hostStage=Join-Path $output 'staging/VsHost'
+ $standaloneWorkerHash=(Get-FileHash -LiteralPath (Join-Path $standaloneStage 'FormDesigner.dll')).Hash
+ $hostWorkerHash=(Get-FileHash -LiteralPath (Join-Path $hostStage 'FormDesigner.dll')).Hash
+ if($standaloneWorkerHash -ne $hostWorkerHash){throw 'Standalone and VsHost Preview Worker assemblies differ'}
+ Copy-Item -LiteralPath (Join-Path $standaloneStage 'FormDesigner.deps.json') -Destination $hostStage
+
  $assets=Get-Content obj/project.assets.json -Raw|ConvertFrom-Json
  $cache=@($assets.packageFolders.PSObject.Properties.Name)[0]
  & (Join-Path $PSScriptRoot 'Collect-ReleaseNotices.ps1') -PublishDirectory (Join-Path $output 'staging/Standalone') -PackageCache $cache -OutputDirectory (Join-Path $output 'staging/Standalone/ThirdPartyNotices')

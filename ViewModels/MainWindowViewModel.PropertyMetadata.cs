@@ -50,7 +50,7 @@ public partial class MainWindowViewModel
         if (!InspectorStandardTypes.Value.TryGetValue(typeName, out var type)) return row;
         if (SelectedControl is null && row.Key is "SurfaceGridRowDefinitions" or "SurfaceGridColumnDefinitions") type = typeof(Grid);
         var nativeKey = NativeInspectorKey(row.Key, typeName);
-        var property = AvaloniaMetadataCatalog.Get(type).Properties.FirstOrDefault(p => p.Key == nativeKey);
+        var property = AvaloniaMetadataCatalog.FindProperty(type, nativeKey);
         if (property is null) return row; // Designer-only legacy fields do not acquire a fictitious Avalonia schema.
         if (row.Key == "Margin" && property.PropertyType == typeof(Thickness)) row.UseEditor(PropertyGridEditorKind.Thickness);
         if (row.Key is "GridRowDefinitions" or "GridColumnDefinitions" or "SurfaceGridRowDefinitions" or "SurfaceGridColumnDefinitions")
@@ -107,7 +107,7 @@ public partial class MainWindowViewModel
                 else if (reviewed is null) sourceKind = PropertyGridValueSource.Unknown;
             }
         }
-        var importable = AxamlRoundTripPropertyMap.PropertiesFor(type.Name).Any(p => p.AttributeNames.Contains(nativeKey));
+        var importable = AxamlRoundTripPropertyMap.AttributeNamesFor(type.Name).Contains(nativeKey);
         var schema = new PropertyGridPropertyMetadata(property, row.Label, row.Category, !row.IsReadOnly && sourceKind is not (PropertyGridValueSource.Binding or PropertyGridValueSource.Resource or PropertyGridValueSource.Complex), reviewed is not null || !row.IsReadOnly,
             importable, reviewed is not null || !row.IsReadOnly, "Типизированный parser; AvaloniaProperty.IsValidValue; известные Minimum/Maximum; source capability guard.");
         row.SetPropertyMetadata(schema, sourceKind, local, detail, reset, sourceProperty && reset is null);

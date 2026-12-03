@@ -200,6 +200,21 @@ public partial class MainWindowViewModel
         if (type is "DropDownButton" or "SplitButton")
             file.CustomProperties.RemoveAll(property => property.Key == StandardItemsProperties.MenuKey);
         PlaceAxamlCandidate(file,parentId,x,y,candidate,index);
+        if (type == "GridSplitter")
+        {
+            var destination = parentId is not null && _activeAxamlRoundTripDocument.SourceMap.TryGet(parentId, out var reference)
+                ? reference.Element : null;
+            var columns = AxamlStructuralPolicy.IsGridSplitterTrack(destination, "Columns", file.GridColumn, file.GridColumnSpan);
+            if (!columns && !AxamlStructuralPolicy.IsGridSplitterTrack(destination, "Rows", file.GridRow, file.GridRowSpan))
+            {
+                StatusText = AxamlStructuralPolicy.GridSplitterPlacementHint;
+                return null;
+            }
+            file.Width = columns ? 8 : 140;
+            file.Height = columns ? 140 : 8;
+            file.CustomProperties.RemoveAll(property => property.Key == "ResizeDirection");
+            file.CustomProperties.Add(new() { Key = "ResizeDirection", ValueJson = JsonSerializer.Serialize(columns ? "Columns" : "Rows") });
+        }
         candidate.Controls.Add(file);
         var baseline=_axamlBufferSource??_activeAxamlRoundTripDocument;baseline.PendingTypes[model.Id]=type;
         if(!CommitAxamlStructure(candidate,model.Id)){baseline.PendingTypes.Remove(model.Id);return null;}

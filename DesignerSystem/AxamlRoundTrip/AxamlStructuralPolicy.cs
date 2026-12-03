@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using Avalonia.Controls;
 
 namespace FormDesigner.DesignerSystem.AxamlRoundTrip;
 
@@ -25,7 +26,8 @@ public static class AxamlStructuralPolicy
         or "ScrollViewer" or "LayoutTransformControl" or "Expander" or "TransitioningContentControl";
     public static bool CanInsertToolboxItem(string type) => CanCreate(type == "Group" ? "Canvas" : type);
     internal static bool CanCreate(string type, AxamlTypeRecognition recognition) =>
-        CanCreate(type) || type == "DataGrid" && recognition.ProjectFrameworkAssemblies.Contains("Avalonia.Controls.DataGrid");
+        CanCreate(type) || type == "GridSplitter" ||
+        type == "DataGrid" && recognition.ProjectFrameworkAssemblies.Contains("Avalonia.Controls.DataGrid");
 
     public static bool CanCreate(string type) => type is "Button" or "TextBox" or "TextBlock" or "CheckBox" or "Border" or "StackPanel" or "Grid" or "Canvas"
         or "ComboBoxItem" or "ListBoxItem" or "WrapPanel" or "UniformGrid" or "Label" or "ToggleButton" or "Separator"
@@ -38,6 +40,40 @@ public static class AxamlStructuralPolicy
         or "Carousel" or "ComboBox" or "ItemsControl" or "Menu" or "TabControl" or "TabStrip" or "TreeView" or "ListBox"
         or "AccessText" or "ScrollBar" or "Image" or "DropDownButton" or "SplitButton"
         or "TabItem" or "TabStripItem" or "MenuItem" or "TreeViewItem";
+
+    internal const string GridSplitterPlacementHint =
+        "Перетащите GridSplitter на фиксированную строку или столбец Grid между двумя явно заданными треками.";
+
+    internal static bool IsGridSplitterTrack(AxamlElementSyntax? parent, string direction, int index, int span)
+    {
+        if (parent is null || AxamlTypeRecognition.FrameworkType(parent.NamespaceUri, parent.LocalName) != typeof(Grid)
+            || index < 1 || span != 1)
+            return false;
+
+        // This contract uses a compact, local track definition, where the design surface
+        // and runtime agree on the track indexes. Styles or opaque property elements
+        // cannot supply track sizes for this placement.
+        var property = direction == "Columns" ? "ColumnDefinitions" : "RowDefinitions";
+        var text = parent.GetAttributeValue(property);
+        if (string.IsNullOrWhiteSpace(text) || text.TrimStart().StartsWith('{') ||
+            parent.Children.Any(child => child.LocalName == "Grid." + property))
+            return false;
+        try
+        {
+            if (direction == "Columns")
+            {
+                var columns = ColumnDefinitions.Parse(text);
+                return index < columns.Count - 1 && columns[index].Width.IsAbsolute && columns[index].Width.Value > 0;
+            }
+            if (direction == "Rows")
+            {
+                var rows = RowDefinitions.Parse(text);
+                return index < rows.Count - 1 && rows[index].Height.IsAbsolute && rows[index].Height.Value > 0;
+            }
+            return false;
+        }
+        catch (FormatException) { return false; }
+    }
     public static AxamlElementSyntax? Host(AxamlElementSyntax parent)
     {
         var metadata=AxamlControlMetadata.Find(parent.LocalName);

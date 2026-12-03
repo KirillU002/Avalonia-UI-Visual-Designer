@@ -59,6 +59,18 @@ internal static partial class Program
                 }
             });
         }
+        Check("VsHost_PreviewWorkerPayloadMatchesStandalone", () =>
+        {
+            var standalone = Path.Combine(root, "staging", "Standalone");
+            var host = Path.Combine(root, "staging", "VsHost");
+            foreach (var file in new[] { "FormDesigner.exe", "FormDesigner.dll", "FormDesigner.runtimeconfig.json", "FormDesigner.deps.json" })
+            {
+                var packaged = Path.Combine(host, file);
+                RequireCapability(File.Exists(packaged), "Missing Preview Worker payload: " + file);
+                RequireCapability(File.ReadAllBytes(packaged).SequenceEqual(File.ReadAllBytes(Path.Combine(standalone, file))),
+                    "Preview Worker payload differs between the two publishes: " + file);
+            }
+        });
         var unpacked = Path.Combine(root, "evidence", "extracted-vsix");
         Check("VsixIdentityAndVersion", () =>
         {

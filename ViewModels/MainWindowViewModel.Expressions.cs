@@ -32,8 +32,8 @@ public partial class MainWindowViewModel
         if(_activeAxamlRoundTripDocument is {} doc)
             allowed=doc.CapabilityReport.CanSafelyPatch&&doc.SourceMap.TryGet(target.Id,out source)
                 &&AxamlPatchWriter.CanEditExpression(source,nativeKey,out reason);
-        var entry = target.CustomProperties.Count == 0 ? null :
-            target.CustomProperties.FirstOrDefault(p => p.Key == PropertyExpressions.Prefix + nativeKey);
+        var storageKey = target.CustomProperties.Count == 0 ? null : PropertyExpressions.Prefix + nativeKey;
+        var entry = storageKey is null ? null : target.CustomProperties.FirstOrDefault(p => p.Key == storageKey);
         var stored = PropertyExpressions.TryReadJson(entry?.ValueJson, out var value);
         if (entry is not null && (!stored || !PropertyExpressions.Validate(property, value)))
         {
@@ -41,7 +41,7 @@ public partial class MainWindowViewModel
             row.ProtectValue("Неизвестная версия/повреждённый expression payload сохранён без изменений.");
             return;
         }
-        var attribute=source?.Element.Attributes.FirstOrDefault(a=>a.Name==nativeKey);
+        var attribute = source?.Element.FindAttribute(nativeKey);
         var sourceText=attribute is null?null:WebUtility.HtmlDecode(attribute.Value);
         if(stored)
         {

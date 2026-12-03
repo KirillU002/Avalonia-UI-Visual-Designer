@@ -3337,9 +3337,7 @@ public partial class MainWindowViewModel : ObservableObject
                 ProviderId = provider.ProviderId,
                 ProviderBadge = provider.Badge,
                 ProjectInsertionAvailable = descriptor.TypeKey == "DataGrid" && CanInsertAxamlToolboxItem("DataGrid"),
-                InsertionRestriction = descriptor.TypeKey == "DataGrid" ? "вставка требует сборки проекта с Avalonia.Controls.DataGrid."
-                    : descriptor.TypeKey == "GridSplitter" ? "вставка требует проверки строк или столбцов родительского Grid."
-                    : null
+                InsertionRestriction = descriptor.TypeKey == "DataGrid" ? "вставка требует сборки проекта с Avalonia.Controls.DataGrid." : null
             };
 
             ToolboxItems.Add(item);

@@ -142,6 +142,9 @@ public sealed partial class AxamlPatchWriter
                 if(entries.TryGetValue(id,out var entry))
                 {
                     var moved=(models[id].ParentId??"")!=(entry.Reference.ParentId??"");
+                    if (moved && AxamlTypeRecognition.FrameworkType(entry.Reference.Element.NamespaceUri,
+                        entry.Reference.Element.LocalName) == typeof(Avalonia.Controls.GridSplitter))
+                        ValidateGridSplitterPlacement(entry.Reference.Element, destination, models[id]);
                     var span=entry.Reference.Element.ElementSpan;
                     var archived = Raw(entry,span);
                     var restoring = !source.SourceMap.ByControlId.ContainsKey(id);
@@ -163,6 +166,7 @@ public sealed partial class AxamlPatchWriter
                     + (project == null ? "" : string.Concat(scope.Where(p => p.Key.StartsWith("xmlns:", StringComparison.Ordinal) && p.Key != "xmlns:x")
                         .Select(p => " " + p.Key + "=\"" + System.Security.SecurityElement.Escape(p.Value) + "\""))) + ">";
                 var parsed=AxamlSyntaxDocument.Parse(wrapper+raw+"</Window>");var node=parsed.Root.Children.Single();
+                if (type == "GridSplitter") ValidateGridSplitterPlacement(node, destination, file);
                 var frameworkPrefix = scope.GetValueOrDefault("xmlns") == AxamlTypeRecognition.FrameworkUri ? ""
                     : namespacePlan.PrefixFor(host, "ava", AxamlTypeRecognition.FrameworkUri) + ":";
                 var generated=new List<StructuralEdit>();
@@ -207,6 +211,19 @@ public sealed partial class AxamlPatchWriter
         {return AxamlPatchResult.Unsafe(source.OriginalText,new[]{new AxamlRoundTripDiagnostic("AXAML_STRUCTURE_BLOCKED",AxamlDiagnosticSeverity.Warning,error.Message)});}
     }
 
+    private static void ValidateGridSplitterPlacement(AxamlElementSyntax splitter, AxamlElementSyntax destination,
+        DesignerControlFileModel model)
+    {
+        var validTrack = splitter.GetAttributeValue("ResizeDirection") switch
+        {
+            "Columns" => AxamlStructuralPolicy.IsGridSplitterTrack(destination, "Columns", model.GridColumn, model.GridColumnSpan),
+            "Rows" => AxamlStructuralPolicy.IsGridSplitterTrack(destination, "Rows", model.GridRow, model.GridRowSpan),
+            _ => false
+        };
+        if (!validTrack || splitter.GetAttributeValue("ResizeBehavior") != "PreviousAndNext")
+            throw new InvalidOperationException(AxamlStructuralPolicy.GridSplitterPlacementHint + " Требуется ResizeBehavior=PreviousAndNext.");
+    }
+
     private static void AppendGeneratedNameEdits(AxamlElementSyntax node, AxamlElementSyntax host,
         AxamlInsertionNamespaces plan, string frameworkPrefix, int offset, List<StructuralEdit> edits)
     {
@@ -247,16 +264,36 @@ public sealed partial class AxamlPatchWriter
             }
         }
 
-        if (source.InsertionUndo is { } history && source.SourceMap.Controls.Count > patch.ControlElementStarts.Count
+        var oldCount = source.SourceMap.Controls.Count;
+        var newCount = patch.ControlElementStarts.Count;
+        if (source.InsertionUndo is { } history &&
+            (history.RestoredStarts is null ? oldCount > newCount : oldCount + history.RestoredStarts.Count == newCount &&
+                history.RestoredStarts.Keys.All(patch.ControlElementStarts.ContainsKey))
             && XNode.DeepEquals(ParseForComparison(patch.PatchedText),
                 ParseForComparison(ApplyEdits(source.OriginalText, history.Edits))))
         {
             patch = FromEdits(history.Edits.Select(edit => new StructuralEdit(edit.Start, edit.Length, new(edit.NewText, new()))));
+            if (history.RestoredStarts is { } restored)
+                patch.ControlElementStarts = patch.ControlElementStarts.Concat(restored).ToDictionary(item => item.Key, item => item.Value);
             patch.InsertionUndo = history.Previous;
         }
-        else if (source.SourceMap.Controls.Count < patch.ControlElementStarts.Count &&
-            patch.Edits.All(edit => edit.Length == 0 || edit.Length == 2 &&
-                source.OriginalText.AsSpan(edit.Start, 2).SequenceEqual("/>") && edit.NewText.StartsWith('>')))
+        else if (oldCount < newCount && patch.Edits.All(edit => edit.Length == 0 || edit.Length == 2 &&
+            source.OriginalText.AsSpan(edit.Start, 2).SequenceEqual("/>") && edit.NewText.StartsWith('>')))
+        {
+            patch.InsertionUndo = new(InverseEdits(), source.InsertionUndo);
+        }
+        else if (oldCount > newCount && patch.Edits.All(edit => edit.NewText.Length == 0))
+        {
+            // Removing a tag keeps its indentation in the buffer. On exact Undo the
+            // original span restores that tag without adding a fresh blank line.
+            var removed = source.SourceMap.Controls.Where(reference => !patch.ControlElementStarts.ContainsKey(reference.ControlId))
+                .ToDictionary(reference => reference.ControlId, reference => reference.Element.OpeningTagSpan.Start);
+            patch.InsertionUndo = new(InverseEdits(), source.InsertionUndo, removed);
+        }
+        patch.GeneratedNamespaces = plan.Added;
+        return patch;
+
+        List<AxamlTextEdit> InverseEdits()
         {
             var inverse = new List<AxamlTextEdit>();
             var shift = 0;
@@ -265,10 +302,8 @@ public sealed partial class AxamlPatchWriter
                 inverse.Add(new(edit.Start + shift, edit.NewText.Length, source.OriginalText.Substring(edit.Start, edit.Length)));
                 shift += edit.NewText.Length - edit.Length;
             }
-            patch.InsertionUndo = new(inverse, source.InsertionUndo);
+            return inverse;
         }
-        patch.GeneratedNamespaces = plan.Added;
-        return patch;
 
         static XDocument ParseForComparison(string text)
         {
