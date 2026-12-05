@@ -1,0 +1,137 @@
+using Avalonia.Controls;
+using Avalonia.Collections;
+using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Media;
+using Avalonia.Styling;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
+using System;
+using System.Collections.Generic;
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+
+internal static class MetadataRuntimeProbe
+{
+    public sealed class Row : INotifyPropertyChanged
+    {
+        private string _name;
+        public Row(string name, bool enabled, string? email) => (_name, Enabled, Email) = (name, enabled, email);
+        public string Name { get => _name; set { _name = value; PropertyChanged?.Invoke(this, new(nameof(Name))); } }
+        public bool Enabled { get; set; }
+        public string? Email { get; set; }
+        public event PropertyChangedEventHandler? PropertyChanged;
+    }
+
+    public static void Attach(IClassicDesktopStyleApplicationLifetime desktop, Window window)
+    {
+        window.ShowInTaskbar = false;
+        window.ShowActivated = false;
+        window.Opened += (_, _) => Dispatcher.UIThread.Post(() =>
+        {
+            try
+            {
+                var grid = window.GetVisualDescendants().OfType<DataGrid>().Single(g => g.Name == "CustomerGrid");
+                var detail = window.GetVisualDescendants().OfType<TextBlock>().Single(t => t.Name == "CustomerDetail");
+                if (grid.ItemsSource?.Cast<object>().Any() == true) throw new Exception("Design samples reached production.");
+                var first = new Row("Runtime customer", true, null);
+                var second = new Row("Customer B", false, "beta@example.test");
+                var rows = new DataGridCollectionView(new ObservableCollection<Row> { first, second });
+                grid.ItemsSource = rows;
+                grid.SelectedItem = first;
+                window.UpdateLayout();
+                var column = grid.Columns.OfType<DataGridTemplateColumn>().Single();
+                if (column.CellTemplate is null || column.CellEditingTemplate is null || column.IsReadOnly
+                    || !column.Width.IsStar || column.Width.Value != 2 || !grid.Columns.OfType<DataGridCheckBoxColumn>().Single().Width.IsAuto
+                    || !grid.Columns.OfType<DataGridTextColumn>().Any()) throw new Exception("Column types, sizing or templates differ from export.");
+                foreach (var theme in new[] { ThemeVariant.Light, ThemeVariant.Dark })
+                {
+                    window.RequestedThemeVariant = theme;
+                    window.UpdateLayout();
+                    var expected = theme == ThemeVariant.Light ? "#2468AC" : "#AC6824";
+                    if (!grid.GetVisualDescendants().OfType<TextBlock>().Any(label => label.Name == "CellTitle"
+                        && ReferenceEquals(label.DataContext, first) && label.Text == first.Name && label.FontSize == 19
+                        && label.Foreground is ISolidColorBrush brush && brush.Color == Color.Parse(expected)))
+                        throw new Exception("Visible cell lacks row data or scoped resources for " + theme);
+                }
+                if (detail.Text != first.Name) throw new Exception("ElementName/SelectedItem did not populate detail.");
+                if (!grid.GetVisualDescendants().OfType<CheckBox>().Any(c => c.IsChecked == true && ReferenceEquals(c.DataContext, first)))
+                    throw new Exception("Boolean column did not show the actual row value.");
+                if (!grid.GetVisualDescendants().OfType<TextBlock>().Any(t => t.Name == "CellEmail" && t.Text == "(нет email)"))
+                    throw new Exception("Null email was not rendered with TargetNullValue.");
+                grid.CurrentColumn = column;
+                if (!grid.BeginEdit()) throw new Exception("DataGrid rejected native editing.");
+                window.UpdateLayout();
+                var input = grid.GetVisualDescendants().OfType<TextBox>().Single(t => t.Name == "CellInput");
+                if (input.Text != first.Name || !ReferenceEquals(input.DataContext, first)) throw new Exception("Editing template has wrong row context.");
+                input.SetCurrentValue(TextBox.TextProperty, "Edited customer");
+                if (!grid.CommitEdit()) throw new Exception("DataGrid could not commit edited cell.");
+                window.UpdateLayout();
+                if (first.Name != "Edited customer" || detail.Text != first.Name || second.Name != "Customer B") throw new Exception("TwoWay or master-detail updated the wrong row.");
+                column.Sort(ListSortDirection.Ascending);
+                Dispatcher.UIThread.RunJobs();
+                if (!ReferenceEquals(rows.Cast<Row>().First(), second)) throw new Exception("Native sort did not honor SortMemberPath.");
+                var email = grid.Columns.OfType<DataGridTextColumn>().Single();
+                email.DisplayIndex = 0;
+                email.Width = new DataGridLength(115);
+                grid.SelectedItem = second;
+                window.UpdateLayout();
+                if (email.DisplayIndex != 0 || !email.Width.IsAbsolute || email.Width.Value != 115 || detail.Text != second.Name)
+                    throw new Exception("Runtime column changes or selecting the next row did not reach the UI.");
+                grid.SelectedItem = null;
+                window.UpdateLayout();
+                if (!string.IsNullOrEmpty(detail.Text)) throw new Exception("Details retain a value with no selected row.");
+                if (Environment.GetEnvironmentVariable("PHASE8B_PROFILE_ROWS") == "1")
+                    ProfileRows(window, grid);
+                File.WriteAllText(Environment.GetEnvironmentVariable("METADATA_RUNTIME_RESULT")!,
+                    "PASS Runtime DataGrid with Text, CheckBox and Template columns, Star and Auto width, empty production data, actual row context, Light/Dark and StaticResource, TargetNullValue, native editing, TwoWay update, SelectedItem master-detail, displayed boolean, sort and column display order.");
+                window.Close();
+                desktop.Shutdown(0);
+            }
+            catch (Exception ex)
+            {
+                File.WriteAllText(Environment.GetEnvironmentVariable("METADATA_RUNTIME_RESULT")!, "FAIL " + ex);
+                window.Close();
+                desktop.Shutdown(1);
+            }
+        }, DispatcherPriority.Background);
+    }
+
+    private static void ProfileRows(Window window, DataGrid grid)
+    {
+        var records = new List<string> { "Rows,Sample,Milliseconds,AllocatedBytes,Gen0,Gen1,Gen2,PeakWorkingSet64,RealizedRows" };
+        using var process = Process.GetCurrentProcess();
+        foreach (var size in new[] { 10, 100, 1000 })
+        {
+            var data = Enumerable.Range(0, size).Select(index => new Row("Customer " + index, index % 2 == 0, null)).ToArray();
+            for (var sample = -5; sample < 30; sample++)
+            {
+                grid.ItemsSource = null;
+                window.UpdateLayout();
+
+                var gen0 = GC.CollectionCount(0);
+                var gen1 = GC.CollectionCount(1);
+                var gen2 = GC.CollectionCount(2);
+                var bytes = GC.GetAllocatedBytesForCurrentThread();
+                var start = Stopwatch.GetTimestamp();
+                grid.ItemsSource = new DataGridCollectionView(data);
+                grid.SelectedItem = data[0];
+                window.UpdateLayout();
+                var elapsed = 1000.0 * (Stopwatch.GetTimestamp() - start) / Stopwatch.Frequency;
+                var allocated = GC.GetAllocatedBytesForCurrentThread() - bytes;
+                var realized = grid.GetVisualDescendants().OfType<DataGridRow>().Count();
+                if (realized == 0 || size >= 100 && realized >= size)
+                    throw new Exception("Unexpected realized row count " + realized + " for dataset " + size);
+
+                process.Refresh();
+                if (sample >= 0)
+                    records.Add(string.Create(CultureInfo.InvariantCulture,
+                        $"{size},{sample},{elapsed:F4},{allocated},{GC.CollectionCount(0) - gen0},{GC.CollectionCount(1) - gen1},{GC.CollectionCount(2) - gen2},{process.PeakWorkingSet64},{realized}"));
+            }
+        }
+        File.WriteAllLines(Environment.GetEnvironmentVariable("METADATA_RUNTIME_RESULT")! + ".metrics.csv", records);
+    }
+}

@@ -2748,7 +2748,7 @@ public partial class PreviewWindow : Window
             return EmptyRuntimeDataGrid(control, "Все колонки скрыты.");
 
         var showSummaryFooter = ShouldShowPreviewDataGridSummaryFooter(control.ShowFooter, visibleFields);
-        var hasWrappedTextColumns = visibleFields.Any(field =>
+        var hasWrappedTextColumns = visibleFields.Any(field => field.ColumnKind == "Template" ||
             string.Equals(BindingFieldModel.NormalizeTextWrapping(field.TextWrapping), BindingFieldModel.TextWrappingWrap, StringComparison.Ordinal));
 
         var tokens = CreatePreviewDesignTokens();
@@ -3355,6 +3355,8 @@ public partial class PreviewWindow : Window
     private static DataGridLength CreateRuntimeDataGridColumnWidth(string? width)
     {
         var normalized = string.IsNullOrWhiteSpace(width) ? "*" : width.Trim();
+        if (FormDesigner.DesignerSystem.AxamlRoundTrip.AxamlStyleValues.TryReadDataGridColumnValue("Width", normalized, out var length))
+            return (DataGridLength)length!;
         if (normalized.EndsWith("*", StringComparison.Ordinal))
         {
             var starText = normalized[..^1];
@@ -4027,14 +4029,30 @@ public partial class PreviewWindow : Window
         return cell;
     }
 
-    private static DataGridColumn CreateRuntimeDataGridColumn(
+    private DataGridColumn CreateRuntimeDataGridColumn(
         DesignerControlFileModel control,
         BindingFieldFileModel field,
         IBrush foreground)
     {
         var canUserSort = field.AllowSort && field.IsSortable && !string.IsNullOrWhiteSpace(field.Path);
         DataGridColumn column;
-        if (ShouldUseRuntimeDataGridTemplateColumn(field) || !Regex.IsMatch(field.Path, @"^[\p{L}_][\p{L}\p{N}_]*$", RegexOptions.CultureInvariant))
+        if (field.ColumnKind == "Template" && field.CellTemplate is { } template)
+        {
+            column = new DataGridTemplateColumn
+            {
+                Header = field.Header,
+                CellTemplate = MainWindowViewModel.CompileDataGridCellTemplate(_registry, template, _document.Appearance, dictionaryRows: true),
+                CellEditingTemplate = field.CellEditingTemplate is { } editing
+                    ? MainWindowViewModel.CompileDataGridCellTemplate(_registry, editing, _document.Appearance, dictionaryRows: true) : null,
+                IsReadOnly = field.IsColumnReadOnly || field.CellEditingTemplate is null
+            };
+        }
+        else if (field.ColumnKind == "CheckBox")
+        {
+            column = new DataGridCheckBoxColumn { Header = field.Header, Binding = CreateLegacyDataGridBinding(field) };
+        }
+        else if (field.ColumnKind is null or "Auto"
+            && (ShouldUseRuntimeDataGridTemplateColumn(field) || !Regex.IsMatch(field.Path, @"^[\p{L}_][\p{L}\p{N}_]*$", RegexOptions.CultureInvariant)))
         {
             column = new DataGridTemplateColumn
             {
@@ -4049,7 +4067,7 @@ public partial class PreviewWindow : Window
             column = new DataGridTextColumn
             {
                 Header = field.Header,
-                Binding = string.IsNullOrWhiteSpace(field.Path) ? null : new Binding($"[{field.Path}]"),
+                Binding = CreateLegacyDataGridBinding(field),
                 Foreground = foreground,
                 FontFamily = new FontFamily(control.FontFamily),
                 FontSize = Math.Max(10, control.DataGridRowFontSize),
@@ -4058,6 +4076,7 @@ public partial class PreviewWindow : Window
         }
 
         column.Width = CreateRuntimeDataGridColumnWidth(field.Width);
+        if (field.IsColumnReadOnly || field.ColumnKind is not null && !field.CanWrite && column is DataGridBoundColumn) column.IsReadOnly = true;
         column.MinWidth = Math.Max(0, field.MinWidth);
         column.CanUserResize = field.AllowResize;
         column.CanUserSort = canUserSort;
@@ -4065,6 +4084,18 @@ public partial class PreviewWindow : Window
         column.Tag = field;
         column.CustomSortComparer = new PreviewDictionaryDataGridSortComparer(field);
         return column;
+    }
+
+    private static Binding? CreateLegacyDataGridBinding(BindingFieldFileModel field)
+    {
+        if (string.IsNullOrWhiteSpace(field.Path)) return null;
+        var binding = new Binding($"[{field.Path}]");
+        if (field.ColumnKind is null && field.ColumnBindingMode is null && field.ColumnFallbackValue is null) return binding;
+        if (Enum.TryParse<BindingMode>(field.ColumnBindingMode, out var mode)) binding.Mode = mode;
+        if (!string.IsNullOrWhiteSpace(field.FormatString)) binding.StringFormat = field.FormatString;
+        if (!string.IsNullOrWhiteSpace(field.NullText)) binding.TargetNullValue = field.NullText;
+        if (field.ColumnFallbackValue is not null) binding.FallbackValue = field.ColumnFallbackValue;
+        return binding;
     }
 
     private static TextBlock CreateRuntimeDataGridCellTextBlock(

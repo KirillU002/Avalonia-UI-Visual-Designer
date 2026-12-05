@@ -44,7 +44,34 @@ public sealed class PropertyExpressionEditorWindow : Window
         var binding=new StackPanel{Spacing=5};body.Children.Add(binding);
         Field(binding,"Path — свойство / вложенный путь / числовой индекс",PathEditor);
         var paths=new ComboBox{ItemsSource=context.Paths,PlaceholderText="Пути существующих BindingSource (metadata, без SQL)"};
-        paths.SelectionChanged+=(_,_)=>{if(paths.SelectedItem is string p)PathEditor.Text=p;};binding.Children.Add(paths);
+        var fieldInfo = new TextBlock { TextWrapping = TextWrapping.Wrap, IsVisible = context.RowFields.Count > 0 };
+        paths.SelectionChanged+=(_,_)=>{
+            if (paths.SelectedItem is not string path) return;
+            PathEditor.Text = path;
+            var field = System.Linq.Enumerable.FirstOrDefault(context.RowFields, f => f.Path == path);
+            if (field is not null)
+                fieldInfo.Text = $"{field.TypeName} · {(field.IsNullable ? "nullable" : "not null")} · {(field.CanWrite ? "чтение и запись" : "чтение")} · схема BindingSource";
+        };
+        binding.Children.Add(paths);
+        if (fieldInfo.IsVisible) binding.Children.Add(fieldInfo);
+        if (context.SelectedRowPaths.Count > 0)
+        {
+            var selectedRows = new ComboBox
+            {
+                ItemsSource = System.Linq.Enumerable.Select(context.SelectedRowPaths, p => p.ElementName + " · " + p.Path),
+                PlaceholderText = "Поле выбранной строки DataGrid"
+            };
+            selectedRows.SelectionChanged += (_, _) =>
+            {
+                if (selectedRows.SelectedIndex < 0) return;
+                var path = context.SelectedRowPaths[selectedRows.SelectedIndex];
+                PathEditor.Text = path.Path;
+                ElementNameEditor.Text = path.ElementName;
+                RelativeSourceEditor.SelectedItem = "";
+                BindingModeEditor.SelectedItem = path.Mode;
+            };
+            binding.Children.Add(selectedRows);
+        }
         Field(binding,"Binding Mode",BindingModeEditor);Field(binding,PropertyExpressions.SupportsMarkupUpdateSourceTrigger?"UpdateSourceTrigger":"UpdateSourceTrigger: XAML API не поддерживает (Default)",TriggerEditor);TriggerEditor.IsEnabled=PropertyExpressions.SupportsMarkupUpdateSourceTrigger;
         Field(binding,"ElementName",ElementNameEditor);Field(binding,"RelativeSource",RelativeSourceEditor);
         binding.Children.Add(HasFallback);binding.Children.Add(FallbackEditor);

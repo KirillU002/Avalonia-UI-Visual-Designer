@@ -19,14 +19,17 @@ public sealed class ItemTemplateDesign
 
     internal static bool SupportsDescriptor(string type) => type == DesignerControlTypes.Group || SupportsChild(type) && type != "DockPanel";
 
-    internal void Validate(string owner)
+    internal static bool SupportsCellChild(string type) => SupportsChild(type) || type == "TextBox";
+    internal static bool SupportsCellDescriptor(string type) => SupportsDescriptor(type) || type == "TextBox";
+
+    internal void Validate(string owner, bool isCell = false)
     {
-        if (Version != 1 || !SupportsOwner(owner) || Controls == null || Controls.Any(c => c == null ||
-            !SupportsDescriptor(c.Type) || c.Type == DesignerControlTypes.Group && c.ChildLayoutMode != DesignerLayoutModes.Dock || !string.IsNullOrEmpty(c.PluginId) || !string.IsNullOrEmpty(c.DescriptorId) && c.DescriptorId != c.Type || c.ItemTemplate != null || string.IsNullOrWhiteSpace(c.Id) ||
+        if (Version != 1 || !(isCell ? owner == "DataGrid" : SupportsOwner(owner)) || Controls == null || Controls.Any(c => c == null ||
+            !(isCell ? SupportsCellDescriptor(c.Type) : SupportsDescriptor(c.Type)) || c.Type == DesignerControlTypes.Group && c.ChildLayoutMode != DesignerLayoutModes.Dock || !string.IsNullOrEmpty(c.PluginId) || !string.IsNullOrEmpty(c.DescriptorId) && c.DescriptorId != c.Type || c.ItemTemplate != null || string.IsNullOrWhiteSpace(c.Id) ||
             c.CustomProperties == null || c.CustomProperties.Any(p => p == null) ||
             !string.IsNullOrEmpty(c.BindingSourceId) || !string.IsNullOrEmpty(c.GeneratedButtonActionKey)))
             throw new InvalidOperationException("Некорректное описание ItemTemplate.");
-        if (ItemsPath == null || ItemsPath.Length > 512 || ItemsPath.Length != 0 &&
+        if (ItemsPath == null || ItemsPath.Length > 512 || isCell && ItemsPath.Length != 0 || ItemsPath.Length != 0 &&
             !FormDesigner.DesignerSystem.Metadata.PropertyExpressions.TryBinding(new(ItemsPath),out _,out _))
             throw new InvalidOperationException("Недопустимый путь ItemsSource.");
         if (Controls.GroupBy(c => c.Id, StringComparer.OrdinalIgnoreCase).Any(g => g.Count() > 1))

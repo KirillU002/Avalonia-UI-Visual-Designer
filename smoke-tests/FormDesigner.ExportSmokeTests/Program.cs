@@ -60,6 +60,9 @@ internal static partial class Program
         if (args.Length == 3 && args[0] == "--phase7d-checks") return RunFunctionalParityChecks(args[1], args[2]);
         if (args.Length == 2 && args[0] == "--phase7e-checks") return RunPhase7EChecks(args[1]);
         if (args.Contains("--phase8a-checks")) return RunPhase8AChecks();
+        if (args.Contains("--phase8b-checks")) return RunPhase8BChecks();
+        if (args is ["--phase8b-generated", var dataGridOutput]) return ExportPhase8BFixtures(dataGridOutput);
+        if (args is ["--phase8b-column-profile", var columnsProfile]) return ProfilePhase8BColumns(columnsProfile);
         if (args is ["--phase8a-resize-profile", var controlCount, var resizeOutput])
             return ProfilePhase8AGridResize(int.Parse(controlCount, CultureInfo.InvariantCulture), resizeOutput);
         if (args.Length==2 && args[0] is "--phase7a-profile" or "--phase7a-catalog" or "--phase7a-views")

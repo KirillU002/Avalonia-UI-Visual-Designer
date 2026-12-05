@@ -135,6 +135,7 @@
                      Foreground="#1D4ED8"
                      FontSize="12"
                      TextWrapping="Wrap"/>
+          <TextBlock x:Name="EditorError" Foreground="#991B1B" TextWrapping="Wrap"/>
         </StackPanel>
 
         <StackPanel Grid.Column="1"
@@ -359,8 +360,30 @@
                           <TextBox Classes="editor-input"
                                    Watermark="Например: Name или Customer.Email"
                                    Text="{Binding Path, Mode=TwoWay}"/>
+                          <Button Content="Выбрать из схемы…" Click="PickColumnPath_Click"/>
                         </StackPanel>
                       </Grid>
+
+                      <StackPanel IsVisible="{Binding #EditorWindow.DataContext.SupportsNativeColumnEditor}" Spacing="6">
+                        <Grid ColumnDefinitions="*,*">
+                          <StackPanel Spacing="4">
+                            <TextBlock Classes="field-label" Text="Тип колонки"/>
+                            <ComboBox ItemsSource="{Binding #EditorWindow.DataContext.ColumnKinds}"
+                                      SelectedItem="{Binding ColumnKind, Mode=TwoWay}" PlaceholderText="Auto"/>
+                          </StackPanel>
+                          <StackPanel Grid.Column="1" Spacing="4">
+                            <TextBlock Classes="field-label" Text="Режим Binding"/>
+                            <ComboBox ItemsSource="{Binding #EditorWindow.DataContext.ColumnBindingModes}"
+                                      SelectedItem="{Binding ColumnBindingMode, Mode=TwoWay}" PlaceholderText="Default"/>
+                          </StackPanel>
+                        </Grid>
+                        <CheckBox Content="Только чтение" IsChecked="{Binding IsColumnReadOnly, Mode=TwoWay}"/>
+                        <TextBox Classes="editor-input" Watermark="FallbackValue" Text="{Binding ColumnFallbackValue, Mode=TwoWay}"/>
+                        <WrapPanel Orientation="Horizontal">
+                          <Button Content="CellTemplate…" Click="EditCellTemplateButton_Click" Margin="0,0,8,4"/>
+                          <Button Content="CellEditingTemplate…" Tag="Editing" Click="EditCellTemplateButton_Click"/>
+                        </WrapPanel>
+                      </StackPanel>
 
                       <Grid ColumnDefinitions="*,170">
                         <StackPanel Spacing="5">

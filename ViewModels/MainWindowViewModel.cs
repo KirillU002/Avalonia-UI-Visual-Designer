@@ -2777,7 +2777,7 @@ public partial class MainWindowViewModel : ObservableObject
         RegisterEditorCommand(EditorCommandId.ToggleDesignFrames, "Toggle Design Frames", "Hide or show designer frames.", "", "F12", EditorCommandCategory.View, ToggleUserPreviewMode);
         RegisterEditorCommand(EditorCommandId.TogglePreviewMode, text.Preview, "Открыть runtime Preview window.", "", "F5", EditorCommandCategory.View, () => RequestExternalEditorCommand(EditorCommandId.TogglePreviewMode));
 
-        RegisterEditorCommand(EditorCommandId.OpenColumnEditor, "Открыть Column Editor", "Редактировать колонки DataGrid.", "", "", EditorCommandCategory.Tools, () => RequestExternalEditorCommand(EditorCommandId.OpenColumnEditor), () => StateWhen(SelectedControl?.Type == DesignerControlTypes.DataGrid, "Выбранный элемент не DataGrid."));
+        RegisterEditorCommand(EditorCommandId.OpenColumnEditor, "Открыть Column Editor", "Редактировать колонки DataGrid.", "", "", EditorCommandCategory.Tools, () => RequestExternalEditorCommand(EditorCommandId.OpenColumnEditor), () => StateWhen(SelectedControl?.Type == DesignerControlTypes.DataGrid || IsSourceDataGrid(SelectedControl), "Выбранный элемент не DataGrid."));
         RegisterEditorCommand(EditorCommandId.OpenBindingSourceEditor, "Открыть BindingSource Editor", "Перейти в Data tools.", "", "", EditorCommandCategory.Tools, () => WorkspaceMode = WorkspaceModeData);
         RegisterEditorCommand(EditorCommandId.OpenInteractionDesigner, "Открыть Logic Designer", "Перейти в Logic tools.", "", "", EditorCommandCategory.Tools, () => WorkspaceMode = WorkspaceModeLogic);
         RegisterEditorCommand(EditorCommandId.OpenPluginDiagnostics, "Открыть Plugin Diagnostics", "Перейти к диагностике plugins.", "", "", EditorCommandCategory.Tools, () => WorkspaceMode = WorkspaceModePlugins);
@@ -3320,7 +3320,7 @@ public partial class MainWindowViewModel : ObservableObject
         var groups = new Dictionary<string, ToolboxGroupModel>(StringComparer.OrdinalIgnoreCase);
         foreach (var descriptor in _registry.GetControls())
         {
-            if (descriptor is MissingPluginDescriptor || IsTemplateDraft && !ItemTemplateDesign.SupportsDescriptor(descriptor.TypeKey))
+            if (descriptor is MissingPluginDescriptor || IsTemplateDraft && !SupportsTemplateDescriptor(descriptor.TypeKey))
                 continue;
 
             var templateDock = IsTemplateDraft && descriptor.TypeKey == DesignerControlTypes.Group;
@@ -6985,7 +6985,7 @@ public partial class MainWindowViewModel : ObservableObject
     private DesignControlModel CreateControlCore(string type, double x, double y, string? parentId, bool bypassGridSnap, string documentId, string reason, GridDropTarget? gridTarget = null)
     {
         if (IsTemplateDraft && type == "DockPanel") type = DesignerControlTypes.Group;
-        if (IsTemplateDraft && !ItemTemplateDesign.SupportsDescriptor(type))
+        if (IsTemplateDraft && !SupportsTemplateDescriptor(type))
             throw new InvalidOperationException("Этот тип недоступен в ItemTemplate.");
         using var profileStage = LayoutDropProfile.Stage("CreateControlCore");
         // Контрол всегда создается из стартового шаблона,
@@ -9573,6 +9573,7 @@ public partial class MainWindowViewModel : ObservableObject
     {
         if (row.IsReadOnly && SelectedProjectSource != null) return row;
         if(IsAxamlRoundTripDocument&&row.Key=="Items"&&SelectedControl is {} collectionOwner&&ImportedCollectionKind(collectionOwner,"Items").Length>0)return row;
+        if (row.Key == SourceDataGridColumnsKey && row.IsColumnCollectionEditor && IsSourceDataGrid(SelectedControl)) return row;
         if (_activeAxamlRoundTripDocument is null)
             return row;
         var selected = GetSelectedControls();
@@ -20547,7 +20548,7 @@ public partial class MainWindowViewModel : ObservableObject
         var visibleFields = source is null
             ? new List<BindingFieldModel>()
             : OrderBindingFieldsForDisplay(source.Fields.Where(field => field.IsVisible)).ToList();
-        var hasWrappedTextColumns = visibleFields.Any(field =>
+        var hasWrappedTextColumns = visibleFields.Any(field => field.ColumnKind == "Template" ||
             string.Equals(BindingFieldModel.NormalizeTextWrapping(field.TextWrapping), BindingFieldModel.TextWrappingWrap, StringComparison.Ordinal));
         var sortedFields = source?.Fields
             .Where(CanSortBindingField)
@@ -20675,6 +20676,8 @@ public partial class MainWindowViewModel : ObservableObject
 
         if (!ShouldExportRealDataGrid)
         {
+            if (!control.AutoGenerateColumns && visibleFields.Any(field => field.ColumnKind == "Template"))
+                throw new InvalidOperationException("Для шаблонов ячеек DataGrid выберите экспорт нативного DataGrid.");
             if (ShouldIncludeExportComments && hasConfiguredSelectionInteractions)
                 sb.AppendLine($"{Indent(indentLevel)}<!-- Interaction SelectionChanged настроен в дизайнере, но portable placeholder не интерактивен. Для runtime-логики включите real DataGrid export и NuGet Avalonia.Controls.DataGrid. -->");
             AppendPortableDataGridPlaceholderXaml(
@@ -20762,18 +20765,18 @@ public partial class MainWindowViewModel : ObservableObject
                     : field.Header.Trim();
                 var sourceBindingPath = field.Path?.Trim() ?? "";
                 var bindingPath = ResolveDataGridExportBindingPath(control, source, crudContext, field, sourceBindingPath);
-                var bindingAttribute = string.IsNullOrWhiteSpace(bindingPath)
-                    ? ""
-                    : $" Binding=\"{{Binding {EscapeXml(bindingPath)}}}\"";
+                var bindingAttribute = DataGridColumnBindingAttribute(field, bindingPath);
                 var sortMemberPathAttribute = string.IsNullOrWhiteSpace(bindingPath)
                     ? ""
                     : $" SortMemberPath=\"{EscapeXml(bindingPath)}\"";
                 var canUserSort = !string.IsNullOrWhiteSpace(bindingPath) && CanSortBindingField(field);
                 var widthAttribute = string.IsNullOrWhiteSpace(field.Width) ? "" : $" Width=\"{EscapeXml(field.Width.Trim())}\"";
-                var useTemplateColumn = !IsBooleanBindingField(field) && ShouldExportDataGridTemplateColumn(field);
-                var columnTag = IsBooleanBindingField(field)
+                var authoredTemplate = field.ColumnKind == "Template";
+                var useCheckBox = field.ColumnKind == "CheckBox" || field.ColumnKind is null or "Auto" && IsBooleanBindingField(field);
+                var useTemplateColumn = !useCheckBox && field.ColumnKind is null or "Auto" && ShouldExportDataGridTemplateColumn(field);
+                var columnTag = useCheckBox
                     ? "DataGridCheckBoxColumn"
-                    : useTemplateColumn
+                    : useTemplateColumn || authoredTemplate
                         ? "DataGridTemplateColumn"
                         : "DataGridTextColumn";
 
@@ -20790,7 +20793,15 @@ public partial class MainWindowViewModel : ObservableObject
                         warning: true);
                 }
 
-                if (useTemplateColumn)
+                if (authoredTemplate)
+                {
+                    if (field.CellTemplate is null) throw new InvalidOperationException($"Создайте CellTemplate для колонки «{header}».");
+                    sb.AppendLine($"{Indent(dataGridIndent + 2)}<DataGridTemplateColumn Header=\"{EscapeXml(header)}\"{sortMemberPathAttribute}{widthAttribute} CanUserSort=\"{BoolToXaml(canUserSort)}\" CanUserResize=\"{BoolToXaml(field.AllowResize)}\" IsReadOnly=\"{BoolToXaml(field.IsColumnReadOnly || field.CellEditingTemplate is null)}\"{minWidthAttribute}{maxWidthAttribute}>");
+                    AppendAuthoredCellTemplate(sb, "CellTemplate", field.CellTemplate, crudContext, dataGridIndent + 3);
+                    AppendAuthoredCellTemplate(sb, "CellEditingTemplate", field.CellEditingTemplate, crudContext, dataGridIndent + 3);
+                    sb.AppendLine($"{Indent(dataGridIndent + 2)}</DataGridTemplateColumn>");
+                }
+                else if (useTemplateColumn)
                 {
                     AppendDataGridTemplateColumnXaml(
                         sb,
@@ -20806,7 +20817,8 @@ public partial class MainWindowViewModel : ObservableObject
                 }
                 else
                 {
-                    sb.AppendLine($"{Indent(dataGridIndent + 2)}<{columnTag} Header=\"{EscapeXml(header)}\"{bindingAttribute}{sortMemberPathAttribute}{widthAttribute} CanUserSort=\"{BoolToXaml(canUserSort)}\" CanUserResize=\"{BoolToXaml(field.AllowResize)}\"{minWidthAttribute}{maxWidthAttribute} />");
+                    var readOnly = field.IsColumnReadOnly || field.ColumnKind is not null && !field.CanWrite ? " IsReadOnly=\"True\"" : "";
+                    sb.AppendLine($"{Indent(dataGridIndent + 2)}<{columnTag} Header=\"{EscapeXml(header)}\"{bindingAttribute}{sortMemberPathAttribute}{widthAttribute} CanUserSort=\"{BoolToXaml(canUserSort)}\" CanUserResize=\"{BoolToXaml(field.AllowResize)}\"{minWidthAttribute}{maxWidthAttribute}{readOnly} />");
                 }
             }
             sb.AppendLine($"{Indent(dataGridIndent + 1)}</DataGrid.Columns>");
@@ -21494,7 +21506,13 @@ public partial class MainWindowViewModel : ObservableObject
             AllowFilter = field.AllowFilter,
             VisibleIndex = Math.Max(-1, field.VisibleIndex),
             SummaryType = BindingFieldModel.NormalizeSummaryType(field.SummaryType),
-            SummaryFormat = field.SummaryFormat
+            SummaryFormat = field.SummaryFormat,
+            ColumnKind = field.ColumnKind,
+            IsColumnReadOnly = field.IsColumnReadOnly,
+            ColumnBindingMode = field.ColumnBindingMode,
+            ColumnFallbackValue = field.ColumnFallbackValue,
+            CellTemplate = field.CellTemplate,
+            CellEditingTemplate = field.CellEditingTemplate
         };
     }
 
@@ -21532,7 +21550,13 @@ public partial class MainWindowViewModel : ObservableObject
             AllowFilter = fieldFile.AllowFilter,
             VisibleIndex = Math.Max(-1, fieldFile.VisibleIndex),
             SummaryType = BindingFieldModel.NormalizeSummaryType(fieldFile.SummaryType),
-            SummaryFormat = fieldFile.SummaryFormat
+            SummaryFormat = fieldFile.SummaryFormat,
+            ColumnKind = fieldFile.ColumnKind,
+            IsColumnReadOnly = fieldFile.IsColumnReadOnly,
+            ColumnBindingMode = fieldFile.ColumnBindingMode,
+            ColumnFallbackValue = fieldFile.ColumnFallbackValue,
+            CellTemplate = fieldFile.CellTemplate,
+            CellEditingTemplate = fieldFile.CellEditingTemplate
         };
     }
 

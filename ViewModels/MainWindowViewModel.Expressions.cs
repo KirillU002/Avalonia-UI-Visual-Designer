@@ -10,7 +10,11 @@ using System.Reflection;
 namespace FormDesigner.ViewModels;
 
 public sealed record PropertyExpressionEditorContext(PropertyGridRowViewModel Row,AvaloniaPropertyInfo Property,
-    PropertyExpressionValue InitialValue,IReadOnlyList<string> Paths,IReadOnlyList<string> ResourceKeys,string Notice);
+    PropertyExpressionValue InitialValue,IReadOnlyList<string> Paths,IReadOnlyList<string> ResourceKeys,string Notice)
+{
+    public IReadOnlyList<BindingFieldModel> RowFields { get; init; } = Array.Empty<BindingFieldModel>();
+    public IReadOnlyList<BindingEditorValue> SelectedRowPaths { get; init; } = Array.Empty<BindingEditorValue>();
+}
 
 public partial class MainWindowViewModel
 {
@@ -78,10 +82,18 @@ public partial class MainWindowViewModel
         if (!HasImportedStyleScope && _formAppearance is {} appearance)
             foreach (var entry in appearance.Resources) keys.Add(entry.Key);
         // Existing schema only. No SQL, assembly loading, connection strings or credentials.
-        var paths=BindingSources.SelectMany(s=>new[]{s.Path}.Concat(s.Fields.Select(f=>s.Path+"[0]."+f.Path)))
+        var candidates = IsDataGridCellDraft
+            ? TemplateRowFields.Where(f => f.CanRead).Select(f => f.Path)
+            : BindingSources.SelectMany(s=>new[]{s.Path}.Concat(s.Fields.Select(f=>s.Path+"[0]."+f.Path)));
+        var paths=candidates
             .Where(p=>PropertyExpressions.TryBinding(new(p),out _,out _)).Distinct().OrderBy(p=>p,StringComparer.Ordinal).ToArray();
         return new(row,property,initial,paths,keys.OrderBy(k=>k,StringComparer.Ordinal).ToArray(),
-            "Binding не исполняется редактором. Неизвестный DataContext требует настройки в приложении; ICommand — ссылка на существующую команду, не Click handler. Ключи ресурсов — metadata, тип/значение не вычисляются.");
+            IsDataGridCellDraft ? "Binding получает текущую строку DataGrid. Пути взяты из сохранённой схемы источника."
+            : "Binding не исполняется редактором. Неизвестный DataContext требует настройки в приложении; ICommand — ссылка на существующую команду, не Click handler. Ключи ресурсов — metadata, тип/значение не вычисляются.")
+            {
+                RowFields = IsDataGridCellDraft ? TemplateRowFields : Array.Empty<BindingFieldModel>(),
+                SelectedRowPaths = DataGridSelectedRowPaths(target.Id)
+            };
     }
     public bool CommitPropertyExpression(PropertyGridRowViewModel row,PropertyExpressionValue value,out string error)
     {
@@ -89,6 +101,10 @@ public partial class MainWindowViewModel
         if(!row.CanEditExpression||!CanApplyPropertyGridRow(row,value.Text)||IsBusy||IsAxamlStructureBusy
             ||SelectedControl is not {} target||row.PropertyMetadata?.Native is not {} property||!PropertyExpressions.Validate(property,value))return false;
         if(property.Key=="Content"&&Controls.Any(c=>c.ParentId==target.Id))return false;
+        if (IsDataGridCellDraft && value.Kind == PropertyValueKind.Binding && PropertyExpressions.TryParseBinding(value.Text, out var rowBinding)
+            && rowBinding.ElementName.Length == 0 && rowBinding.RelativeSource.Length == 0
+            && rowBinding.Mode == "TwoWay" && TemplateRowFields.Any(f => f.Path == rowBinding.Path && !f.CanWrite))
+        { error = "Это поле строки доступно только для чтения."; return false; }
         if(_activeAxamlRoundTripDocument is {} source)
         {
             if(!source.SourceMap.TryGet(target.Id,out var reference)||!AxamlPatchWriter.CanEditExpression(reference,property.Key,out error))return false;

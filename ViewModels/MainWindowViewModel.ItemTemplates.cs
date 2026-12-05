@@ -20,6 +20,8 @@ public partial class MainWindowViewModel
     private static readonly XNamespace Av = "https://github.com/avaloniaui";
     private static readonly XNamespace Xaml = "http://schemas.microsoft.com/winfx/2006/xaml";
     internal bool IsTemplateDraft { get; private set; }
+    internal bool IsDataGridCellDraft { get; private set; }
+    internal IReadOnlyList<BindingFieldModel> TemplateRowFields { get; private set; } = Array.Empty<BindingFieldModel>();
 
     public bool CanOpenItemTemplate => !IsTemplateDraft && ItemTemplateDesign.SupportsOwner(SelectedControl?.Type);
 
@@ -33,9 +35,14 @@ public partial class MainWindowViewModel
         return CreateTemplateDraft(_registry, owner.ItemTemplate ?? new(), _formAppearance);
     }
 
-    private static MainWindowViewModel CreateTemplateDraft(IDesignerRegistry registry, ItemTemplateDesign template, FormAppearance? appearance)
+    private static MainWindowViewModel CreateTemplateDraft(IDesignerRegistry registry, ItemTemplateDesign template, FormAppearance? appearance,
+        IReadOnlyList<BindingFieldModel>? rowFields = null)
     {
-        var draft = new MainWindowViewModel(registry) { IsTemplateDraft = true, TemplateItemsPath = template.ItemsPath };
+        var draft = new MainWindowViewModel(registry)
+        {
+            IsTemplateDraft = true, IsDataGridCellDraft = rowFields is not null,
+            TemplateItemsPath = template.ItemsPath, TemplateRowFields = rowFields ?? Array.Empty<BindingFieldModel>()
+        };
         try
         {
             draft.RefreshToolboxItemsFromRegistry();
@@ -101,7 +108,8 @@ public partial class MainWindowViewModel
         foreach (var comment in root.DescendantNodes().OfType<XComment>().ToArray()) comment.Remove();
         foreach (var node in root.DescendantsAndSelf())
         {
-            if (node.Name.Namespace != Av || !(ItemTemplateDesign.SupportsChild(node.Name.LocalName) || node.Name.LocalName == "Canvas"))
+            var supported = IsDataGridCellDraft ? ItemTemplateDesign.SupportsCellChild(node.Name.LocalName) : ItemTemplateDesign.SupportsChild(node.Name.LocalName);
+            if (node.Name.Namespace != Av || !(supported || node.Name.LocalName == "Canvas"))
                 throw new InvalidOperationException("Неподдерживаемая разметка ItemTemplate: " + node.Name);
             var name = node.Attribute(Xaml + "Name");
             if (name != null)
@@ -125,10 +133,10 @@ public partial class MainWindowViewModel
         return new XElement(Av + "DataTemplate", root);
     }
 
-    private static XElement GenerateItemTemplate(IDesignerRegistry registry, string ownerType, ItemTemplateDesign template, FormAppearance? appearance)
+    private static XElement GenerateItemTemplate(IDesignerRegistry registry, string ownerType, ItemTemplateDesign template, FormAppearance? appearance, bool isCell = false)
     {
-        template.Validate(ownerType);
-        var draft = CreateTemplateDraft(registry, template, appearance);
+        template.Validate(ownerType, isCell);
+        var draft = CreateTemplateDraft(registry, template, appearance, isCell ? Array.Empty<BindingFieldModel>() : null);
         try { return draft.BuildItemTemplate(); }
         finally { draft.CloseItemTemplate(); }
     }

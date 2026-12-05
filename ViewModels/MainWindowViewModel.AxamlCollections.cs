@@ -7,6 +7,9 @@ using System.Linq;
 namespace FormDesigner.ViewModels;
 public partial class MainWindowViewModel
 {
+    internal const string SourceDataGridColumnsKey = "DataGrid.Columns";
+
+    internal bool IsSourceDataGrid(DesignControlModel? control) => control is not null && IsAxamlRoundTripDocument && AxamlSourceType(control) == "DataGrid";
     internal string ImportedCollectionKind(DesignControlModel control,string property)=>IsAxamlRoundTripDocument&&property=="Items"
         ? AxamlStructuralPolicy.CollectionItemType(AxamlSourceType(control)) ?? "" : "";
     private static string ImportedCollectionCaption(string kind) =>
@@ -54,17 +57,32 @@ public partial class MainWindowViewModel
     }
     private IEnumerable<PropertyGridRowViewModel> ImportedCollectionRows(DesignControlModel control)
     {
-        if (IsAxamlRoundTripDocument && AxamlSourceType(control) == "DataGrid")
+        if (IsSourceDataGrid(control))
         {
             var documentId = ActiveDocumentId;
+            yield return CreateActionRow(PropertyGridCategoryData, SourceDataGridColumnsKey, "Columns", "",
+                "Проверяемые локальные значения колонок исходного AXAML.", "Изменить колонки…", PropertyGridEditorKind.ColumnCollection);
             foreach (var field in StyleFields.Where(field => field.DataGridOwner == control.Name))
                 yield return CreateTextRow(PropertyGridCategoryData, field.Id, field.Label, field.Value,
-                    "Изменение локального литерала колонки AXAML.", value => SaveSourceStyleValue(documentId, field, value));
+                    "Точечное изменение поддерживаемого свойства колонки AXAML.", value => SaveSourceStyleValue(documentId, field, value));
         }
         if(ImportedCollectionKind(control,"Items").Length==0)yield break;
         var reason=CollectionReadOnlyReason(control,"Items");
         yield return reason.Length==0?CreateActionRow(PropertyGridCategoryData,"Items","Items","",
             "Точечное добавление, удаление и перемещение простых элементов Items.", "Изменить коллекцию…")
             :CreateReadOnlyRow(PropertyGridCategoryData,"Items","Items","Source collection",reason);
+    }
+
+    internal void SaveSourceDataGridColumns(string documentId, DesignControlModel grid, IReadOnlyList<(StyleSourceValue Field, string Value)> changes)
+    {
+        if (ActiveDocumentId != documentId || IsBusy || !Controls.Contains(grid) || !IsAxamlRoundTripDocument
+            || AxamlSourceType(grid) != "DataGrid"
+            || changes.Any(change => change.Field.DataGridOwner != grid.Name || !StyleFields.Any(f => ReferenceEquals(f, change.Field))))
+            throw new InvalidOperationException("Исходный DataGrid изменился. Откройте редактор колонок заново.");
+        if (changes.Count == 0) return;
+        var candidate = CreateDocumentFileModel();
+        candidate.StyleSourceValues = new(candidate.StyleSourceValues ?? new());
+        foreach (var (field, value) in changes) candidate.StyleSourceValues[field.Id] = value;
+        if (!CommitAxamlStructure(candidate, grid.Id)) throw new InvalidOperationException(StatusText);
     }
 }

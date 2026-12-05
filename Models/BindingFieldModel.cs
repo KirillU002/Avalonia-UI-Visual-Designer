@@ -125,6 +125,24 @@ public partial class BindingFieldModel : ObservableObject
     [ObservableProperty]
     private string summaryFormat = "";
 
+    [ObservableProperty]
+    private string? columnKind;
+
+    [ObservableProperty]
+    private bool isColumnReadOnly;
+
+    [ObservableProperty]
+    private string? columnBindingMode;
+
+    [ObservableProperty]
+    private string? columnFallbackValue;
+
+    [ObservableProperty]
+    private ItemTemplateDesign? cellTemplate;
+
+    [ObservableProperty]
+    private ItemTemplateDesign? cellEditingTemplate;
+
     public bool IsGrouped
     {
         get => GroupOrder >= 0;
@@ -175,7 +193,13 @@ public partial class BindingFieldModel : ObservableObject
             AllowFilter = AllowFilter,
             VisibleIndex = VisibleIndex,
             SummaryType = SummaryType,
-            SummaryFormat = SummaryFormat
+            SummaryFormat = SummaryFormat,
+            ColumnKind = ColumnKind,
+            IsColumnReadOnly = IsColumnReadOnly,
+            ColumnBindingMode = ColumnBindingMode,
+            ColumnFallbackValue = ColumnFallbackValue,
+            CellTemplate = CellTemplate,
+            CellEditingTemplate = CellEditingTemplate
         };
     }
 

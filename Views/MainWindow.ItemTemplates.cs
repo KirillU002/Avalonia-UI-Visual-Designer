@@ -14,6 +14,8 @@ public partial class MainWindow
     private DesignControlModel? _templateOwner;
     private string _templateDocument = "";
     private string _templateRevision = "";
+    private Action<ItemTemplateDesign?>? _saveCellTemplate;
+    private Action? _returnToColumns;
     private readonly List<(Control View, Panel Parent, int Index, Border Slot)> _templateViews = new();
 
     internal void EditSelectedItemTemplate()
@@ -27,30 +29,49 @@ public partial class MainWindow
                 OpenImportedItemTemplate(form, owner);
                 return;
             }
-            CancelPendingContextMenu();
-            _nativeDropVisualChange = null;
-            _templateDraft = form.OpenItemTemplate(owner);
-            _templateOwner = owner;
-            _templateDocument = form.ActiveDocumentId;
-            _templateRevision = form.AppearanceRevision;
-            TemplateOwnerLabel.Text = owner.Name + " · ItemTemplate";
-            TemplateItemsPathInput.Text = _templateDraft.TemplateItemsPath;
-            TemplateWorkspace.DataContext = _templateDraft;
-            TemplateMessage.Text = "Binding без явного источника получает текущий элемент коллекции.";
-            MoveToTemplate(DesignerToolbox, TemplateToolboxSlot);
-            MoveToTemplate(TemplateStructureTree, TemplateExplorerSlot);
-            MoveToTemplate(DesignerPropertyInspector, TemplateInspectorSlot);
-            MoveToTemplate(DesignerSurface, TemplateSurfaceSlot);
-            _templateDraft.DesignerChanged += ViewModel_DesignerChanged;
-            FormWorkspace.IsVisible = false;
-            TemplateWorkspace.IsVisible = true;
-            RenderDesigner();
+            EnterTemplate(form, owner, form.OpenItemTemplate(owner), "ItemTemplate");
         }
         catch (Exception ex)
         {
             if (_templateDraft != null) LeaveTemplate();
             form.StatusText = ex.Message;
         }
+    }
+
+    internal void EditDataGridCellTemplate(DesignControlModel owner, BindingFieldModel column, bool editing,
+        IReadOnlyList<BindingFieldModel> schema, Action<ItemTemplateDesign?> save, Action returnToColumns)
+    {
+        if (_templateDraft is not null || !VM.Controls.Contains(owner)) throw new InvalidOperationException("DataGrid уже не принадлежит открытой форме.");
+        var form = VM;
+        var draft = form.OpenDataGridCellTemplate(editing ? column.CellEditingTemplate : column.CellTemplate, schema);
+        _saveCellTemplate = save;
+        _returnToColumns = returnToColumns;
+        try { EnterTemplate(form, owner, draft, column.Header + (editing ? " · CellEditingTemplate" : " · CellTemplate")); }
+        catch { LeaveTemplate(); throw; }
+    }
+
+    private void EnterTemplate(MainWindowViewModel form, DesignControlModel owner, MainWindowViewModel draft, string label)
+    {
+        CancelPendingContextMenu();
+        _nativeDropVisualChange = null;
+        _templateDraft = draft;
+        _templateOwner = owner;
+        _templateDocument = form.ActiveDocumentId;
+        _templateRevision = form.AppearanceRevision;
+        TemplateOwnerLabel.Text = owner.Name + " · " + label;
+        TemplateItemsPathInput.Text = draft.TemplateItemsPath;
+        TemplateItemsPathInput.IsVisible = !draft.IsDataGridCellDraft;
+        TemplateWorkspace.DataContext = draft;
+        TemplateMessage.Text = draft.IsDataGridCellDraft ? "Binding получает текущую строку DataGrid."
+            : "Binding без явного источника получает текущий элемент коллекции.";
+        MoveToTemplate(DesignerToolbox, TemplateToolboxSlot);
+        MoveToTemplate(TemplateStructureTree, TemplateExplorerSlot);
+        MoveToTemplate(DesignerPropertyInspector, TemplateInspectorSlot);
+        MoveToTemplate(DesignerSurface, TemplateSurfaceSlot);
+        draft.DesignerChanged += ViewModel_DesignerChanged;
+        FormWorkspace.IsVisible = false;
+        TemplateWorkspace.IsVisible = true;
+        RenderDesigner();
     }
 
     private async void OpenImportedItemTemplate(MainWindowViewModel form, DesignControlModel owner)
@@ -92,6 +113,9 @@ public partial class MainWindow
         draft.DesignerChanged -= ViewModel_DesignerChanged;
         _templateDraft = null;
         _templateOwner = null;
+        var returnToColumns = _returnToColumns;
+        _returnToColumns = null;
+        _saveCellTemplate = null;
         TemplateWorkspace.IsVisible = false;
         foreach (var (view, parent, index, slot) in _templateViews)
         {
@@ -103,6 +127,7 @@ public partial class MainWindow
         FormWorkspace.IsVisible = true;
         draft.CloseItemTemplate();
         RenderDesigner();
+        if (!_isCloseConfirmed) returnToColumns?.Invoke();
     }
 
     private void CommitTemplate_Click(object? sender, RoutedEventArgs e) => CommitTemplate(false);
@@ -113,10 +138,16 @@ public partial class MainWindow
         try
         {
             var form = (MainWindowViewModel)DataContext!;
-            if (form.AppearanceRevision != _templateRevision)
+            if (form.AppearanceRevision != _templateRevision || form.ActiveDocumentId != _templateDocument
+                || _templateOwner is null || !form.Controls.Contains(_templateOwner))
                 throw new InvalidOperationException("Форма изменилась во время редактирования. Откройте шаблон повторно.");
-            _templateDraft!.TemplateItemsPath = TemplateItemsPathInput.Text?.Trim() ?? "";
-            form.SaveItemTemplate(_templateDocument, _templateOwner!, delete ? null : _templateDraft);
+            if (_saveCellTemplate is { } save)
+                save(delete ? null : _templateDraft!.CaptureDataGridCellTemplate());
+            else
+            {
+                _templateDraft!.TemplateItemsPath = TemplateItemsPathInput.Text?.Trim() ?? "";
+                form.SaveItemTemplate(_templateDocument, _templateOwner, delete ? null : _templateDraft);
+            }
             LeaveTemplate();
         }
         catch (Exception ex) { TemplateMessage.Text = ex.Message; }
@@ -130,7 +161,9 @@ public partial class MainWindow
             var doc = draft.CreatePreviewDocumentSnapshot();
             var template = new ItemTemplateDesign { Controls = doc.Controls, Columns = doc.SurfaceGridColumnDefinitions, Rows = doc.SurfaceGridRowDefinitions };
             var items = new ItemsControl();
-            MainWindowViewModel.ApplyNativeItemTemplate(items, "ItemsControl", template, draft.Registry, doc.Appearance);
+            if (draft.IsDataGridCellDraft)
+                items.ItemTemplate = MainWindowViewModel.CompileDataGridCellTemplate(draft.Registry, template, doc.Appearance, dictionaryRows: true);
+            else MainWindowViewModel.ApplyNativeItemTemplate(items, "ItemsControl", template, draft.Registry, doc.Appearance);
             var count = new ComboBox { ItemsSource = new[] { 0, 1, 3 }, SelectedIndex = 2 };
             var theme = new ComboBox { ItemsSource = new[] { Avalonia.Styling.ThemeVariant.Light,Avalonia.Styling.ThemeVariant.Dark }, SelectedIndex = 0 };
             var preview = new Window { Title = "Предпросмотр ItemTemplate", Width = 520, Height = 380,
@@ -138,11 +171,18 @@ public partial class MainWindow
             theme.SelectionChanged += (_,_) => preview.RequestedThemeVariant = (Avalonia.Styling.ThemeVariant?)theme.SelectedItem;
             var thumbnail = new Avalonia.Media.DrawingImage { Drawing = new Avalonia.Media.GeometryDrawing {
                 Brush = Avalonia.Media.Brushes.RoyalBlue, Geometry = new Avalonia.Media.RectangleGeometry(new Avalonia.Rect(0,0,16,16)) } };
-            void SetItems() => items.ItemsSource = System.Linq.Enumerable.Range(1,(int)(count.SelectedItem ?? 0))
-                .Select(i => new TemplatePreviewItem(i == 3 ? "Пример длинного названия элемента коллекции" : "Элемент " + i, i % 2 != 0, thumbnail)).ToArray();
+            void SetItems()
+            {
+                var sampleRows = Enumerable.Range(1,(int)(count.SelectedItem ?? 0));
+                items.ItemsSource = draft.IsDataGridCellDraft
+                    ? sampleRows.Select(_ => draft.TemplateRowFields.Where(f => f.CanRead).GroupBy(f => f.Path).ToDictionary(
+                        g => g.Key, g => g.First().SampleValue)).ToArray()
+                    : sampleRows.Select(i => new TemplatePreviewItem(i == 3 ? "Пример длинного названия элемента коллекции" : "Элемент " + i, i % 2 != 0, thumbnail)).ToArray();
+            }
             count.SelectionChanged += (_, _) => SetItems();
             SetItems();
-            var panel = new StackPanel { Spacing = 8, Children = { new TextBlock { Text = "Примеры данных · Title, IsChecked, Thumbnail" }, count, theme, items } };
+            var panel = new StackPanel { Spacing = 8, Children = { new TextBlock { Text = draft.IsDataGridCellDraft
+                ? "Примеры из сохранённой схемы строки" : "Примеры данных · Title, IsChecked, Thumbnail" }, count, theme, items } };
             preview.Content = new ScrollViewer { Content = panel };
             await preview.ShowDialog(this);
         }

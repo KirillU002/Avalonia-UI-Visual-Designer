@@ -2,6 +2,7 @@ using Avalonia.Controls;
 using Avalonia.Interactivity;
 using CommunityToolkit.Mvvm.ComponentModel;
 using FormDesigner.DesignerSystem.Binding;
+using FormDesigner.DesignerSystem.AxamlRoundTrip;
 using FormDesigner.Models;
 using FormDesigner.ViewModels;
 using System;
@@ -36,6 +37,47 @@ public partial class DataGridColumnEditorWindow : Window
         Closed += (_, _) => _editor.Dispose();
     }
 
+    internal DataGridColumnEditorWindow(MainWindowViewModel owner, DesignControlModel dataGrid, IReadOnlyList<StyleSourceValue> fields)
+        : this()
+    {
+        Title = dataGrid.Name + " · Колонки AXAML";
+        var document = owner.ActiveDocumentId;
+        var edits = new List<(StyleSourceValue Field, TextBox Input)>();
+        var list = new StackPanel { Spacing = 6 };
+        foreach (var field in fields)
+        {
+            var input = new TextBox { Text = field.Value };
+            edits.Add((field, input));
+            list.Children.Add(new TextBlock { Text = field.Label });
+            list.Children.Add(input);
+        }
+        var apply = new Button { Content = "Применить", IsEnabled = fields.Count > 0 };
+        var cancel = new Button { Content = "Отмена" };
+        var actions = new StackPanel { Orientation = Avalonia.Layout.Orientation.Horizontal, Spacing = 8, Children = { apply, cancel } };
+        var error = new TextBlock { TextWrapping = Avalonia.Media.TextWrapping.Wrap };
+        var help = new TextBlock
+        {
+            Text = fields.Count == 0 ? "У исходных колонок нет однозначных редактируемых значений."
+                : "Доступны существующие локальные значения колонок. Порядок, типы и сложные шаблоны редактируются в AXAML.",
+            TextWrapping = Avalonia.Media.TextWrapping.Wrap
+        };
+        var footer = new StackPanel { Spacing = 6, Children = { help, error, actions } };
+        DockPanel.SetDock(footer, Dock.Bottom);
+        Content = new DockPanel { Margin = new Avalonia.Thickness(20), Children = { footer, new ScrollViewer { Content = list } } };
+        cancel.Click += (_, _) => Close();
+        apply.Click += (_, _) =>
+        {
+            try
+            {
+                var changes = edits.Where(e => e.Field.Value != e.Input.Text)
+                    .Select(e => (e.Field, e.Input.Text ?? "")).ToArray();
+                owner.SaveSourceDataGridColumns(document, dataGrid, changes);
+                Close();
+            }
+            catch (InvalidOperationException failure) { error.Text = failure.Message; }
+        };
+    }
+
     private void CloseButton_Click(object? sender, RoutedEventArgs e)
     {
         _editor?.CancelChanges();
@@ -44,8 +86,62 @@ public partial class DataGridColumnEditorWindow : Window
 
     private void ApplyButton_Click(object? sender, RoutedEventArgs e)
     {
-        _editor?.ApplyChanges();
-        Close();
+        try { _editor?.ApplyChanges(); Close(); }
+        catch (InvalidOperationException error) { EditorError.Text = error.Message; }
+    }
+
+    private void EditCellTemplateButton_Click(object? sender, RoutedEventArgs e)
+    {
+        if (Owner is not MainWindow designer || _editor is not { SelectedItem.Field: { } column } editor) return;
+        var editing = sender is Button { Tag: "Editing" };
+        try
+        {
+            Hide();
+            designer.EditDataGridCellTemplate(editor.DataGrid, column, editing, editor.Schema, template =>
+            {
+                if (editing) column.CellEditingTemplate = template;
+                else column.CellTemplate = template;
+                if (template is not null) column.ColumnKind = "Template";
+            }, () => Show(designer));
+        }
+        catch (InvalidOperationException error)
+        {
+            if (!IsVisible) Show(designer);
+            EditorError.Text = error.Message;
+        }
+    }
+
+    private void PickColumnPath_Click(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button { DataContext: BindingFieldModel column } && _editor is { } editor)
+            _ = PickColumnPathAsync(column, editor.Schema);
+    }
+
+    private async System.Threading.Tasks.Task PickColumnPathAsync(BindingFieldModel column, IReadOnlyList<BindingFieldModel> schema)
+    {
+        var fields = schema.Where(f => f.CanRead).Select(f => new
+        {
+            Field = f,
+            Caption = $"{f.Path} · {f.TypeName} · {(f.IsNullable ? "nullable" : "not null")} · {(f.CanWrite ? "чтение и запись" : "чтение")}"
+        }).ToArray();
+        var picker = new ListBox { ItemsSource = fields.Select(f => f.Caption).ToArray() };
+        var apply = new Button { Content = "Выбрать" };
+        var dialog = new Window
+        {
+            Title = "Путь из схемы BindingSource", Width = 480, Height = 350,
+            Content = new DockPanel { Margin = new Avalonia.Thickness(12), Children = { apply, picker } }
+        };
+        DockPanel.SetDock(apply, Dock.Bottom);
+        apply.Click += (_, _) =>
+        {
+            if (picker.SelectedIndex < 0) return;
+            column.Path = fields[picker.SelectedIndex].Field.Path;
+            column.TypeName = fields[picker.SelectedIndex].Field.TypeName;
+            column.IsNullable = fields[picker.SelectedIndex].Field.IsNullable;
+            column.CanWrite = fields[picker.SelectedIndex].Field.CanWrite;
+            dialog.Close();
+        };
+        await dialog.ShowDialog(this);
     }
 
     private void AddColumnButton_Click(object? sender, RoutedEventArgs e)
@@ -121,6 +217,8 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
     private readonly BindingSourceModel _bindingSource;
     private readonly Dictionary<BindingFieldModel, DataGridColumnEditorFieldItem> _itemsByField = new();
     private readonly bool _isNewManualBindingSource;
+    private readonly string _documentId;
+    private readonly string? _originalFields;
     private bool _isDisposed;
 
     [ObservableProperty]
@@ -137,6 +235,8 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
         _owner = owner;
         _dataGrid = dataGrid;
         _targetBindingSource = bindingSource;
+        _documentId = owner.ActiveDocumentId;
+        _originalFields = bindingSource is null ? null : System.Text.Json.JsonSerializer.Serialize(bindingSource.Fields);
         _isNewManualBindingSource = bindingSource is null;
         _bindingSource = bindingSource?.Clone() ?? CreateManualBindingSource(dataGrid, owner.BindingSources);
 
@@ -156,6 +256,11 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
     }
 
     public ObservableCollection<DataGridColumnEditorFieldItem> FilteredFields { get; } = new();
+    public IReadOnlyList<string> ColumnKinds { get; } = new[] { "Auto", "Text", "CheckBox", "Template" };
+    public IReadOnlyList<string> ColumnBindingModes { get; } = new[] { "Default", "OneWay", "TwoWay", "OneTime" };
+    public bool SupportsNativeColumnEditor => _dataGrid.Type == DesignerControlTypes.DataGrid;
+    internal DesignControlModel DataGrid => _dataGrid;
+    internal IReadOnlyList<BindingFieldModel> Schema => _targetBindingSource?.Fields.ToArray() ?? _bindingSource.Fields.ToArray();
 
     public IReadOnlyList<string> AvailableColumnAlignments => _owner.AvailableColumnAlignments;
 
@@ -480,6 +585,18 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
             return;
 
         var target = _targetBindingSource;
+        if (_owner.ActiveDocumentId != _documentId || !_owner.Controls.Contains(_dataGrid)
+            || target is null && !string.IsNullOrEmpty(_dataGrid.BindingSourceId)
+            || target is not null && (!_owner.BindingSources.Contains(target) || _dataGrid.BindingSourceId != target.Id
+                || _originalFields != System.Text.Json.JsonSerializer.Serialize(target.Fields)))
+            throw new InvalidOperationException("Документ или схема источника изменились. Откройте редактор колонок заново.");
+        if (_bindingSource.Fields.Any(f => f.IsVisible && f.ColumnKind == "Template" && f.CellTemplate is null))
+            throw new InvalidOperationException("Создайте CellTemplate для каждой видимой колонки Template.");
+        if (_bindingSource.Fields.Any(f => f.ColumnBindingMode == "TwoWay" && !f.CanWrite))
+            throw new InvalidOperationException("TwoWay доступен только для полей, поддерживающих запись.");
+        if (_bindingSource.Fields.Where(f => f.IsVisible).Any(f => !string.IsNullOrWhiteSpace(f.Width)
+            && !FormDesigner.DesignerSystem.AxamlRoundTrip.AxamlStyleValues.TryReadDataGridColumnValue("Width", f.Width.Trim(), out _)))
+            throw new InvalidOperationException("Ширина колонки должна быть Auto, SizeToCells, SizeToHeader, числом или весом со звёздочкой.");
         var previousFields = target?.Fields.Select(field => field.Clone()).ToList() ?? new List<BindingFieldModel>();
         var nextCount = _bindingSource.Fields.Count;
         _owner.BeginUndoBatch();
@@ -511,7 +628,9 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
                 target.SourceConnectionString = _bindingSource.SourceConnectionString;
                 target.SourceSchemaName = _bindingSource.SourceSchemaName;
                 target.SourceQuery = _bindingSource.SourceQuery;
-                target.Fields.Clear();
+                // Removing each item keeps the existing collection subscription
+                // contract informed about which models to detach.
+                for (var index = target.Fields.Count - 1; index >= 0; index--) target.Fields.RemoveAt(index);
                 foreach (var field in _bindingSource.Fields)
                     target.Fields.Add(field.Clone());
                 _owner.SelectedBindingSource = target;

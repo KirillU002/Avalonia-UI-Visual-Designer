@@ -10046,7 +10046,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        if (string.Equals(row.Key, "Columns", StringComparison.OrdinalIgnoreCase))
+        if (row.Key == MainWindowViewModel.SourceDataGridColumnsKey || string.Equals(row.Key, "Columns", StringComparison.OrdinalIgnoreCase))
         {
             OpenDataGridColumnEditorButton_Click(sender, e);
             return;
@@ -10281,9 +10281,31 @@ public partial class MainWindow : Window
         VM.ClearSelectedBindingSourceQuery();
     }
 
-    private void RemoveBindingSourceButton_Click(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    private async void RemoveBindingSourceButton_Click(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
     {
-        VM.RemoveSelectedBindingSource();
+        var editor = VM;
+        var document = editor.ActiveDocumentId;
+        if (editor.SelectedBindingSource is not { } source) return;
+        var dependents = editor.Controls.Where(c => c.BindingSourceId == source.Id).Select(c => c.NameOrFallback()).ToArray();
+        if (dependents.Length > 0)
+        {
+            var remove = new Button { Content = "Удалить источник" };
+            var cancel = new Button { Content = "Отмена" };
+            var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Children = { remove, cancel } };
+            var note = new TextBlock { Text = "Компоненты потеряют ссылку на источник. Выражения Binding сохранятся.", TextWrapping = TextWrapping.Wrap };
+            var items = new ListBox { ItemsSource = dependents, MaxHeight = 260 };
+            var dialog = new Window
+            {
+                Title = "Удаление источника «" + source.Name + "»", Width = 470, SizeToContent = SizeToContent.Height,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Content = new StackPanel { Margin = new Thickness(18), Spacing = 10, Children = { note, items, actions } }
+            };
+            remove.Click += (_, _) => dialog.Close(true);
+            cancel.Click += (_, _) => dialog.Close(false);
+            if (!await dialog.ShowDialog<bool>(this)) return;
+        }
+        if (ReferenceEquals(VM, editor) && editor.ActiveDocumentId == document && ReferenceEquals(editor.SelectedBindingSource, source))
+            editor.RemoveSelectedBindingSource();
     }
 
     private void AddBindingFieldButton_Click(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
@@ -10343,6 +10365,11 @@ public partial class MainWindow : Window
 
     private void OpenDataGridColumnEditorButton_Click(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
     {
+        if (VM.SelectedControl is { } sourceGrid && VM.IsSourceDataGrid(sourceGrid))
+        {
+            new DataGridColumnEditorWindow(VM, sourceGrid, VM.StyleFields.Where(f => f.DataGridOwner == sourceGrid.Name).ToArray()).Show(this);
+            return;
+        }
         if (VM.SelectedControl is null || !VM.CanEditDataBinding)
         {
             VM.StatusText = "Выберите DataGrid, чтобы открыть редактор колонок";

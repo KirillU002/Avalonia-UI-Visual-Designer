@@ -28,7 +28,8 @@ public static class AxamlPhase4Projection
                 if (child.NamespaceUri.Length == 0 && !child.LegacyUnqualified) continue;
                 var type = AxamlTypeRecognition.FrameworkType(child.NamespaceUri, child.LocalName);
                 DataGridColumn? column = type == typeof(DataGridTextColumn) ? new DataGridTextColumn() :
-                    type == typeof(DataGridCheckBoxColumn) ? new DataGridCheckBoxColumn() : null;
+                    type == typeof(DataGridCheckBoxColumn) ? new DataGridCheckBoxColumn() :
+                    type == typeof(DataGridTemplateColumn) ? new DataGridTemplateColumn { IsReadOnly = true } : null;
                 if (column == null) continue;
                 foreach (var attribute in child.Attributes)
                 {
@@ -40,6 +41,12 @@ public static class AxamlPhase4Projection
                         case "Width": column.Width = (DataGridLength)value!; break;
                         case "SortMemberPath": column.SortMemberPath = (string)value!; break;
                         case "CanUserSort": column.CanUserSort = (bool)value!; break;
+                        case "CanUserResize": column.CanUserResize = (bool)value!; break;
+                        case "CanUserReorder": column.CanUserReorder = (bool)value!; break;
+                        case "IsReadOnly" when type != typeof(DataGridTemplateColumn): column.IsReadOnly = (bool)value!; break;
+                        case "IsVisible": column.IsVisible = (bool)value!; break;
+                        case "MinWidth": column.MinWidth = (double)value!; break;
+                        case "MaxWidth": column.MaxWidth = (double)value!; break;
                     }
                 }
                 grid.Columns.Add(column);

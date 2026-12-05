@@ -24,9 +24,11 @@ public sealed partial class AxamlStyleValues
             {
                 var column = slots[0].Children[index];
                 var type = AxamlTypeRecognition.FrameworkType(column.NamespaceUri, column.LocalName);
-                if (type != typeof(DataGridTextColumn) && type != typeof(DataGridCheckBoxColumn)) continue;
+                if (type != typeof(DataGridTextColumn) && type != typeof(DataGridCheckBoxColumn)
+                    && type != typeof(DataGridTemplateColumn)) continue;
                 foreach (var attribute in column.Attributes)
                 {
+                    if (attribute.Name == "Binding" && HasCompiledBindingContext(column)) continue;
                     if (!TryReadReversibleScalar(attribute.Value, attribute.Quote, out var value) ||
                         !TryReadDataGridColumnValue(attribute.Name, value, out _)) continue;
                     Fields.Add(new($"column/{owner.Key}/{index}/{attribute.Name}", $"Колонка {index + 1} · {attribute.Name}",
@@ -36,12 +38,28 @@ public sealed partial class AxamlStyleValues
         }
     }
 
+    private static bool HasCompiledBindingContext(AxamlElementSyntax element)
+    {
+        for (AxamlElementSyntax? current = element; current is not null; current = current.Parent)
+            if (PropertyExpressionProjection.XamlAttribute(current, "CompileBindings") is { } value)
+                return !string.Equals(value, "False", StringComparison.OrdinalIgnoreCase);
+        return false;
+    }
+
     internal static bool TryReadDataGridColumnValue(string name, string text, out object? value)
     {
         value = null;
+        if (name == "Binding" && PropertyExpressions.TryParseBinding(text, out var binding)
+            && binding.ConverterKey.Length == 0 && binding.ElementName.Length == 0 && binding.RelativeSource.Length == 0
+            && !text.Contains("{x:Null}", StringComparison.Ordinal))
+        { value = binding; return true; }
         if (text.Length > 1024 || text.TrimStart().StartsWith('{')) return false;
         if (name is "Header" or "SortMemberPath") { value = text; return true; }
-        if (name == "CanUserSort" && bool.TryParse(text, out var flag)) { value = flag; return true; }
+        if (name is "CanUserSort" or "CanUserResize" or "CanUserReorder" or "IsReadOnly" or "IsVisible"
+            && bool.TryParse(text, out var flag)) { value = flag; return true; }
+        if (name is "MinWidth" or "MaxWidth" && double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var extent)
+            && double.IsFinite(extent) && extent >= 0 && extent <= 1e6)
+        { value = extent; return true; }
         if (name != "Width") return false;
         if (text == "Auto") { value = DataGridLength.Auto; return true; }
         if (text == "SizeToCells") { value = DataGridLength.SizeToCells; return true; }

@@ -3,6 +3,7 @@ using Avalonia.Data;
 using Avalonia.Threading;
 using Avalonia.LogicalTree;
 using FormDesigner.DesignerSystem.Binding;
+using FormDesigner.DesignerSystem.Metadata;
 using FormDesigner.Models;
 using FormDesigner.Services;
 using System;
@@ -39,10 +40,28 @@ public partial class PreviewWindow
         foreach (var columns in grid.Elements().Where(e => e.Name.LocalName == "DataGrid.Columns"))
         foreach (var attribute in columns.Descendants().Attributes())
         {
-            var match = Regex.Match(attribute.Value, @"^\{Binding\s+(?<path>[\p{L}_][\p{L}\p{N}_]*)(?<options>\s*(?:,[^}]*)?)\}$", RegexOptions.CultureInvariant);
-            if (match.Success) attribute.Value = "{Binding [" + match.Groups["path"].Value + "]" + match.Groups["options"].Value + "}";
+            if (PropertyExpressions.TryParseBinding(attribute.Value, out var binding)
+                && binding.ElementName.Length == 0 && binding.RelativeSource.Length == 0 && IsSimplePath(binding.Path))
+                attribute.Value = WithPreviewPath(binding, "[" + binding.Path + "]");
+            else
+            {
+                var match = Regex.Match(attribute.Value, @"^\{Binding\s+(?<path>[\p{L}_][\p{L}\p{N}_]*)(?<options>\s*(?:,[^}]*)?)\}$", RegexOptions.CultureInvariant);
+                if (match.Success) attribute.Value = "{Binding [" + match.Groups["path"].Value + "]" + match.Groups["options"].Value + "}";
+            }
         }
+        var gridNames = document.Descendants().Where(e => e.Name.LocalName == "DataGrid")
+            .Select(e => (string?)e.Attribute("Name") ?? (string?)e.Attribute(XName.Get("Name", "http://schemas.microsoft.com/winfx/2006/xaml")))
+            .Where(name => name is not null).ToHashSet(StringComparer.Ordinal);
+        foreach (var attribute in document.Descendants().Attributes())
+            if (PropertyExpressions.TryParseBinding(attribute.Value, out var binding) && gridNames.Contains(binding.ElementName)
+                && binding.Path.StartsWith("SelectedItem.", StringComparison.Ordinal) && IsSimplePath(binding.Path["SelectedItem.".Length..]))
+                attribute.Value = WithPreviewPath(binding, "SelectedItem[" + binding.Path["SelectedItem.".Length..] + "]");
         return document.ToString(SaveOptions.DisableFormatting);
+
+        static bool IsSimplePath(string path) => Regex.IsMatch(path, @"^[\p{L}_][\p{L}\p{N}_]*$", RegexOptions.CultureInvariant);
+        static string WithPreviewPath(BindingEditorValue binding, string path) =>
+            PropertyExpressions.TryBinding(binding with { Path = "_" }, out var markup, out _)
+                ? "{Binding Path=" + path + markup["{Binding Path=_".Length..] : "";
     }
 
     private IEnumerable<DesignerControlFileModel> PreviewDataGrids => _document.Controls.Where(c => c.Type == DesignerControlTypes.DataGrid);

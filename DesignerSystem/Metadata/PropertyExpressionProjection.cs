@@ -37,7 +37,8 @@ public static class PropertyExpressionProjection
                 if(node.Children.Any(c=>c.LocalName.EndsWith("."+key,StringComparison.Ordinal))
                     ||key=="Content"&&node.Children.Any(c=>!c.LocalName.Contains('.')))throw new InvalidOperationException("Expression conflicts with nested Content: "+model.Name+"."+key);
                 var attribute=node.FindAttribute(key);
-                if(value.Kind==PropertyValueKind.Unset||safePreview&&value.Kind!=PropertyValueKind.Literal)
+                if(value.Kind==PropertyValueKind.Unset||safePreview&&value.Kind!=PropertyValueKind.Literal
+                    && !IsDataGridSelectedRowBinding(value, nodes))
                 { if(attribute is not null)edits.Add(new(attribute.FullSpan.Start,attribute.FullSpan.Length,""));continue; }
                 if(!safePreview)
                 {
@@ -76,6 +77,15 @@ public static class PropertyExpressionProjection
             if(additions.Count>0)edits.Add(new(node.OpeningTagSpan.End-(node.IsSelfClosing?2:1),0,string.Concat(additions)));
         }
         var result=AxamlPatchWriter.ApplyEdits(text,edits);_ = AxamlSyntaxDocument.Parse(result);_ = System.Xml.Linq.XDocument.Parse(result,System.Xml.Linq.LoadOptions.PreserveWhitespace);return result;
+    }
+
+    private static bool IsDataGridSelectedRowBinding(PropertyExpressionValue value, IReadOnlyList<AxamlElementSyntax> elements)
+    {
+        if (value.Kind != PropertyValueKind.Binding || !PropertyExpressions.TryParseBinding(value.Text, out var binding)
+            || binding.ElementName.Length == 0 || binding.ConverterKey.Length != 0 || binding.Mode is not ("Default" or "OneWay")
+            || !binding.Path.StartsWith("SelectedItem.", StringComparison.Ordinal)) return false;
+        var matches = elements.Where(e => !InTemplate(e) && (e.GetAttributeValue("x:Name") ?? e.GetAttributeValue("Name")) == binding.ElementName).Take(2).ToArray();
+        return matches is [var match] && AxamlTypeRecognition.FrameworkType(match.NamespaceUri, match.LocalName) == typeof(DataGrid);
     }
     public static string? XamlAttribute(AxamlElementSyntax element,string localName)
     {

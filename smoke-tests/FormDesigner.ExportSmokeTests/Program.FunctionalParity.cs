@@ -138,14 +138,14 @@ internal static partial class Program
 
                 var withColumns = source.Replace("<!--keep-->", """
                     <!--keep--><DataGrid x:Name="Table"><DataGrid.Columns>
-                    <DataGridTextColumn Header='Old' Binding="{Binding Title}" Width="2*" CanUserSort="False"/>
+                    <DataGridTextColumn Header='Old' Binding="{CompiledBinding Title}" Width="2*" CanUserSort="False"/>
                     <DataGridCheckBoxColumn Header="Flag"/>
                     <DataGridTemplateColumn Header="Template"><DataGridTemplateColumn.CellTemplate><DataTemplate><TextBlock Text="Keep"/></DataTemplate></DataGridTemplateColumn.CellTemplate></DataGridTemplateColumn>
                     </DataGrid.Columns></DataGrid>
                     """);
                 Open(withColumns);
                 var header = vm.StyleFields.Single(field => field.Id == "column/Table/0/Header");
-                RequireCapability(vm.StyleFields.All(field => !field.Id.EndsWith("/Binding") && !field.Id.StartsWith("column/Table/2/")), "An opaque binding or template became writable");
+                RequireCapability(vm.StyleFields.All(field => !field.Id.EndsWith("/Binding") && !field.Id.Contains("CellTemplate")), "An opaque binding or template became writable");
                 vm.SaveSourceStyleValue(vm.ActiveDocumentId, header, "A & B");
                 var touched = Patch();
                 RequireCapability(touched.Edits.Count == 1 && touched.PatchedText == withColumns.Replace("Header='Old'", "Header='A &amp; B'"),
@@ -154,7 +154,8 @@ internal static partial class Program
                 var imported = importer.Import(touched.PatchedText, path, recognition: catalog);
                 var gridRef = imported.RoundTripDocument.SourceMap.Controls.Single(control => control.Element.LocalName == "DataGrid");
                 var live = (Avalonia.Controls.DataGrid)AxamlPhase4Projection.Create(gridRef, vm.Controls.Single(control => control.Name == "Table"))!;
-                RequireCapability(live.Columns.Count == 2 && Equals(live.Columns[0].Header, "A & B") &&
+                RequireCapability(live.Columns.Count == 3 && live.Columns[2] is Avalonia.Controls.DataGridTemplateColumn { CellTemplate: null }
+                    && Equals(live.Columns[0].Header, "A & B") &&
                     live.Columns[0].Width.IsStar && !live.Columns[0].CanUserSort, "Incorrect native column projection");
                 vm.UndoCommand.Execute(null);
                 RequireCapability(Patch().PatchedText == withColumns, "Column undo changed the original file.");
