@@ -59,6 +59,9 @@ internal static partial class Program
         if (args.Length == 3 && args[0] == "--phase7c-profile") return ProfileNativePreview(args[1], args[2]);
         if (args.Length == 3 && args[0] == "--phase7d-checks") return RunFunctionalParityChecks(args[1], args[2]);
         if (args.Length == 2 && args[0] == "--phase7e-checks") return RunPhase7EChecks(args[1]);
+        if (args.Contains("--phase8a-checks")) return RunPhase8AChecks();
+        if (args is ["--phase8a-resize-profile", var controlCount, var resizeOutput])
+            return ProfilePhase8AGridResize(int.Parse(controlCount, CultureInfo.InvariantCulture), resizeOutput);
         if (args.Length==2 && args[0] is "--phase7a-profile" or "--phase7a-catalog" or "--phase7a-views")
         {
             try { return args[0] switch { "--phase7a-profile" => ProfileRecognition(args[1]),
@@ -122,6 +125,8 @@ internal static partial class Program
         if (args.Contains("--universal4b-checks")) return RunUniversal4BChecks();
         if (args.Contains("--universal4a-inventory")) return RunUniversal4AInventory();
         if (args.Contains("--universal4a-checks")) return RunUniversal4AChecks();
+        if (args is ["--phase7f-combo", var count, var mode, .. var prelude])
+            return RunPhase7FCombo(count, mode, prelude);
         if (args.Contains("--universal4a-profile")) return RunUniversal4AProfile();
         if (args.Contains("--universal4a-ui-profile")) return RunUniversal4AUiProfile();
         if (args.Contains("--universal4a-generated")) return GenerateUniversal4ARuntime();

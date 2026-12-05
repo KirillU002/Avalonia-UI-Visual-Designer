@@ -36,7 +36,6 @@ public partial class MainWindow
         try
         {
             var tree = VM.BuildNativeLayout(CreatePreviewControl, includeHidden: !VM.IsUserPreviewMode);
-            VM.ApplyGridTrackResizePreview(tree);
             VM.UpdateNativeLayoutMeasurements(tree, width, height);
         }
         catch (Exception ex) when (ex is FormatException or ArgumentException or InvalidOperationException)

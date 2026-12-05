@@ -77,6 +77,9 @@ public partial class MainWindowViewModel
         var expected=model.Controls.ToDictionary(c=>c.Id);
         if(imported.Document.Controls.Any(c=>(c.ParentId??"")!=(expected[c.Id].ParentId??"")))throw new InvalidOperationException("Source ParentId не соответствует структурной операции.");
         imported.RoundTripDocument.SetTextEncoding(baseline.TextEncoding);
+        foreach (var reference in imported.RoundTripDocument.SourceMap.Controls)
+            if (baseline.SourceMap.TryGet(reference.ControlId, out var previous))
+                reference.GridEditOrigins = previous.GridEditOrigins;
         foreach (var declaration in baseline.GeneratedNamespaces)
             imported.RoundTripDocument.GeneratedNamespaces.TryAdd(declaration.Key, declaration.Value);
         if (patch.GeneratedNamespaces is { } generated)
@@ -137,6 +140,8 @@ public partial class MainWindowViewModel
                 {
                     model.ParentId=file.ParentId;model.StackOrder=file.StackOrder;model.X=file.X;model.Y=file.Y;
                     model.GridRow=file.GridRow;model.GridColumn=file.GridColumn;model.GridRowSpan=file.GridRowSpan;model.GridColumnSpan=file.GridColumnSpan;
+                    if (model.GridRowDefinitions != file.GridRowDefinitions) model.GridRowDefinitions = file.GridRowDefinitions;
+                    if (model.GridColumnDefinitions != file.GridColumnDefinitions) model.GridColumnDefinitions = file.GridColumnDefinitions;
                     model.Name=file.Name;model.Text=file.Text;
                     if(JsonSerializer.Serialize(model.CustomProperties)!=JsonSerializer.Serialize(file.CustomProperties))
                     {model.CustomProperties.Clear();foreach(var value in file.CustomProperties)model.CustomProperties.Add(new(){Key=value.Key,ValueJson=value.ValueJson});}
@@ -266,10 +271,14 @@ public partial class MainWindowViewModel
         if(type=="Grid"&&parent is not null)
         {
             if(_activeAxamlRoundTripDocument is {} source&&!source.MeasuredGridTracks.ContainsKey(parent.Id))
-                _=AxamlLayoutProjection.Arrange(source,Controls,DesignWidth,DesignHeight);
-            if(_activeAxamlRoundTripDocument?.MeasuredGridTracks.TryGetValue(parent.Id,out var tracks)==true)
-            {model.GridRow=HitSourceTrack(tracks.Rows,local.Y);model.GridColumn=HitSourceTrack(tracks.Columns,local.X);
-                model.GridRowSpan=Math.Clamp(rowSpan,1,Math.Max(1,tracks.Rows.Count-model.GridRow));model.GridColumnSpan=Math.Clamp(columnSpan,1,Math.Max(1,tracks.Columns.Count-model.GridColumn));}
+                AxamlLayoutBounds = AxamlLayoutProjection.Arrange(source, Controls, DesignWidth, DesignHeight);
+            if (TryResolveSourceGridCell(parent.Id, new Point(x, y), out var row, out var column, out _, out var grid))
+            {
+                model.GridRow = row;
+                model.GridColumn = column;
+                model.GridRowSpan = Math.Clamp(rowSpan, 1, grid.Rows.Count - row);
+                model.GridColumnSpan = Math.Clamp(columnSpan, 1, grid.Columns.Count - column);
+            }
         }
         var siblings=candidate.Controls.Where(c=>c.Id!=model.Id&&c.ParentId==model.ParentId).OrderBy(c=>c.StackOrder).ToList();
         var at=index??siblings.Count;
@@ -281,7 +290,20 @@ public partial class MainWindowViewModel
         }
         siblings.Insert(Math.Clamp(at,0,siblings.Count),model);for(var i=0;i<siblings.Count;i++)siblings[i].StackOrder=i;
     }
-    private static int HitSourceTrack(IReadOnlyList<double> sizes,double value){var edge=0d;for(var i=0;i<sizes.Count;i++){edge+=sizes[i];if(value<edge)return i;}return Math.Max(0,sizes.Count-1);}
+    internal bool TryResolveSourceGridCell(string gridId, Point point, out int row, out int column, out Rect bounds,
+        out AxamlLayoutProjection.GridMeasurement grid)
+    {
+        row = column = -1;
+        bounds = default;
+        if (!TryGetGridEditorMeasurement(gridId, out grid)) return false;
+        row = HitGridTrack(grid.Rows, point.Y - grid.Bounds.Y);
+        column = HitGridTrack(grid.Columns, point.X - grid.Bounds.X);
+        if (row < 0 || column < 0) return false;
+        var left = grid.Bounds.X + grid.Columns.Take(column).Sum(track => track.Size);
+        var top = grid.Bounds.Y + grid.Rows.Take(row).Sum(track => track.Size);
+        bounds = new Rect(left, top, grid.Columns[column].Size, grid.Rows[row].Size);
+        return true;
+    }
     private static string SourceLayoutMode(string type)=>type switch{"Grid"=>DesignerLayoutModes.Grid,"StackPanel"=>DesignerLayoutModes.Stack,"WrapPanel"=>DesignerLayoutModes.Flex,"DockPanel"=>DesignerLayoutModes.Dock,_=>DesignerLayoutModes.Absolute};
     private void RefreshAxamlStructureAfterHistory(DesignerDocumentFileModel model)
     {

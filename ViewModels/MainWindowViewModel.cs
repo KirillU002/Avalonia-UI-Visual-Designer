@@ -5363,6 +5363,8 @@ public partial class MainWindowViewModel : ObservableObject
         OnPropertyChanged(nameof(HasLayoutGridRows));
         OnPropertyChanged(nameof(HasLayoutGridColumns));
         OnPropertyChanged(nameof(CanEditGridDefinitions));
+        OnPropertyChanged(nameof(CanEditGridRows));
+        OnPropertyChanged(nameof(CanEditGridColumns));
         OnPropertyChanged(nameof(IsGridDefinitionReadOnly));
     }
 
@@ -10868,8 +10870,8 @@ public partial class MainWindowViewModel : ObservableObject
             {
                 yield return CreateNumberRow(PropertyGridCategoryLayout, nameof(DesignControlModel.Columns), "Columns", control.Columns, "Grid column count.", value => { if (UsesNativeLayout) SetNativeGridCount(false, (int)Math.Round(value), control); else control.Columns = Math.Max(1, (int)Math.Round(value)); });
                 yield return CreateNumberRow(PropertyGridCategoryLayout, nameof(DesignControlModel.Rows), "Rows", control.Rows, "Grid row count.", value => { if (UsesNativeLayout) SetNativeGridCount(true, (int)Math.Round(value), control); else control.Rows = Math.Max(1, (int)Math.Round(value)); });
-                yield return CreateTextRow(PropertyGridCategoryLayout, nameof(DesignControlModel.GridColumnDefinitions), "ColumnDefinitions", control.GridColumnDefinitions, "Comma-separated Grid column sizes: Auto, *, 2*, 160.", value => { if (UsesNativeLayout) SetGridDefinitionText(false, value, control); else control.GridColumnDefinitions = value; });
-                yield return CreateTextRow(PropertyGridCategoryLayout, nameof(DesignControlModel.GridRowDefinitions), "RowDefinitions", control.GridRowDefinitions, "Comma-separated Grid row sizes: Auto, *, 120.", value => { if (UsesNativeLayout) SetGridDefinitionText(true, value, control); else control.GridRowDefinitions = value; });
+                yield return CreateTextRow(PropertyGridCategoryLayout, nameof(DesignControlModel.GridColumnDefinitions), "ColumnDefinitions", control.GridColumnDefinitions, "Comma-separated Grid column sizes: Auto, *, 2*, 160.", value => { if (UsesNativeLayout || IsAxamlRoundTripDocument) SetGridDefinitionText(false, value, control); else control.GridColumnDefinitions = value; });
+                yield return CreateTextRow(PropertyGridCategoryLayout, nameof(DesignControlModel.GridRowDefinitions), "RowDefinitions", control.GridRowDefinitions, "Comma-separated Grid row sizes: Auto, *, 120.", value => { if (UsesNativeLayout || IsAxamlRoundTripDocument) SetGridDefinitionText(true, value, control); else control.GridRowDefinitions = value; });
                 yield return CreateBoolRow(PropertyGridCategoryLayout, nameof(DesignControlModel.ShowGridLines), "ShowGridLines", control.ShowGridLines, "Show Grid overlay in designer.", value => control.ShowGridLines = value);
             }
         }
@@ -12494,13 +12496,13 @@ public partial class MainWindowViewModel : ObservableObject
     [RelayCommand]
     private void AddGridRowDefinition()
     {
-        InsertGridTrack(true, CountGridDefinitions(GetActiveLayoutRows(), GetActiveGridRowDefinitions()));
+        InsertGridTrack(true, ReadGridTracks(true).Count);
     }
 
     [RelayCommand]
     private void AddGridColumnDefinition()
     {
-        InsertGridTrack(false, CountGridDefinitions(GetActiveLayoutColumns(), GetActiveGridColumnDefinitions()));
+        InsertGridTrack(false, ReadGridTracks(false).Count);
     }
 
     [RelayCommand]
@@ -12556,19 +12558,30 @@ public partial class MainWindowViewModel : ObservableObject
         if (item is not null) MoveGridTrackSafely(isRows, item, direction);
     }
 
-    private void MutateGridDefinitions(bool isRows, Func<List<LayoutDefinitionToken>, List<LayoutDefinitionToken>> mutate)
+    private bool MutateGridDefinitions(bool isRows, Action<List<LayoutDefinitionToken>> mutate,
+        Func<GridRange, int, GridRange>? remap = null)
     {
-        if (!EnsureGridEditable()) return;
+        var host = GetActiveLayoutHost();
+        if (!EnsureGridEditable(isRows, host)) return false;
         if (!IsActiveLayoutGrid)
             SetActiveLayoutMode(DesignerLayoutModes.Grid);
+
+        var definitions = ReadGridTracks(isRows);
+        var originalCount = definitions.Count;
+        mutate(definitions);
+        var ranges = remap is null ? [] : ReadGridRanges(isRows, originalCount)
+            .Select(range => remap(range, definitions.Count)).ToArray();
+        if (IsAxamlRoundTripDocument)
+        {
+            var text = string.Join(",", definitions.Select(definition => definition.ToXaml(true)));
+            return CommitSourceGridAxis(host!, isRows, text, definitions.Count, ranges, remap is not null);
+        }
 
         BeginGridEditorUndoBatch();
         try
         {
-            var count = isRows ? GetActiveLayoutRows() : GetActiveLayoutColumns();
-            var raw = isRows ? GetActiveGridRowDefinitions() : GetActiveGridColumnDefinitions();
-            var definitions = ParseLayoutDefinitions(raw, count, UsesNativeLayout);
-            definitions = mutate(definitions);
+            foreach (var range in ranges)
+                if (GetControl(range.Id) is { } child) SetGridRange(child, isRows, range.Start, range.Span);
             ApplyActiveGridDefinitions(isRows, definitions);
             RebuildLayoutDefinitionEditor();
             RebuildPropertyGrid("GridDefinitionMutation");
@@ -12579,6 +12592,7 @@ public partial class MainWindowViewModel : ObservableObject
         {
             CommitGridEditorUndoBatch();
         }
+        return true;
     }
 
     private void ApplyActiveGridDefinitions(bool isRows, IReadOnlyList<LayoutDefinitionToken> definitions)
@@ -19997,11 +20011,11 @@ public partial class MainWindowViewModel : ObservableObject
 
             if (IsActiveLayoutGrid)
             {
-                foreach (var (definition, index) in ParseLayoutDefinitions(GetActiveGridRowDefinitions(), GetActiveLayoutRows(), UsesNativeLayout).Select((definition, index) => (definition, index)))
-                    LayoutGridRows.Add(new LayoutDefinitionEditorItem(index, definition.Kind, definition.Value, ApplyLayoutDefinitionEditorToActiveGrid, UsesNativeLayout));
+                foreach (var (definition, index) in ReadGridTracks(true).Select((definition, index) => (definition, index)))
+                    LayoutGridRows.Add(new LayoutDefinitionEditorItem(index, definition.Kind, definition.Value, () => ApplyLayoutDefinitionEditorToActiveGrid(true), UsesNativeLayout || IsAxamlRoundTripDocument));
 
-                foreach (var (definition, index) in ParseLayoutDefinitions(GetActiveGridColumnDefinitions(), GetActiveLayoutColumns(), UsesNativeLayout).Select((definition, index) => (definition, index)))
-                    LayoutGridColumns.Add(new LayoutDefinitionEditorItem(index, definition.Kind, definition.Value, ApplyLayoutDefinitionEditorToActiveGrid, UsesNativeLayout));
+                foreach (var (definition, index) in ReadGridTracks(false).Select((definition, index) => (definition, index)))
+                    LayoutGridColumns.Add(new LayoutDefinitionEditorItem(index, definition.Kind, definition.Value, () => ApplyLayoutDefinitionEditorToActiveGrid(false), UsesNativeLayout || IsAxamlRoundTripDocument));
 
                 SelectedLayoutGridRow = LayoutGridRows.ElementAtOrDefault(Math.Min(rowIndex, LayoutGridRows.Count - 1));
                 SelectedLayoutGridColumn = LayoutGridColumns.ElementAtOrDefault(Math.Min(columnIndex, LayoutGridColumns.Count - 1));
@@ -20020,17 +20034,25 @@ public partial class MainWindowViewModel : ObservableObject
         RaiseActiveLayoutProperties();
     }
 
-    private void ApplyLayoutDefinitionEditorToActiveGrid()
+    private void ApplyLayoutDefinitionEditorToActiveGrid(bool rows)
     {
-        if (_isSyncingLayoutDefinitionEditor || !IsActiveLayoutGrid || !EnsureGridEditable())
+        var host = GetActiveLayoutHost();
+        if (_isSyncingLayoutDefinitionEditor || !IsActiveLayoutGrid || !EnsureGridEditable(rows, host))
             return;
+
+        var editor = rows ? LayoutGridRows : LayoutGridColumns;
+        var definitions = editor.Select(LayoutDefinitionToken.FromEditor).ToList();
+        if (IsAxamlRoundTripDocument)
+        {
+            SetGridDefinitionText(rows, string.Join(",", definitions.Select(d => d.ToXaml(true))), host);
+            return;
+        }
 
         BeginGridEditorUndoBatch();
         try
         {
             _isSyncingLayoutDefinitionEditor = true;
-            ApplyActiveGridDefinitions(isRows: true, LayoutGridRows.Select(LayoutDefinitionToken.FromEditor).ToList());
-            ApplyActiveGridDefinitions(isRows: false, LayoutGridColumns.Select(LayoutDefinitionToken.FromEditor).ToList());
+            ApplyActiveGridDefinitions(rows, definitions);
             _isSyncingLayoutDefinitionEditor = false;
             RebuildPropertyGrid("GridDefinitionValue");
             RaiseActiveLayoutProperties();

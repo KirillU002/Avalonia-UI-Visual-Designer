@@ -2114,12 +2114,12 @@
 
                   <Button Content="+ Row"
                           Classes="data-action-button"
-                          Command="{Binding AddGridRowDefinitionCommand}" IsEnabled="{Binding CanEditGridDefinitions}"
+                          Command="{Binding AddGridRowDefinitionCommand}" IsEnabled="{Binding CanEditGridRows}"
                           IsVisible="{Binding IsActiveLayoutGrid}"
                           Padding="8,4"/>
                   <Button Content="+ Column"
                           Classes="data-action-button"
-                          Command="{Binding AddGridColumnDefinitionCommand}" IsEnabled="{Binding CanEditGridDefinitions}"
+                          Command="{Binding AddGridColumnDefinitionCommand}" IsEnabled="{Binding CanEditGridColumns}"
                           IsVisible="{Binding IsActiveLayoutGrid}"
                           Padding="8,4"/>
                   <Button Content="Edit rows/columns"
@@ -6329,16 +6329,16 @@
                         <Button Grid.Column="1"
                                 Content="+ Row"
                                 Classes="data-action-button"
-                                Command="{Binding AddGridRowDefinitionCommand}" IsEnabled="{Binding CanEditGridDefinitions}"
+                                Command="{Binding AddGridRowDefinitionCommand}" IsEnabled="{Binding CanEditGridRows}"
                                 Padding="7,3"/>
                         <Button Grid.Column="2"
                                 Content="+ Column"
                                 Classes="data-action-button"
-                                Command="{Binding AddGridColumnDefinitionCommand}" IsEnabled="{Binding CanEditGridDefinitions}"
+                                Command="{Binding AddGridColumnDefinitionCommand}" IsEnabled="{Binding CanEditGridColumns}"
                                 Padding="7,3"/>
                       </Grid>
 
-                      <TextBlock IsVisible="{Binding IsGridDefinitionReadOnly}" Text="Импортированный AXAML: визуальная структура доступна только для чтения. Исходная разметка сохраняется." TextWrapping="Wrap" Foreground="#92400E"/>
+                      <TextBlock IsVisible="{Binding IsGridDefinitionReadOnly}" Text="Редактировать можно оси Grid с локальными Auto, Pixel или Star. Определения в виде property elements и выражения сохраняются в AXAML." TextWrapping="Wrap" Foreground="#92400E"/>
                       <Border IsVisible="{Binding HasPendingGridRemoval}" Background="#FFFBEB" BorderBrush="#FCD34D" BorderThickness="1" Padding="8" CornerRadius="6">
                         <StackPanel Spacing="6">
                           <TextBlock Text="{Binding GridRemovalWarning}" TextWrapping="Wrap"/>
@@ -6353,10 +6353,10 @@
                                    FontWeight="SemiBold"
                                    FontSize="12"/>
                         <WrapPanel>
-                          <Button Content="Вставить до" Command="{Binding InsertGridRowBeforeCommand}" IsEnabled="{Binding CanEditGridDefinitions}" Classes="property-action" Padding="7,3"/>
-                          <Button Content="Вставить после" Command="{Binding InsertGridRowAfterCommand}" IsEnabled="{Binding CanEditGridDefinitions}" Classes="property-action" Padding="7,3"/>
+                          <Button Content="Вставить до" Command="{Binding InsertGridRowBeforeCommand}" IsEnabled="{Binding CanEditGridRows}" Classes="property-action" Padding="7,3"/>
+                          <Button Content="Вставить после" Command="{Binding InsertGridRowAfterCommand}" IsEnabled="{Binding CanEditGridRows}" Classes="property-action" Padding="7,3"/>
                         </WrapPanel>
-                        <ListBox x:Name="GridRowsEditorList" SelectedItem="{Binding SelectedLayoutGridRow, Mode=TwoWay}" IsEnabled="{Binding CanEditGridDefinitions}" ItemsSource="{Binding LayoutGridRows}">
+                        <ListBox x:Name="GridRowsEditorList" SelectedItem="{Binding SelectedLayoutGridRow, Mode=TwoWay}" IsEnabled="{Binding CanEditGridRows}" ItemsSource="{Binding LayoutGridRows}">
                           <ListBox.ItemTemplate>
                             <DataTemplate x:DataType="vm:LayoutDefinitionEditorItem">
                               <Border BorderBrush="#E5E7EB"
@@ -6403,10 +6403,10 @@
                                    FontWeight="SemiBold"
                                    FontSize="12"/>
                         <WrapPanel>
-                          <Button Content="Вставить до" Command="{Binding InsertGridColumnBeforeCommand}" IsEnabled="{Binding CanEditGridDefinitions}" Classes="property-action" Padding="7,3"/>
-                          <Button Content="Вставить после" Command="{Binding InsertGridColumnAfterCommand}" IsEnabled="{Binding CanEditGridDefinitions}" Classes="property-action" Padding="7,3"/>
+                          <Button Content="Вставить до" Command="{Binding InsertGridColumnBeforeCommand}" IsEnabled="{Binding CanEditGridColumns}" Classes="property-action" Padding="7,3"/>
+                          <Button Content="Вставить после" Command="{Binding InsertGridColumnAfterCommand}" IsEnabled="{Binding CanEditGridColumns}" Classes="property-action" Padding="7,3"/>
                         </WrapPanel>
-                        <ListBox x:Name="GridColumnsEditorList" SelectedItem="{Binding SelectedLayoutGridColumn, Mode=TwoWay}" IsEnabled="{Binding CanEditGridDefinitions}" ItemsSource="{Binding LayoutGridColumns}">
+                        <ListBox x:Name="GridColumnsEditorList" SelectedItem="{Binding SelectedLayoutGridColumn, Mode=TwoWay}" IsEnabled="{Binding CanEditGridColumns}" ItemsSource="{Binding LayoutGridColumns}">
                           <ListBox.ItemTemplate>
                             <DataTemplate x:DataType="vm:LayoutDefinitionEditorItem">
                               <Border BorderBrush="#E5E7EB"

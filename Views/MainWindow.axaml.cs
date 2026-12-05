@@ -2762,8 +2762,10 @@ public partial class MainWindow : Window
             e.Handled = true;
             return;
         }
-        if (IsSourceGridDropBlocked(GetDesignCanvasPosition(e)))
-        { e.DragEffects = DragDropEffects.None; e.Handled = true; VM.StatusText = "Перенос в ячейки импортированного AXAML недоступен. Исходная разметка сохранена."; ClearGuideOverlay(); return; }
+        var position = GetDesignCanvasPosition(e);
+        var target = VM.IsAxamlRoundTripDocument ? VM.FindDeepestContainerAt(position.X, position.Y) : null;
+        if (SourceDropRestriction(target, position) is { } reason)
+        { e.DragEffects = DragDropEffects.None; e.Handled = true; VM.StatusText = reason; ClearGuideOverlay(); return; }
         if (TryNativeGridToolboxPreview(e)) return;
         if (e.Data.Contains(ControlTypeDataFormat)) BeginToolboxInteraction();
 
@@ -2774,8 +2776,7 @@ public partial class MainWindow : Window
         if (e.DragEffects == DragDropEffects.Copy)
         {
             ClearGuideOverlay();
-            var position = GetDesignCanvasPosition(e);
-            RenderLayoutDropHint(VM.FindDeepestContainerAt(position.X, position.Y), position);
+            RenderLayoutDropHint(VM.IsAxamlRoundTripDocument ? target : VM.FindDeepestContainerAt(position.X, position.Y), position);
         }
         else
         {
@@ -2799,8 +2800,6 @@ public partial class MainWindow : Window
             VM.StatusText = $"Для {sourceType} вставка в исходный AXAML пока недоступна.";
             return;
         }
-        if (IsSourceGridDropBlocked(GetDesignCanvasPosition(e)))
-        { e.DragEffects = DragDropEffects.None; e.Handled = true; VM.StatusText = "Перенос в ячейки импортированного AXAML недоступен. Исходная разметка сохранена."; return; }
         if (TryNativeGridToolboxDrop(e)) return;
         var appendCanvas=!_hasPendingAuthoredDesignerChange&&!_isDesignerRenderScheduled&&!VM.IsPropertyEditorFocused;
         using var canvasProfile=LayoutDropProfile.BeginIfEnabled(VM.ActiveDocumentId,"toolbox",(code,detail)=>VM.TraceDocumentDebug(code,detail,toOutput:true));
@@ -2820,6 +2819,14 @@ public partial class MainWindow : Window
             // создаем новый контрол. Благодаря этому drag работает и для вложенных Border/Grid.
             var position = GetDesignCanvasPosition(e);
             var targetContainer = VM.FindDeepestContainerAt(position.X, position.Y);
+            if (SourceDropRestriction(targetContainer, position) is { } reason)
+            {
+                VM.StatusText = reason;
+                e.DragEffects = DragDropEffects.None;
+                e.Handled = true;
+                ClearGuideOverlay();
+                return;
+            }
             var created = VM.TryCreateControlFromToolboxDrop(
                 type,
                 position.X,
@@ -3381,30 +3388,41 @@ public partial class MainWindow : Window
             UpdateNativeGridDropPreview(pointerPosition, _draggedModel ?? VM.CreateGridDropPrototype(DesignerControlTypes.Button));
             return;
         }
-        var columns = Math.Max(1, host?.Columns ?? VM.SurfaceLayoutColumns);
-        var rows = Math.Max(1, host?.Rows ?? VM.SurfaceLayoutRows);
-        var cellWidth = Math.Max(1, bounds.Width / columns);
-        var cellHeight = Math.Max(1, bounds.Height / rows);
-        var column = Math.Clamp((int)Math.Floor((pointerPosition.X - bounds.X) / cellWidth), 0, columns - 1);
-        var row = Math.Clamp((int)Math.Floor((pointerPosition.Y - bounds.Y) / cellHeight), 0, rows - 1);
+        Rect cell;
+        int row, column;
+        if (VM.IsAxamlRoundTripDocument)
+        {
+            if (host is null || !VM.TryResolveSourceGridCell(host.Id, pointerPosition, out row, out column, out cell, out _))
+                return;
+        }
+        else
+        {
+            var columns = Math.Max(1, host?.Columns ?? VM.SurfaceLayoutColumns);
+            var rows = Math.Max(1, host?.Rows ?? VM.SurfaceLayoutRows);
+            var cellWidth = Math.Max(1, bounds.Width / columns);
+            var cellHeight = Math.Max(1, bounds.Height / rows);
+            column = Math.Clamp((int)Math.Floor((pointerPosition.X - bounds.X) / cellWidth), 0, columns - 1);
+            row = Math.Clamp((int)Math.Floor((pointerPosition.Y - bounds.Y) / cellHeight), 0, rows - 1);
+            cell = new Rect(bounds.X + column * cellWidth, bounds.Y + row * cellHeight, cellWidth, cellHeight);
+        }
         var rect = new Rectangle
         {
-            Width = cellWidth,
-            Height = cellHeight,
+            Width = cell.Width,
+            Height = cell.Height,
             Stroke = new SolidColorBrush(Color.Parse("#F59E0B")),
             StrokeThickness = 2,
             Fill = new SolidColorBrush(Color.FromArgb(32, 245, 158, 11)),
             IsHitTestVisible = false
         };
 
-        Canvas.SetLeft(rect, bounds.X + column * cellWidth);
-        Canvas.SetTop(rect, bounds.Y + row * cellHeight);
+        Canvas.SetLeft(rect, cell.X);
+        Canvas.SetTop(rect, cell.Y);
         GuideOverlayCanvas.Children.Add(rect);
 
         AddLayoutDropLabel(
             $"Grid cell {row},{column}",
-            Math.Clamp(bounds.X + column * cellWidth + 8, 0, Math.Max(0, VM.PreviewFormWidth - 150)),
-            Math.Max(0, bounds.Y + row * cellHeight - 24));
+            Math.Clamp(cell.X + 8, 0, Math.Max(0, VM.PreviewFormWidth - 150)),
+            Math.Max(0, cell.Y - 24));
     }
 
     private void RenderStackInsertDropHint(DesignControlModel? host, Rect bounds, Point pointerPosition)
@@ -7955,7 +7973,15 @@ public partial class MainWindow : Window
             foreach(var root in _dragSelectionRoots)
                 if(_wrapperByControlId.TryGetValue(root.Id,out var shell)&&VM.AxamlLayoutBounds.TryGetValue(root.Id,out var frame))
                 {Canvas.SetLeft(shell,frame.X+dx);Canvas.SetTop(shell,frame.Y+dy);}
-            ClearGuideOverlay();RenderLayoutDropHint(VM.FindDeepestContainerAt(position.X,position.Y),position);e.Handled=true;return;
+            ClearGuideOverlay();
+            if (_dragSelectionRoots.Count == 1)
+            {
+                var target = FindSourceMoveTarget(position, _dragSelectionRoots[0]);
+                if (SourceDropRestriction(target, position) is { } reason) VM.StatusText = reason;
+                else RenderLayoutDropHint(target, position);
+            }
+            e.Handled = true;
+            return;
         }
 
         foreach (var root in _dragSelectionRoots)
@@ -8062,20 +8088,29 @@ public partial class MainWindow : Window
             var absolutePosition = VM.IsAbsoluteLayoutParent(draggedRoot.ParentId)
                 ? VM.GetAbsolutePosition(draggedRoot)
                 : (X: releasePosition.X - draggedRoot.Width / 2, Y: releasePosition.Y - draggedRoot.Height / 2);
-            if(VM.IsAxamlRoundTripDocument)
+            if (VM.IsAxamlRoundTripDocument)
             {
-                var origin=VM.GetAbsolutePosition(draggedRoot);
-                absolutePosition=(origin.X+releasePosition.X-_dragStartPointerPosition.X,origin.Y+releasePosition.Y-_dragStartPointerPosition.Y);
-                if(_dragRootStartPositions.TryGetValue(draggedRoot.Id,out var saved)){draggedRoot.X=saved.X;draggedRoot.Y=saved.Y;}
+                var sourceTarget = FindSourceMoveTarget(releasePosition, draggedRoot);
+                if (SourceDropRestriction(sourceTarget, releasePosition) is { } reason)
+                    VM.StatusText = reason;
+                else
+                {
+                    var targetMode = VM.GetLayoutModeForParent(sourceTarget?.Id);
+                    var origin = VM.GetAbsolutePosition(draggedRoot);
+                    var delta = releasePosition - _dragStartPointerPosition;
+                    var destination = DesignerLayoutModes.IsAbsolute(targetMode)
+                        ? new Point(origin.X + delta.X, origin.Y + delta.Y) : releasePosition;
+                    VM.ReparentControl(draggedRoot, sourceTarget?.Id, destination.X, destination.Y);
+                }
             }
-            var probeX = releasePosition.X;
-            var probeY = releasePosition.Y;
-            var targetContainer = VM.FindDeepestContainerAt(probeX, probeY);
+            else
+            {
+                var targetContainer = VM.FindDeepestContainerAt(releasePosition.X, releasePosition.Y);
+                if (targetContainer?.Id == draggedRoot.Id)
+                    targetContainer = VM.GetControl(targetContainer.ParentId);
 
-            if (targetContainer?.Id == draggedRoot.Id)
-                targetContainer = VM.GetControl(targetContainer.ParentId);
-
-            VM.ReparentControl(draggedRoot, targetContainer?.Id, absolutePosition.X, absolutePosition.Y);
+                VM.ReparentControl(draggedRoot, targetContainer?.Id, absolutePosition.X, absolutePosition.Y);
+            }
         }
 
         var committedRootCount = _dragSelectionRoots.Count;

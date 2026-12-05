@@ -14,12 +14,16 @@ namespace FormDesigner.ExportSmokeTests;
 
 internal static partial class Program
 {
-    private static int RunUiaStability()
+    private static int RunUiaStability(string? scenarioOverride = null, int? cyclesOverride = null)
     {
-        var scenario = Environment.GetEnvironmentVariable("UIA_STRESS_SCENARIO") ?? "plain";
-        var cycles = int.Parse(Environment.GetEnvironmentVariable("UIA_STRESS_CYCLES") ?? "100");
+        var scenario = scenarioOverride ?? Environment.GetEnvironmentVariable("UIA_STRESS_SCENARIO") ?? "plain";
+        var cycles = cyclesOverride ?? int.Parse(Environment.GetEnvironmentVariable("UIA_STRESS_CYCLES") ?? "100");
         if (cycles is < 1 or > 1000) throw new ArgumentOutOfRangeException(nameof(cycles));
-        var folder = Path.GetFullPath(Environment.GetEnvironmentVariable("UIA_STRESS_OUTPUT") ?? Path.Combine(FindRepositoryRoot(), "artifacts", "universal-phase3b1", scenario));
+        var defaultOutput = scenarioOverride is null
+            ? Path.Combine("universal-phase3b1", scenario)
+            : Path.Combine("universal-phase7f", "combo-preludes", scenario + "-" + Guid.NewGuid().ToString("N"));
+        var folder = Path.GetFullPath(Environment.GetEnvironmentVariable("UIA_STRESS_OUTPUT") ??
+            Path.Combine(FindRepositoryRoot(), "artifacts", defaultOutput));
         Directory.CreateDirectory(folder);
         var external = Environment.GetEnvironmentVariable("UIA_STRESS_CLIENT");
         using var client = string.IsNullOrEmpty(external) ? null : StartUiaStressClient(external);

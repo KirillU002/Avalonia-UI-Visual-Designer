@@ -1,5 +1,6 @@
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Threading;
 using Avalonia.VisualTree;
 using FormDesigner.DesignerSystem.AxamlRoundTrip;
 using FormDesigner.DesignerSystem.Metadata;
@@ -21,7 +22,179 @@ internal static partial class Program
         return vm;
     }
 
-    private static int RunUniversal4AChecks()
+    private enum ComboProbeClose { Normal, Explicit, Deactivate }
+
+    private static int RunPhase7FCombo(string count, string mode, string[] prelude)
+    {
+        var close = mode switch
+        {
+            "normal" => ComboProbeClose.Normal,
+            "close" => ComboProbeClose.Explicit,
+            "focus" => ComboProbeClose.Deactivate,
+            _ => throw new ArgumentException("Expected normal, close or focus.")
+        };
+        if (!int.TryParse(count, out var repetitions) || repetitions is < 1 or > 1000)
+            throw new ArgumentException("Expected 1 to 1000 repetitions.");
+        var previous = prelude switch
+        {
+            [] => 0,
+            ["after-import"] => RunUniversal4AChecks(),
+            ["after-collections"] => RunCollections3BChecks(),
+            ["after-preview"] => RunUiaStability("preview-imported", 3),
+            ["after-multiform"] => RunUiaStability("forms", 3),
+            ["after-uia"] => RunUiaStability("plain", 3),
+            _ => throw new ArgumentException("Unknown phase 7F prelude.")
+        };
+        if (previous != 0) return previous;
+        return RunUniversal4AChecks(close, repetitions);
+    }
+
+    private static void CheckNestedCollection4A(string type, ComboProbeClose close = ComboProbeClose.Normal)
+    {
+        var (item, key) = type switch
+        {
+            "Menu" => ("MenuItem", "Header"),
+            "ComboBox" => ("ComboBoxItem", "Content"),
+            "TreeView" => ("TreeViewItem", "Header"),
+            _ => ("TabItem", "Header")
+        };
+        var vm = Universal4AVm($"<a:Grid><a:{type} x:Name='Owner' Width='320' Height='200'><a:{type}.Items><!--items--><a:{item} x:Name='Child' {key}='Old' FontStyle='Italic' /></a:{type}.Items></a:{type}></a:Grid>");
+        FormDesigner.Views.MainWindow? window = null;
+        try
+        {
+            var source = vm.ActiveAxamlSourceDocument!.OriginalText;
+            vm.SelectSingleControl(vm.Controls.Single(c => c.Name == "Child"));
+            var parent = vm.SelectedControl!.ParentId;
+            vm.CommitPropertyGridTextEdit(GetPropertyGridRow(vm, key), "New & text");
+            var patch = vm.CreateActiveAxamlPatch();
+            RequireCapability(patch.CanApply && patch.Edits.Count == 1 && patch.PatchedText == source.Replace(key + "='Old'", key + "='New &amp; text'"), "Nested item patch changed hierarchy.");
+            vm.UndoEditorCommand!.Execute(null);
+            RequireCapability(!vm.CreateActiveAxamlPatch().HasChanges && vm.SelectedControl!.ParentId == parent, "Nested Undo lost source/parent.");
+            window = CreateSmokeWindow(vm);
+            window.Show();
+            vm.CloseStartScreenCommand.Execute(null);
+            window.UpdateLayout();
+            NativeItemsUiWait(60);
+
+            if (type == "ComboBox")
+            {
+                var combo = window.GetVisualDescendants().OfType<ComboBox>().Single(c => c.Tag is DesignControlModel m && m.Name == "Owner");
+                CheckNestedComboPopup4A(window, combo, vm, close);
+            }
+            else
+            {
+                // Tab headers belong to the native template rather than tagged wrappers.
+                var native = window.GetVisualDescendants().OfType<Control>().FirstOrDefault(c =>
+                    c.GetType().Name == item && (type == "TabControl" || c.Tag is DesignControlModel m && m.Name == "Child"));
+                RequireCapability(native is not null && native.Bounds.Width > 0, "Native item absent from visual tree: " + item);
+            }
+
+            vm.SelectSingleControl(vm.Controls.Single(c => c.Name == "Owner"));
+            var editor = vm.OpenCollectionEditor("Items");
+            RequireCapability(editor is not null && editor.ItemKind == item &&
+                vm.GetAxamlStructuralCapability(vm.SelectedControl!.Id).CanEditCollection && !vm.CreateActiveAxamlPatch().HasChanges,
+                "The reviewed flat Items property element must be editable without rewriting its source.");
+            vm.CloseCollectionEditor(editor!);
+        }
+        finally
+        {
+            if (window is not null)
+            {
+                window.CloseForExternalHost();
+                SmokeWindows.Remove(window);
+            }
+            Dispose5AProfileVm(vm);
+        }
+    }
+
+    private static void CheckNestedComboPopup4A(Window window, ComboBox combo, MainWindowViewModel vm, ComboProbeClose close)
+    {
+        var native = combo.Items.OfType<ComboBoxItem>().Single();
+        var trace = new List<string>();
+        var elapsed = Stopwatch.StartNew();
+        var opened = false;
+        var closed = false;
+        var observedItem = false;
+        Window? other = null;
+        void Record(string evt) => trace.Add(
+            $"{elapsed.Elapsed.TotalMilliseconds:F1} ms {evt} | active={window.IsActive}; open={combo.IsDropDownOpen}; " +
+            $"root={native.GetVisualRoot()?.GetType().Name ?? "none"}; width={native.Bounds.Width}; items={combo.Items.Count}; " +
+            $"selected={combo.SelectedIndex}; model={vm.SelectedControl?.Name}; sourceEntries={vm.ActiveAxamlSourceDocument?.SourceMap.Controls.Count}; " +
+            $"dispatcher={Dispatcher.UIThread.CheckAccess()}");
+        void ObserveItem(object? sender, EventArgs args)
+        {
+            if (!opened || observedItem || !combo.IsDropDownOpen || native.GetVisualRoot() is null || native.Bounds.Width <= 0)
+                return;
+            observedItem = true;
+            Record("item.laid-out");
+            if (close == ComboProbeClose.Explicit)
+                Dispatcher.UIThread.Post(() => combo.IsDropDownOpen = false, DispatcherPriority.Background);
+        }
+        void Deactivated(object? sender, EventArgs args) => Record("window.deactivated");
+        void Opened(object? sender, EventArgs args)
+        {
+            opened = true;
+            Record("combo.opened");
+            ObserveItem(sender, args);
+            if (close == ComboProbeClose.Deactivate)
+                Dispatcher.UIThread.Post(() =>
+                {
+                    other = new Window { Width = 200, Height = 100, ShowInTaskbar = false };
+                    other.Show();
+                    other.Activate();
+                }, DispatcherPriority.Background);
+        }
+        void Closed(object? sender, EventArgs args)
+        {
+            closed = true;
+            Record("combo.closed");
+        }
+        window.Deactivated += Deactivated;
+        combo.DropDownOpened += Opened;
+        combo.DropDownClosed += Closed;
+        native.LayoutUpdated += ObserveItem;
+        try
+        {
+            Record("before.open");
+            RequireCapability(Equals(native.Content, "Old") && native.FontStyle == Avalonia.Media.FontStyle.Italic &&
+                combo.SelectedIndex == -1, "Imported ComboBox item or initial selection differs from the AXAML.");
+            combo.IsDropDownOpen = true;
+            // A background window can close the popup before the next dispatcher turn.
+            // Verify layout while the popup is open and retain that observation after close.
+            DropPumpUntil(() => observedItem || closed, "ComboBox item layout while the popup is open");
+            RequireCapability(observedItem, "ComboBox closed before an item was laid out in its popup.");
+            if (close == ComboProbeClose.Explicit)
+            {
+                DropPumpUntil(() => closed, "ComboBox quick close");
+                RequireCapability(!combo.IsDropDownOpen && native.GetVisualRoot() is null &&
+                    combo.Items.Count == 1 && ReferenceEquals(combo.Items[0], native) && combo.SelectedIndex == -1,
+                    "Closing the popup must detach the item without changing the imported collection or selection.");
+            }
+            if (close == ComboProbeClose.Deactivate)
+            {
+                // Preserve the original diagnostic window. OS deactivation itself varies with foreground permission.
+                NativeItemsUiWait(80);
+                Record("after.focus-change");
+                Console.WriteLine("NESTED_COMBO_FOCUS " + string.Join(" / ", trace));
+            }
+        }
+        catch
+        {
+            Console.WriteLine("NESTED_COMBO_TRACE " + string.Join(" / ", trace));
+            throw;
+        }
+        finally
+        {
+            combo.DropDownOpened -= Opened;
+            combo.DropDownClosed -= Closed;
+            native.LayoutUpdated -= ObserveItem;
+            window.Deactivated -= Deactivated;
+            combo.IsDropDownOpen = false;
+            other?.Close();
+        }
+    }
+
+    private static int RunUniversal4AChecks(ComboProbeClose? comboProbe = null, int repetitions = 1)
     {
         int pass = 0, fail = 0;
         void Check(string name, Action action)
@@ -29,6 +202,13 @@ internal static partial class Program
             try { action(); pass++; Console.WriteLine("PASS UNIVERSAL4A_" + name); }
             catch (Exception error) { fail++; Console.WriteLine("FAIL UNIVERSAL4A_" + name + ": " + error); }
             finally { foreach (var w in SmokeWindows) w.CloseForExternalHost(); SmokeWindows.Clear(); }
+        }
+        if (comboProbe is { } close)
+        {
+            for (var iteration = 0; iteration < repetitions; iteration++)
+                Check("Nested_ComboBox_" + iteration, () => CheckNestedCollection4A("ComboBox", close));
+            Console.WriteLine($"PHASE7F_NESTED_COMBOBOX passed={pass}; failed={fail}");
+            return fail == 0 ? 0 : 1;
         }
         foreach (var test in new[] { ("Button", "FontFamily", "Arial", "Tahoma"), ("TextBox", "Padding", "1,2,3,4", "4,3,2,1"),
             ("Button", "CornerRadius", "1,3,5,7", "2,4,6,8"), ("Button", "FontStyle", "Normal", "Italic"),
@@ -77,36 +257,7 @@ internal static partial class Program
                 RequireCapability(GetPropertyGridRow(vm, "FontFamily").IsReadOnly, "Ambiguous property element is editable.");
             });
         foreach (var type in new[] { "Menu", "ComboBox", "TreeView", "TabControl" })
-            Check("Nested_" + type, () =>
-            {
-                var item = type == "Menu" ? "MenuItem" : type == "ComboBox" ? "ComboBoxItem" : type == "TreeView" ? "TreeViewItem" : "TabItem";
-                var key = type == "ComboBox" ? "Content" : "Header";
-                var vm = Universal4AVm($"<a:Grid><a:{type} x:Name='Owner' Width='320' Height='200'><a:{type}.Items><!--items--><a:{item} x:Name='Child' {key}='Old' FontStyle='Italic' /></a:{type}.Items></a:{type}></a:Grid>");
-                var source = vm.ActiveAxamlSourceDocument!.OriginalText;
-                vm.SelectSingleControl(vm.Controls.Single(c => c.Name == "Child")); var parent = vm.SelectedControl!.ParentId;
-                vm.CommitPropertyGridTextEdit(GetPropertyGridRow(vm, key), "New & text"); var patch = vm.CreateActiveAxamlPatch();
-                RequireCapability(patch.CanApply && patch.Edits.Count == 1 && patch.PatchedText == source.Replace(key + "='Old'", key + "='New &amp; text'"), "Nested item patch changed hierarchy.");
-                vm.UndoEditorCommand!.Execute(null); RequireCapability(!vm.CreateActiveAxamlPatch().HasChanges && vm.SelectedControl!.ParentId == parent, "Nested Undo lost source/parent.");
-                var window = CreateSmokeWindow(vm); window.Show(); vm.CloseStartScreenCommand.Execute(null); window.UpdateLayout(); NativeItemsUiWait(60);
-                var native = window.GetVisualDescendants().OfType<Control>().FirstOrDefault(c => c.Tag is DesignControlModel m && m.Name == "Child" && c.GetType().Name == item);
-                ComboBox? combo = null;
-                if (type == "ComboBox")
-                {
-                    combo = window.GetVisualDescendants().OfType<ComboBox>().Single(c => c.Tag is DesignControlModel m && m.Name == "Owner");
-                    combo.IsDropDownOpen = true; NativeItemsUiWait(80); window.UpdateLayout();
-                    native = combo.Items.OfType<ComboBoxItem>().Single();
-                    RequireCapability(native.GetVisualRoot() is not null, "Combo item not attached to popup visual tree.");
-                }
-                // Tab headers are template-owned native TabItems rather than tagged wrappers.
-                if (type == "TabControl") native = window.GetVisualDescendants().OfType<TabItem>().FirstOrDefault();
-                RequireCapability(native is not null && native.Bounds.Width > 0, "Native item absent from visual tree: " + item);
-                if (combo is not null) combo.IsDropDownOpen = false;
-                vm.SelectSingleControl(vm.Controls.Single(c => c.Name == "Owner")); var editor = vm.OpenCollectionEditor("Items");
-                RequireCapability(editor is not null && editor.ItemKind == item &&
-                    vm.GetAxamlStructuralCapability(vm.SelectedControl!.Id).CanEditCollection && !vm.CreateActiveAxamlPatch().HasChanges,
-                    "The reviewed flat Items property element must be editable without rewriting its source.");
-                vm.CloseCollectionEditor(editor!);
-            });
+            Check("Nested_" + type, () => CheckNestedCollection4A(type));
         Check("NativeScalarValues", () =>
         {
             var vm = Universal4AVm("<a:Grid><a:Button x:Name='Target' FontFamily='Arial' FontStyle='Italic' BorderThickness='1,2,3,4' CornerRadius='1,3,5,7' Padding='2,4,6,8' IsEnabled='False'/></a:Grid>");

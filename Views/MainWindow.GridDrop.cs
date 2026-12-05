@@ -30,11 +30,23 @@ public partial class MainWindow
     public IReadOnlyList<GridDragDiagnostic> GridDragDiagnostics => _gridDragDiagnostics;
     private bool IsGridControlInteraction => _designerInteractionMode is DesignerInteractionMode.GridControlPending or DesignerInteractionMode.MovingGridControl;
 
-    private bool IsSourceGridDropBlocked(Point point)
+    private string? SourceDropRestriction(DesignControlModel? parent, Point point)
     {
-        if(!VM.IsAxamlRoundTripDocument)return false;
-        var parent=VM.FindDeepestContainerAt(point.X,point.Y);
-        return !VM.GetAxamlStructuralCapability(parent?.Id).CanAddChild;
+        if (!VM.IsAxamlRoundTripDocument) return null;
+        var capability = VM.GetAxamlStructuralCapability(parent?.Id);
+        if (!capability.CanAddChild) return capability.Reason;
+        if (parent is not null && VM.GetLayoutModeForControl(parent) == DesignerLayoutModes.Grid
+            && !VM.TryResolveSourceGridCell(parent.Id, point, out _, out _, out _, out _))
+            return "Для переноса выберите ячейку внутри измеренных треков Grid.";
+        return null;
+    }
+
+    private DesignControlModel? FindSourceMoveTarget(Point point, DesignControlModel moving)
+    {
+        var parent = VM.FindDeepestContainerAt(point.X, point.Y);
+        while (parent is not null && (parent.Id == moving.Id || IsDescendantOf(parent, moving)))
+            parent = VM.GetControl(parent.ParentId);
+        return parent;
     }
 
     private void TraceGridDrag(string code, GridDropTarget? target = null, string reason = "", string? controlId = null)

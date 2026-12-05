@@ -15,6 +15,9 @@ public partial class MainWindow
     private sealed record GridEditorPointerTarget(bool Rows, int Index, bool Resize);
     private GridEditorPointerTarget? _gridEditorPointerTarget;
     private Point _gridEditorPointerStart;
+    private Rect _gridResizeBounds;
+    private double _gridResizeBoundary;
+    private readonly Line _gridResizeIndicator = new() { Stroke = Brushes.RoyalBlue, StrokeThickness = 2, IsHitTestVisible = false };
     private bool IsGridEditorPointerInteraction => _designerInteractionMode is DesignerInteractionMode.SelectingGridRow
         or DesignerInteractionMode.SelectingGridColumn or DesignerInteractionMode.ResizingGridRow or DesignerInteractionMode.ResizingGridColumn;
 
@@ -28,8 +31,8 @@ public partial class MainWindow
             _gridDefinitionOverlay.ZIndex = 10000;
         }
         _gridDefinitionOverlay.Children.Clear();
-        _gridDefinitionOverlay.IsVisible = VM.UsesNativeLayout && VM.IsActiveLayoutGrid && VM.ShowGridEditorGuides && !VM.IsUserPreviewMode;
-        if (!_gridDefinitionOverlay.IsVisible || !VM.NativeGridMeasurements.TryGetValue(VM.ActiveGridEditorId, out var grid)) return;
+        _gridDefinitionOverlay.IsVisible = VM.IsActiveLayoutGrid && VM.ShowGridEditorGuides && !VM.IsUserPreviewMode;
+        if (!_gridDefinitionOverlay.IsVisible || !VM.TryGetGridEditorMeasurement(VM.ActiveGridEditorId, out var grid)) return;
         Canvas.SetTop(_gridDefinitionOverlay, Canvas.GetTop(DesignerCanvas));
         _gridDefinitionOverlay.Width = VM.PreviewFormWidth + 124;
         _gridDefinitionOverlay.Height = VM.PreviewFormHeight + 32;
@@ -79,7 +82,7 @@ public partial class MainWindow
                     Stroke = Brushes.RoyalBlue, StrokeThickness = 1, StrokeDashArray = new Avalonia.Collections.AvaloniaList<double> { 3, 3 }, IsHitTestVisible = false
                 };
                 _gridDefinitionOverlay.Children.Add(line);
-                if (i + 1 >= tracks.Count) continue;
+                if (i + 1 >= tracks.Count || !(rows ? VM.CanEditGridRows : VM.CanEditGridColumns)) continue;
                 var grip = new Border
                 {
                     Name = $"Grid{(rows ? "Row" : "Column")}Boundary_{i}",
@@ -117,9 +120,13 @@ public partial class MainWindow
         VM.SelectGridTrack(target.Rows, target.Index);
         if (target.Resize)
         {
-            if (!VM.NativeGridMeasurements.TryGetValue(VM.ActiveGridEditorId, out var grid)) return;
+            if (!VM.TryGetGridEditorMeasurement(VM.ActiveGridEditorId, out var grid)) return;
             var tracks = target.Rows ? grid.Rows : grid.Columns;
+            if (target.Index + 1 >= tracks.Count) return;
             if (!VM.BeginGridTrackResize(target.Rows, target.Index, tracks[target.Index].Size, tracks[target.Index + 1].Size)) return;
+            _gridResizeBounds = grid.Bounds;
+            _gridResizeBoundary = 0;
+            for (var index = 0; index <= target.Index; index++) _gridResizeBoundary += tracks[index].Size;
         }
         _gridEditorPointerTarget = target; _gridEditorPointerStart = GetDesignCanvasPosition(e);
         var mode = target.Resize
@@ -135,8 +142,12 @@ public partial class MainWindow
         e.Handled = true;
         if (!target.Resize) return;
         var position = GetDesignCanvasPosition(e);
-        VM.UpdateGridTrackResize(target.Rows ? position.Y - _gridEditorPointerStart.Y : position.X - _gridEditorPointerStart.X);
-        RenderDesigner();
+        var delta = VM.UpdateGridTrackResize(target.Rows ? position.Y - _gridEditorPointerStart.Y : position.X - _gridEditorPointerStart.X);
+        var coordinate = _gridResizeBoundary + delta;
+        var b = _gridResizeBounds;
+        _gridResizeIndicator.StartPoint = target.Rows ? new Point(b.X, b.Y + coordinate) : new Point(b.X + coordinate, b.Y);
+        _gridResizeIndicator.EndPoint = target.Rows ? new Point(b.Right, b.Y + coordinate) : new Point(b.X + coordinate, b.Bottom);
+        if (_gridResizeIndicator.Parent is null) _gridDefinitionOverlay.Children.Add(_gridResizeIndicator);
     }
 
     private void GridEditor_PointerReleased(object? sender, PointerReleasedEventArgs e)

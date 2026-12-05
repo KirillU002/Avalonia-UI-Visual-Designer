@@ -156,8 +156,13 @@ public static partial class AxamlLayoutProjection
             source.MeasuredGridTracks.Clear();
             foreach(var pair in native.Where(p=>p.Value is Grid))
             {
-                var measured=(Grid)pair.Value;
-                source.MeasuredGridTracks[pair.Key]=(measured.RowDefinitions.Select(r=>r.ActualHeight).ToArray(),measured.ColumnDefinitions.Select(c=>c.ActualWidth).ToArray());
+                var measured = (Grid)pair.Value;
+                var rows = measured.RowDefinitions.Count == 0 ? [new GridTrackMeasurement(measured.Bounds.Height, "*")]
+                    : measured.RowDefinitions.Select(r => new GridTrackMeasurement(r.ActualHeight, r.Height.ToString())).ToArray();
+                var columns = measured.ColumnDefinitions.Count == 0 ? [new GridTrackMeasurement(measured.Bounds.Width, "*")]
+                    : measured.ColumnDefinitions.Select(c => new GridTrackMeasurement(c.ActualWidth, c.Width.ToString())).ToArray();
+                if (measured.TranslatePoint(default, root) is { } origin)
+                    source.MeasuredGridTracks[pair.Key] = new(new Rect(origin, measured.Bounds.Size), rows, columns);
             }
             return native.ToDictionary(pair => pair.Key, pair =>
             {

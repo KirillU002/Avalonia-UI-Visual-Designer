@@ -204,6 +204,20 @@ public sealed partial class AxamlPatchWriter
                 continue;
 
             var attribute = property.ResolveExistingAttribute(reference.Element);
+            if (attribute is not null && reference.GridEditOrigins?.TryGetValue(property.Key, out var origin) == true
+                && currentValue == origin.Value)
+            {
+                if (origin.RawAttributeValue is { } raw)
+                    edits.Add(new AxamlTextEdit(attribute.ValueSpan.Start, attribute.ValueSpan.Length, raw));
+                else
+                {
+                    // This writer added exactly one leading space with the attribute.
+                    var span = attribute.FullSpan;
+                    var start = span.Start > 0 && source[span.Start - 1] == ' ' ? span.Start - 1 : span.Start;
+                    edits.Add(new AxamlTextEdit(start, span.End - start, string.Empty));
+                }
+                continue;
+            }
             if (reference.PropertyElements.TryGetValue(property.Key, out var scalar) && scalar.ValueSpan is { } valueSpan)
                 edits.Add(new AxamlTextEdit(valueSpan.Start, valueSpan.Length, EscapeAttributeValue(currentValue)));
             else if (attribute is not null)

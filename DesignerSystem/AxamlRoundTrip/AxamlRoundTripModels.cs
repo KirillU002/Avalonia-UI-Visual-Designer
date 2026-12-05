@@ -111,6 +111,7 @@ public sealed class AxamlSourceReference
     public Dictionary<string, string> SnapshotValues { get; } = new(StringComparer.Ordinal);
     public Dictionary<string, FormDesigner.DesignerSystem.Metadata.PropertyExpressionValue> ExpressionValues { get; } = new(StringComparer.Ordinal);
     public Dictionary<string, AxamlPropertyElementInfo> PropertyElements { get; } = new(StringComparer.Ordinal);
+    internal Dictionary<string, (string Value, string? RawAttributeValue)>? GridEditOrigins { get; set; }
     public AxamlElementCapability Capability { get; }
     public IEnumerable<string> EditableProperties => Capability.Properties
         .Where(p => p.Mode == AxamlPropertyCapabilityMode.Editable).Select(p => p.Key);
@@ -174,7 +175,7 @@ public sealed class AxamlRoundTripDocument
     internal Dictionary<string, string> PendingTypes { get; } = new(StringComparer.Ordinal);
     internal Dictionary<string, string> GeneratedNamespaces { get; } = new(StringComparer.Ordinal);
     internal AxamlInsertionUndo? InsertionUndo { get; set; }
-    internal Dictionary<string,(IReadOnlyList<double> Rows,IReadOnlyList<double> Columns)> MeasuredGridTracks { get; } = new(StringComparer.Ordinal);
+    internal Dictionary<string, AxamlLayoutProjection.GridMeasurement> MeasuredGridTracks { get; } = new(StringComparer.Ordinal);
 
     public void SetTextEncoding(Encoding encoding)
     {
