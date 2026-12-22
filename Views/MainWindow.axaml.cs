@@ -10799,7 +10799,7 @@ public partial class MainWindow : Window
                 : null;
             if (!IsSaveDocumentCurrent(scope))
             { VM.StatusText = "Документ изменился во время чтения AXAML. Сохранение отменено; файл не изменён."; return false; }
-            var patch = new AxamlPatchWriter().CreatePatch(scope.Axaml!, document, currentText);
+            var patch = VM.CreateAxamlSnapshotPatch(document, currentText);
             if (patch.ExternalChangeDetected)
             {
                 VM.StatusText = "AXAML был изменён вне Designer. Сохранение отменено: перезагрузите файл или сравните изменения.";

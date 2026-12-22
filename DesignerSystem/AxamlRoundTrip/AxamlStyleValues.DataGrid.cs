@@ -14,12 +14,13 @@ public sealed partial class AxamlStyleValues
     // Candidates belong to this exact syntax tree. They never enter the document
     // snapshot until the user supplies a value in the Columns dialog.
     internal Dictionary<string, StyleSourceValue> MissingColumnAttributes { get; } = new(StringComparer.Ordinal);
+    internal Dictionary<AxamlElementSyntax, AxamlColumnOrder> ColumnOrders { get; } = new();
     private static readonly string[] OptionalColumnProperties = { "Header", "Width", "IsReadOnly", "IsVisible" };
 
     internal static string? DataGridName(AxamlElementSyntax element) =>
         PropertyExpressionProjection.XamlAttribute(element, "Name") ?? element.GetAttributeValue("Name");
 
-    private void ReadDataGridColumnValues(AxamlSyntaxDocument syntax, IReadOnlyDictionary<AxamlElementSyntax, string>? columnOwners)
+    private void ReadDataGridColumnValues(AxamlSyntaxDocument syntax, IReadOnlyDictionary<AxamlElementSyntax, AxamlColumnOrigins>? columnOwners)
     {
         var namedGrids = AxamlImportStructureReport.Descendants(syntax.Root)
             .Where(node => node.LocalName == "DataGrid" && (node.NamespaceUri.Length != 0 || node.LegacyUnqualified)
@@ -30,11 +31,12 @@ public sealed partial class AxamlStyleValues
         foreach (var owner in namedGrids.Where(group => group.Count() == 1))
         {
             var grid = owner.Single().Node;
-            var key = columnOwners?.GetValueOrDefault(grid) ?? owner.Key;
             var slots = grid.Children.Where(node => node.LocalName == "DataGrid.Columns" &&
                 (node.NamespaceUri.Length != 0 || node.LegacyUnqualified) &&
                 AxamlTypeRecognition.FrameworkType(node.NamespaceUri, "DataGrid") == typeof(DataGrid)).ToArray();
             if (slots.Length != 1) continue;
+            var order = new AxamlColumnOrder(slots[0], owner.Key!, columnOwners?.GetValueOrDefault(grid));
+            ColumnOrders.Add(grid, order);
             for (var index = 0; index < slots[0].Children.Count; index++)
             {
                 var column = slots[0].Children[index];
@@ -42,7 +44,7 @@ public sealed partial class AxamlStyleValues
                 var type = AxamlTypeRecognition.FrameworkType(column.NamespaceUri, column.LocalName);
                 if (type != typeof(DataGridTextColumn) && type != typeof(DataGridCheckBoxColumn)
                     && type != typeof(DataGridTemplateColumn)) continue;
-                var prefix = $"column/{key}/{index}/";
+                var prefix = $"column/{order.Origins.Owner}/{order.Origins.Ids[index]}/";
                 var label = $"Колонка {index + 1} · ";
                 foreach (var attribute in column.Attributes)
                 {
@@ -66,6 +68,19 @@ public sealed partial class AxamlStyleValues
                         null, null, property, DataGridOwner: owner.Key));
                 }
             }
+        }
+    }
+
+    private void ApplyColumnOrders(AxamlRoundTripDocument source, Dictionary<string, string> values,
+        List<AxamlTextEdit> edits, HashSet<string> unknown)
+    {
+        if (ColumnOrders.Count == 0) return;
+        foreach (var reference in source.SourceMap.Controls)
+        {
+            if (!ColumnOrders.TryGetValue(reference.Element, out var columns)) continue;
+            var key = AxamlColumnOrder.HistoryKey(reference.ControlId);
+            if (unknown.Remove(key) || source.HasColumnOrigins)
+                columns.ApplyOrder(source.OriginalText, values.GetValueOrDefault(key), edits);
         }
     }
 

@@ -1,3 +1,4 @@
+using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
@@ -201,6 +202,259 @@ internal static partial class Program
             RequireCapability(Text4C(f.Vm) == source, "One Undo did not reverse both columns.");
         });
 
+        const string nameColumn = "<DataGridTextColumn Header='Item' Binding='{Binding Name}' Width='110'  custom:Unknown=\"KEEP\" />";
+        const string flagColumn = "<DataGridCheckBoxColumn Header=\"Item\" Binding=\"{Binding Enabled}\"></DataGridCheckBoxColumn>";
+        const string codeColumn = "<DataGridTextColumn Header='Item' Width='70' Binding='{Binding Code}'/>";
+        var originalOrder = MoveDocument(nameColumn, flagColumn, codeColumn);
+        var movedOrder = MoveDocument(flagColumn, codeColumn, nameColumn);
+
+        Check("MoveIdenticalBeforeAck", f =>
+        {
+            const string a = "<DataGridTextColumn Header='A'/>";
+            const string b = "<DataGridTextColumn Header='B'/>";
+            var initial = MoveDocument(a, b, "");
+            var identical = MoveDocument(b, b, "");
+            Load(f, initial);
+            var vm = f.Vm;
+            var editor = OpenColumns(f);
+            Field(editor, 0, "Header").Text = "B";
+            ClickAction(editor, "Применить");
+            RequireCapability(Text4C(vm) == identical, "Setup did not produce identical column XML.");
+            var before = vm.ActiveSession.CurrentSnapshot;
+            editor = OpenColumns(f);
+            Click(MoveButton(editor, 0, up: false));
+            ClickAction(editor, "Применить");
+            RequireCapability(vm.ActiveSession.CurrentSnapshot == before && Text4C(vm) == identical,
+                "A byte-identical swap created an extra history entry before ACK.");
+            if (editor.IsVisible) ClickAction(editor, "Отмена");
+            vm.MarkAxamlRoundTripSaved(path, identical, before);
+            GridEditorUndo(vm);
+            RequireCapability(Text4C(vm) == initial, "A no-op swap broke Undo of the previous field edit.");
+        });
+        Check("MoveAndRenameOwner", f =>
+        {
+            Load(f, originalOrder);
+            var vm = f.Vm;
+            var editor = OpenColumns(f);
+            Click(MoveButton(editor, 0, up: false));
+            ClickAction(editor, "Применить");
+            var sent = Text4C(vm);
+            var snapshot = vm.ActiveSession.CurrentSnapshot;
+            vm.SelectedControl!.Name = "Clients";
+            vm.MarkAxamlRoundTripSaved(path, sent, snapshot);
+            var renamed = sent.Replace("Customers", "Clients");
+            RequireCapability(Text4C(vm) == renamed, "The pending owner rename changed a column.");
+            vm.MarkAxamlRoundTripSaved(path, renamed);
+            editor = OpenColumns(f);
+            Field(editor, 0, "Width").Text = "124";
+            ClickAction(editor, "Применить");
+            RequireCapability(Text4C(vm) == MoveDocument(flagColumn, nameColumn.Replace("110", "124"), codeColumn)
+                .Replace("Customers", "Clients"), "Renaming a moved column's owner invalidated its field ID.");
+        });
+
+        Check("MoveSaveInPlace", f =>
+        {
+            var folder = Path.Combine(FindRepositoryRoot(), "artifacts", "universal-phase8c2", Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            var file = Path.Combine(folder, "Columns.axaml");
+            var encoding = new UTF8Encoding(true);
+            File.WriteAllText(file, originalOrder, encoding);
+            var originalBytes = File.ReadAllBytes(file);
+            var imported = new AxamlImportService().Import(originalOrder, file);
+            imported.RoundTripDocument.SetTextEncoding(encoding);
+            f.Vm.LoadAxamlImportedDocument(imported, file);
+            f.Vm.SelectSingleControl(f.Vm.Controls.Single(c => c.Name == "Customers"));
+            bool Save()
+            {
+                var save = (Task<bool>)typeof(MainWindow).GetMethod("SaveAxamlDocumentToPathAsync",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.Invoke(f.Window, new object[] { file })!;
+                Pump(save);
+                return save.GetAwaiter().GetResult();
+            }
+            var editor = OpenColumns(f);
+            Click(MoveButton(editor, 1, up: true));
+            ClickAction(editor, "Применить");
+            RequireCapability(Save() && File.ReadAllText(file) == MoveDocument(flagColumn, nameColumn, codeColumn),
+                "Standalone Save failed after reorder. " + f.Vm.StatusText);
+            GridEditorUndo(f.Vm);
+            RequireCapability(Save() && File.ReadAllBytes(file).SequenceEqual(originalBytes), "Undo/Save changed source bytes.");
+            GridEditorUndo(f.Vm, redo: true);
+            var external = MoveDocument(codeColumn, flagColumn, nameColumn);
+            File.WriteAllText(file, external, encoding);
+            RequireCapability(!Save() && File.ReadAllText(file) == external, "Standalone overwrote an externally reordered document.");
+        });
+        Check("MoveDelayedAckAndConflict", f =>
+        {
+            Load(f, originalOrder);
+            var vm = f.Vm;
+            var editor = OpenColumns(f);
+            Click(MoveButton(editor, 1, up: true));
+            ClickAction(editor, "Применить");
+            var sent = Text4C(vm);
+            var snapshot = vm.ActiveSession.CurrentSnapshot;
+            var swapped = MoveDocument(codeColumn, flagColumn, nameColumn);
+            RequireCapability(vm.CreateActiveAxamlPatch(swapped) is { CanApply: false, ExternalChangeDetected: true, Edits.Count: 0 },
+                "A same-length reorder in the buffer was overwritten.");
+            editor = OpenColumns(f);
+            Click(MoveButton(editor, 0, up: false));
+            Field(editor, 0, "Width").Text = "222";
+            ClickAction(editor, "Применить");
+            var latest = movedOrder.Replace("Width='110'", "Width='222'");
+            var rejected = false;
+            try { vm.MarkAxamlRoundTripSaved(path, swapped, snapshot); }
+            catch (InvalidOperationException) { rejected = true; }
+            RequireCapability(rejected && Text4C(vm) == latest, "An unrelated ACK overwrote the latest draft.");
+            vm.MarkAxamlRoundTripSaved(path, sent, snapshot);
+            RequireCapability(Text4C(vm) == latest && vm.HasUnsavedChanges, "An older ACK overwrote the newer order.");
+            vm.MarkAxamlRoundTripSaved(path, latest);
+            GridEditorUndo(vm);
+            RequireCapability(Text4C(vm) == sent, "Undo of an in-flight batch did not restore the first ACK.");
+            GridEditorUndo(vm);
+            RequireCapability(Text4C(vm) == originalOrder, "Undo of the first batch lost the original order.");
+        });
+        Check("StaleMoveOnlyDraft", f =>
+        {
+            Load(f, originalOrder);
+            var stale = OpenColumns(f);
+            Click(MoveButton(stale, 0, up: false));
+            var other = OpenColumns(f);
+            Click(MoveButton(other, 2, up: true));
+            ClickAction(other, "Применить");
+            var accepted = MoveDocument(nameColumn, codeColumn, flagColumn);
+            RequireCapability(Text4C(f.Vm) == accepted, "Second editor did not submit its draft.");
+            f.Vm.MarkAxamlRoundTripSaved(path, accepted);
+            ClickAction(stale, "Применить");
+            RequireCapability(stale.IsVisible && Text4C(f.Vm) == accepted && !f.Vm.HasUnsavedChanges,
+                "A stale move-only draft committed against a newer revision.");
+            ClickAction(stale, "Отмена");
+        });
+        Check("MoveNestedXmlAndUndoBeforeAck", f =>
+        {
+            const string nested = """
+                <a:DataGridTextColumn xmlns:a="https://github.com/avaloniaui" Binding='{Binding Name}'>
+                    <a:DataGridColumn.Header><!-- inside --><a:TextBlock Text="{DynamicResource Title}"/></a:DataGridColumn.Header>
+                </a:DataGridTextColumn>
+                """;
+            const string template = "<DataGridTemplateColumn><DataGridTemplateColumn.CellTemplate><DataTemplate>" +
+                "<TextBlock Text='{CompiledBinding Status}'/></DataTemplate></DataGridTemplateColumn.CellTemplate></DataGridTemplateColumn>";
+            var original = MoveDocument(nested, flagColumn, template).Replace("Window", "UserControl");
+            var moved = MoveDocument(flagColumn, nested, template).Replace("Window", "UserControl");
+            Load(f, original);
+            var editor = OpenColumns(f);
+            RequireCapability(!MoveButton(editor, 1, up: false).IsEnabled, "Template was not a fixed boundary.");
+            Click(MoveButton(editor, 1, up: true));
+            ClickAction(editor, "Применить");
+            var vm = f.Vm;
+            RequireCapability(Text4C(vm) == moved, "Move changed local namespace, nested XML, template or comments.");
+            var sentSnapshot = vm.ActiveSession.CurrentSnapshot;
+            GridEditorUndo(vm);
+            vm.MarkAxamlRoundTripSaved(path, moved, sentSnapshot);
+            RequireCapability(Text4C(vm) == original && vm.HasUnsavedChanges, "An older ACK overwrote the pending Undo.");
+            vm.MarkAxamlRoundTripSaved(path, original);
+            GridEditorUndo(vm, redo: true);
+            RequireCapability(Text4C(vm) == moved, "Redo after the ACK changed the nested column.");
+        });
+        Check("MoveNoScalars", f =>
+        {
+            const string text = "<DataGridTextColumn/>";
+            const string check = "<DataGridCheckBoxColumn/>";
+            var initial = MoveDocument(text, check, "");
+            var moved = MoveDocument(check, text, "");
+            Load(f, initial);
+            var editor = OpenColumns(f);
+            Click(MoveButton(editor, 1, up: true));
+            ClickAction(editor, "Применить");
+            RequireCapability(Text4C(f.Vm) == moved, "A move required an existing attribute.");
+            f.Vm.MarkAxamlRoundTripSaved(path, moved);
+            GridEditorUndo(f.Vm);
+            RequireCapability(Text4C(f.Vm) == initial, "Undo ignored an empty initial catalog.");
+        });
+
+        Check("MoveBoundariesAndCancel", f =>
+        {
+            Load(f, originalOrder);
+            var editor = OpenColumns(f);
+            RequireCapability(!MoveButton(editor, 0, up: true).IsEffectivelyEnabled &&
+                !MoveButton(editor, 2, up: false).IsEffectivelyEnabled, "An end column can leave its collection.");
+            Click(MoveButton(editor, 1, up: true));
+            editor.UpdateLayout();
+            var top = Field(editor, 1, "Header").TranslatePoint(default, editor);
+            var next = Field(editor, 0, "Header").TranslatePoint(default, editor);
+            RequireCapability(top?.Y < next?.Y, "Column groups did not change positions in the actual editor.");
+            RequireCapability(!MoveButton(editor, 1, up: true).IsEffectivelyEnabled &&
+                MoveButton(editor, 0, up: true).IsEffectivelyEnabled && Text4C(f.Vm) == originalOrder,
+                "The draft did not update its boundaries or wrote through before Apply.");
+            ClickAction(editor, "Отмена");
+            RequireCapability(Text4C(f.Vm) == originalOrder, "Cancel committed the draft order.");
+        });
+        Check("MoveOpaqueBarriers", f =>
+        {
+            foreach (var barrier in new[] { "<DataGridTemplateColumn/>", "<custom:DataGridTextColumn/>", "<DataGridTextColumn DisplayIndex='1'/>" })
+            {
+                var blocked = MoveDocument(nameColumn, barrier, flagColumn);
+                Load(f, blocked);
+                var editor = OpenColumns(f);
+                RequireCapability(Field(editor, 0, "Header").Text == "Item" &&
+                    !MoveButton(editor, 0, up: false).IsEnabled && !MoveButton(editor, 2, up: true).IsEnabled,
+                    "A move could cross " + barrier);
+                ClickAction(editor, "Отмена");
+                RequireCapability(Text4C(f.Vm) == blocked, "Inspecting unsupported moves changed the source.");
+            }
+        });
+        Check("MoveDuplicateHeadersAndEditAfterAck", f =>
+        {
+            Load(f, originalOrder);
+            var vm = f.Vm;
+            var ownerId = vm.SelectedControl!.Id;
+            var editor = OpenColumns(f);
+            Click(MoveButton(editor, 0, up: false));
+            Click(MoveButton(editor, 0, up: false));
+            RequireCapability(!MoveButton(editor, 0, up: false).IsEffectivelyEnabled, "The moved column did not reach the end.");
+            ClickAction(editor, "Применить");
+            RequireCapability(!editor.IsVisible && Text4C(vm) == movedOrder && vm.CreateActiveAxamlPatch(originalOrder).Edits.Count == 3,
+                "Moving three slots changed XML between columns or lost a binding.");
+            vm.MarkAxamlRoundTripSaved(path, movedOrder);
+            var native = (DataGrid)AxamlPhase4Projection.Create(vm.ActiveAxamlSourceDocument!.SourceMap.ByControlId[ownerId],
+                vm.SelectedControl!, isDesignMode: true)!;
+            RequireCapability(vm.SelectedControl?.Id == ownerId && native.Columns.Count == 3 &&
+                native.Columns[0] is DataGridCheckBoxColumn && native.Columns[1] is DataGridTextColumn { Width.Value: 70 } &&
+                native.Columns[2] is DataGridTextColumn { Width.Value: 110 }, "Native column order or selection diverged after ACK.");
+            editor = OpenColumns(f);
+            RequireCapability(Field(editor, 0, "Binding").Text == "{Binding Name}" && Field(editor, 2, "Binding").Text == "{Binding Code}",
+                "The editor rebound stable IDs to physical indexes after ACK.");
+            Field(editor, 0, "Width").Text = "130";
+            ClickAction(editor, "Применить");
+            var edited = movedOrder.Replace("Width='110'", "Width='130'");
+            RequireCapability(Text4C(vm) == edited, "Editing a moved column changed a same-header sibling.");
+            vm.MarkAxamlRoundTripSaved(path, edited);
+            GridEditorUndo(vm);
+            RequireCapability(Text4C(vm) == movedOrder, "Undo of the width changed the order.");
+            GridEditorUndo(vm);
+            RequireCapability(Text4C(vm) == originalOrder, "One Undo did not restore both moves and exact CRLF source.");
+            vm.MarkAxamlRoundTripSaved(path, originalOrder);
+            GridEditorUndo(vm, redo: true);
+            RequireCapability(Text4C(vm) == movedOrder, "Redo after ACK did not restore both moves.");
+            GridEditorUndo(vm, redo: true);
+            RequireCapability(Text4C(vm) == edited, "Redo targeted the wrong physical slot.");
+        });
+        Check("MoveAndLiteralAreAtomic", f =>
+        {
+            Load(f, originalOrder);
+            var editor = OpenColumns(f);
+            Field(editor, 1, "Width").Text = "-2";
+            Click(MoveButton(editor, 1, up: true));
+            ClickAction(editor, "Применить");
+            RequireCapability(editor.IsVisible && Text4C(f.Vm) == originalOrder, "An invalid field partially committed the move.");
+            Field(editor, 1, "Width").Text = "2*";
+            ClickAction(editor, "Применить");
+            var changed = MoveDocument(flagColumn.Replace("Enabled}\"", "Enabled}\" Width=\"2*\""), nameColumn, codeColumn);
+            RequireCapability(!editor.IsVisible && Text4C(f.Vm) == changed && f.Vm.CreateActiveAxamlPatch(originalOrder).Edits.Count == 2,
+                "Moving and inserting a field produced overlapping patches or changed the wrong column.");
+            f.Vm.MarkAxamlRoundTripSaved(path, changed);
+            GridEditorUndo(f.Vm);
+            RequireCapability(Text4C(f.Vm) == originalOrder, "One Undo did not restore the order and remove the inserted attribute.");
+        });
+
         try
         {
             const string ipc = """
@@ -217,11 +471,7 @@ internal static partial class Program
                 AssertAxamlIpcEdits(vm, ipc, new[] { ("Customers", "Width", "3*"), ("Customers", "Header", "Номер") },
                     (window, name, key, value) =>
                     {
-                        vm.SelectSingleControl(vm.Controls.Single(c => c.Name == name));
-                        ExpandColumns(vm);
-                        Avalonia.Threading.Dispatcher.UIThread.RunJobs();
-                        window.UpdateLayout();
-                        var editor = ClickColumns(window);
+                        var editor = OpenVsColumns(window, vm, name);
                         Field(editor, 1, key).Text = value;
                         ClickAction(editor, "Применить");
                         RequireCapability(!editor.IsVisible, "VsHost rejected a column edit.");
@@ -233,8 +483,38 @@ internal static partial class Program
         }
         catch (Exception ex) { Console.WriteLine("FAIL Phase8C_VsHostColumnsIpc: " + ex); failed++; }
 
-        Console.WriteLine($"Phase 8C.1 checks: {passed}/{passed + failed}");
+        try
+        {
+            var vm = GridFirstVm();
+            try
+            {
+                AssertAxamlIpcEdits(vm, originalOrder, new[] { ("Customers", "MoveDown", "0"), ("Customers", "MoveDown", "0") },
+                    (window, name, direction, id) =>
+                    {
+                        var editor = OpenVsColumns(window, vm, name);
+                        Click(MoveButton(editor, int.Parse(id), up: direction == "MoveUp"));
+                        ClickAction(editor, "Применить");
+                        RequireCapability(!editor.IsVisible, "VsHost rejected a column move.");
+                    }, movedOrder, expectedEditCount: 2);
+            }
+            finally { Dispose5AProfileVm(vm); }
+            Console.WriteLine("PASS Phase8C_VsHostMoveIpc");
+            passed++;
+        }
+        catch (Exception ex) { Console.WriteLine("FAIL Phase8C_VsHostMoveIpc: " + ex); failed++; }
+
+        Console.WriteLine($"Phase 8C.2 checks: {passed}/{passed + failed}");
         return failed == 0 ? 0 : 1;
+
+        static string MoveDocument(string a, string b, string c) => $"""
+            <Window xmlns="https://github.com/avaloniaui" xmlns:custom="urn:fixture">
+              <DataGrid Name="Customers" AutoGenerateColumns="False"><DataGrid.Columns>
+                {a}  <!-- KEEP -->
+                  {b}
+                {c}
+              </DataGrid.Columns></DataGrid>
+            </Window>
+            """.ReplaceLineEndings("\r\n");
 
         static void Load(PointerFixture f, string text)
         {
@@ -316,14 +596,24 @@ internal static partial class Program
             return ClickColumns(f.Window);
         }
 
+        static DataGridColumnEditorWindow OpenVsColumns(MainWindow window, MainWindowViewModel vm, string name)
+        {
+            vm.SelectSingleControl(vm.Controls.Single(c => c.Name == name));
+            ExpandColumns(vm);
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+            return ClickColumns(window);
+        }
+
         static DataGridColumnEditorWindow ClickColumns(MainWindow window)
         {
             var inspector = window.GetVisualDescendants().OfType<DesignerPropertyInspector>().Single();
             var action = inspector.GetVisualDescendants().OfType<Button>().Single(b => b.Classes.Contains("property-action")
                 && b.DataContext is PropertyGridRowViewModel { Key: "DataGrid.Columns" } row
                 && Equals(b.Content, row.ActionText) && b.IsEffectivelyVisible);
+            var previous = window.OwnedWindows.OfType<DataGridColumnEditorWindow>().ToHashSet();
             Click(action);
-            var editor = window.OwnedWindows.OfType<DataGridColumnEditorWindow>().Single(w => w.IsVisible);
+            var editor = window.OwnedWindows.OfType<DataGridColumnEditorWindow>().Single(w => w.IsVisible && !previous.Contains(w));
             editor.UpdateLayout();
             return editor;
         }
@@ -331,6 +621,10 @@ internal static partial class Program
         static TextBox Field(DataGridColumnEditorWindow editor, int index, string property) =>
             editor.GetVisualDescendants().OfType<TextBox>().Single(b =>
                 AutomationProperties.GetAutomationId(b) == $"column/Customers/{index}/{property}");
+
+        static Button MoveButton(DataGridColumnEditorWindow editor, int index, bool up) =>
+            editor.GetVisualDescendants().OfType<Button>().Single(b =>
+                AutomationProperties.GetAutomationId(b) == $"column/Customers/{index}/" + (up ? "MoveUp" : "MoveDown"));
 
         static void ClickAction(DataGridColumnEditorWindow editor, string caption) =>
             Click(editor.GetVisualDescendants().OfType<Button>().Single(b => Equals(b.Content, caption)));

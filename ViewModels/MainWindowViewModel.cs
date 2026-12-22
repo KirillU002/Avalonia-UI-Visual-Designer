@@ -9611,11 +9611,15 @@ public partial class MainWindowViewModel : ObservableObject
             throw new InvalidOperationException("Активный документ не был открыт через AXAML Import.");
 
         PersistActiveFormDocumentState(refreshProjectViews: false);
-        return _axamlPatchWriter.CreatePatch(
-            _axamlBufferSource??_activeAxamlRoundTripDocument,
-            CreateDocumentFileModel(),
-            currentSourceText, CreateAxamlDescriptorFragment);
+        return CreateAxamlSnapshotPatch(CreateDocumentFileModel(), currentSourceText);
     }
+
+    // Both Save and VS Apply compare against the last acknowledged buffer.
+    // The active projection can already contain unsaved structural edits.
+    internal AxamlPatchResult CreateAxamlSnapshotPatch(DesignerDocumentFileModel document, string? currentSourceText) =>
+        _axamlPatchWriter.CreatePatch(_axamlBufferSource ?? _activeAxamlRoundTripDocument
+            ?? throw new InvalidOperationException("Нет исходного документа AXAML."),
+            document, currentSourceText, CreateAxamlDescriptorFragment);
 
     public void MarkAxamlRoundTripSaved(string path, string patchedText, string? acknowledgedSnapshot = null)
     {

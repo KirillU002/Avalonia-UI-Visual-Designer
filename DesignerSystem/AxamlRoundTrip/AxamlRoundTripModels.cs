@@ -163,8 +163,9 @@ public sealed class AxamlRoundTripDocument
     public string SourcePath { get; private set; }
     private AxamlStyleValues? _styleCatalog;
     public AxamlTypeRecognition Recognition { get; internal set; } = new();
-    private Dictionary<AxamlElementSyntax, string>? _renamedColumnOwners;
-    public AxamlStyleValues StyleCatalog => _styleCatalog ??= AxamlStyleValues.Read(Syntax, _renamedColumnOwners);
+    private Dictionary<AxamlElementSyntax, AxamlColumnOrigins>? _columnOrigins;
+    internal bool HasColumnOrigins => _columnOrigins != null;
+    public AxamlStyleValues StyleCatalog => _styleCatalog ??= AxamlStyleValues.Read(Syntax, _columnOrigins);
     public AxamlSyntaxDocument Syntax { get; private set; }
     public AxamlSourceMap SourceMap { get; private set; }
     public AxamlCapabilityReport CapabilityReport { get; private set; }
@@ -181,15 +182,16 @@ public sealed class AxamlRoundTripDocument
 
     internal void RebaseColumnAttributes(AxamlRoundTripDocument baseline, DesignerDocumentFileModel model)
     {
-        // History uses the original column/<name>/... keys. Carry them by source
-        // identity even if a Name edit was queued while VS acknowledged the batch.
+        // History keys refer to the original owner and ordinal. Use the order of
+        // this exact snapshot, even when VS acknowledges an older permutation.
         foreach (var current in SourceMap.Controls)
         {
-            if (current.Element.LocalName != "DataGrid" || !baseline.SourceMap.TryGet(current.ControlId, out var previous)) continue;
-            var original = baseline._renamedColumnOwners?.GetValueOrDefault(previous.Element)
-                ?? AxamlStyleValues.DataGridName(previous.Element);
-            if (original is null || original == AxamlStyleValues.DataGridName(current.Element)) continue;
-            (_renamedColumnOwners ??= new()).Add(current.Element, original);
+            if (current.Element.LocalName != "DataGrid" || !baseline.SourceMap.TryGet(current.ControlId, out var previous) ||
+                !baseline.StyleCatalog.ColumnOrders.TryGetValue(previous.Element, out var columns)) continue;
+            var original = columns.Origins.Owner;
+            var order = model.StyleSourceValues?.GetValueOrDefault(AxamlColumnOrder.HistoryKey(current.ControlId));
+            if (order is null && original == AxamlStyleValues.DataGridName(current.Element)) continue;
+            (_columnOrigins ??= new()).Add(current.Element, new(original, columns.ReadOrder(order)));
             _styleCatalog = null;
         }
 

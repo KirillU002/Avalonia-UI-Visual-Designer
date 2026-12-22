@@ -73,28 +73,49 @@ public partial class MainWindowViewModel
             :CreateReadOnlyRow(PropertyGridCategoryData,"Items","Items","Source collection",reason);
     }
 
-    internal IReadOnlyList<StyleSourceValue> SourceDataGridColumnFields(DesignControlModel grid)
+    internal AxamlColumnOrder? SourceDataGridColumnOrder(DesignControlModel grid)
     {
         if (!IsSourceDataGrid(grid) || _activeAxamlRoundTripDocument is not { } source ||
             !source.SourceMap.TryGet(grid.Id, out var reference) ||
             AxamlStyleValues.DataGridName(reference.Element) != grid.Name || !source.CapabilityReport.CanSafelyPatch)
-            return Array.Empty<StyleSourceValue>();
-        var catalog = source.StyleCatalog;
+            return null;
+        return source.StyleCatalog.ColumnOrders.GetValueOrDefault(reference.Element);
+    }
+
+    internal IReadOnlyList<StyleSourceValue> SourceDataGridColumnFields(DesignControlModel grid)
+    {
+        if (SourceDataGridColumnOrder(grid) == null) return Array.Empty<StyleSourceValue>();
+        var catalog = _activeAxamlRoundTripDocument!.StyleCatalog;
         return catalog.Fields.Concat(catalog.MissingColumnAttributes.Values)
             .Where(f => f.DataGridOwner == grid.Name).OrderBy(f => f.Span.Start).ToArray();
     }
 
     internal void SaveSourceDataGridColumns(string documentId, DesignControlModel grid, IReadOnlyList<(StyleSourceValue Field, string Value)> changes)
+        => SaveSourceDataGridColumnDraft(documentId, grid, SourceDataGridColumnOrder(grid), null, changes);
+
+    internal void SaveSourceDataGridColumnDraft(string documentId, DesignControlModel grid, AxamlColumnOrder? original,
+        IReadOnlyList<int>? order, IReadOnlyList<(StyleSourceValue Field, string Value)> changes)
     {
-        // A column index can be reused by a different column after reimport.
+        // Validate the captured syntax revision even for a move without scalar edits.
         var current = SourceDataGridColumnFields(grid).ToHashSet(ReferenceEqualityComparer.Instance);
-        if (ActiveDocumentId != documentId || IsBusy || !Controls.Contains(grid) || !IsSourceDataGrid(grid)
+        if (ActiveDocumentId != documentId || IsBusy || !Controls.Contains(grid) || original == null
+            || !ReferenceEquals(original, SourceDataGridColumnOrder(grid))
             || changes.Any(change => !current.Contains(change.Field)))
             throw new InvalidOperationException("Исходный DataGrid изменился. Откройте редактор колонок заново.");
-        if (changes.Count == 0) return;
+        var moved = order != null && !original.Origins.Ids.SequenceEqual(order);
+        if (!moved && changes.Count == 0) return;
         var candidate = CreateDocumentFileModel();
         candidate.StyleSourceValues = new(candidate.StyleSourceValues ?? new());
         foreach (var (field, value) in changes) candidate.StyleSourceValues[field.Id] = value;
+        if (moved)
+        {
+            AxamlColumnOrder.WriteOrder(candidate.StyleSourceValues, grid.Id, order!);
+            // Compare against the open projection, not the last ACK. A preceding
+            // unsent edit may already have made the two columns byte-identical.
+            if (AxamlStyleValues.Edits(_activeAxamlRoundTripDocument!, candidate).Count == 0)
+                throw new InvalidOperationException("Колонки совпадают в AXAML. Измените свойства, чтобы различать их.");
+        }
+        if (candidate.StyleSourceValues.Count == 0) candidate.StyleSourceValues = null;
         if (!CommitAxamlStructure(candidate, grid.Id)) throw new InvalidOperationException(StatusText);
     }
 }

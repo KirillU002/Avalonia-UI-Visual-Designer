@@ -41,7 +41,7 @@ public sealed partial class AxamlStyleValues
 
     public static AxamlStyleValues Read(AxamlSyntaxDocument syntax) => Read(syntax, null);
 
-    internal static AxamlStyleValues Read(AxamlSyntaxDocument syntax, IReadOnlyDictionary<AxamlElementSyntax, string>? columnOwners)
+    internal static AxamlStyleValues Read(AxamlSyntaxDocument syntax, IReadOnlyDictionary<AxamlElementSyntax, AxamlColumnOrigins>? columnOwners)
     {
         var result = new AxamlStyleValues();
         var root = syntax.Root;
@@ -212,7 +212,7 @@ public sealed partial class AxamlStyleValues
     {
         var edits = new List<AxamlTextEdit>();
         var values = document.StyleSourceValues;
-        if (values is null && source.GeneratedColumnAttributes.Count == 0) return edits;
+        if (values is null && source.GeneratedColumnAttributes.Count == 0 && !source.HasColumnOrigins) return edits;
         values ??= new();
         var catalog = source.StyleCatalog;
         foreach (var field in catalog.Fields)
@@ -255,7 +255,9 @@ public sealed partial class AxamlStyleValues
             edits.Add(new(field.Span.Start,field.Span.Length,escaped));
         }
         catalog.AppendColumnInsertions(values, edits);
-        if (values.Keys.Except(catalog.Fields.Select(f => f.Id)).Any(id => !catalog.MissingColumnAttributes.ContainsKey(id) && !IsArchivedColumnField(id, source)) ||
+        var unknown = values.Keys.Except(catalog.Fields.Select(f => f.Id)).ToHashSet(StringComparer.Ordinal);
+        catalog.ApplyColumnOrders(source, values, edits, unknown);
+        if (unknown.Any(id => !catalog.MissingColumnAttributes.ContainsKey(id) && !IsArchivedColumnField(id, source)) ||
             catalog.Fields.Select(f=>f.Id).Distinct().Count()!=catalog.Fields.Count)
             throw new InvalidOperationException("Неоднозначное соответствие исходному стилю или ресурсу.");
         return edits;

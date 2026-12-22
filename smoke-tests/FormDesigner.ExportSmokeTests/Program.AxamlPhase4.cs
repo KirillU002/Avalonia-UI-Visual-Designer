@@ -336,7 +336,7 @@ internal static partial class Program
     }
 
     private static void AssertAxamlIpcEdits(MainWindowViewModel vm, string sourceText, (string Name, string Key, string Value)[] edits,
-        Action<VsHostWindow, string, string, string> editValue, string? expectedSource)
+        Action<VsHostWindow, string, string, string> editValue, string? expectedSource, int expectedEditCount = 1)
     {
         var window = new VsHostWindow(new TestDesignerHostServices()) { DataContext = vm }; window.Show();
         var pipe = $"{DesignerHostProtocol.PipePrefix}.phase4.{Guid.NewGuid():N}";
@@ -358,7 +358,7 @@ internal static partial class Program
                 var envelope = (await connection.ReceiveAsync(cancel.Token))!; await apply;
                 RequireCapability(envelope.MessageType == DesignerHostMessageTypes.ApplyDesignerPatch, "Phase 4 Apply did not send a patch.");
                 var payload = connection.GetPayload<ApplyDesignerPatchPayload>(envelope)!;
-                RequireCapability(payload.Edits.Count == 1 && payload.ExpectedVersion == version && payload.ExpectedChecksum == DesignerHostProtocol.ComputeChecksum(source), "Phase 4 patch is not minimal or lost base version/checksum.");
+                RequireCapability(payload.Edits.Count == expectedEditCount && payload.ExpectedVersion == version && payload.ExpectedChecksum == DesignerHostProtocol.ComputeChecksum(source), "Phase 4 patch is not minimal or lost base version/checksum.");
                 foreach (var textEdit in AvaloniaDesigner.VSIX.VsTextPatch.Validate(source, payload.Edits))
                     source = source.Remove(textEdit.Start, textEdit.Length).Insert(textEdit.Start, textEdit.NewText);
                 await connection.SendAsync(DesignerHostMessageTypes.PatchApplied, envelope.RequestId, "phase4", new PatchAppliedPayload { Text = source, Version = ++version, Checksum = DesignerHostProtocol.ComputeChecksum(source) }, cancel.Token);

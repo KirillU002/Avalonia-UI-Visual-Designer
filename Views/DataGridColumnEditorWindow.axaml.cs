@@ -1,3 +1,5 @@
+using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -42,31 +44,57 @@ public partial class DataGridColumnEditorWindow : Window
     {
         Title = dataGrid.Name + " · Колонки AXAML";
         var document = owner.ActiveDocumentId;
+        var columns = owner.SourceDataGridColumnOrder(dataGrid);
+        var order = columns?.Origins.Ids.ToList() ?? new List<int>();
+        var groups = new Dictionary<int, (TextBlock Heading, string Type, Button Up, Button Down)>();
         var edits = new List<(StyleSourceValue Field, TextBox Input)>();
-        var list = new StackPanel { Spacing = 6 };
-        foreach (var field in fields)
+        var list = new StackPanel { Spacing = 16 };
+        var fieldsByColumn = fields.ToLookup(f => f.Id[..(f.Id.LastIndexOf('/') + 1)]);
+        for (var index = 0; index < order.Count; index++)
         {
-            var input = new TextBox { Text = field.Value };
-            Avalonia.Automation.AutomationProperties.SetAutomationId(input, field.Id);
-            if (field.ColumnAttributeSpan is null)
-                input.Watermark = field.Property switch
-                {
-                    "Width" => "Не задано · Auto, 120, 2*, SizeToCells или SizeToHeader",
-                    "IsReadOnly" or "IsVisible" => "Не задано · True или False",
-                    _ => "Не задано · текст заголовка"
-                };
-            edits.Add((field, input));
-            list.Children.Add(new TextBlock { Text = field.Label });
-            list.Children.Add(input);
+            var id = order[index];
+            var prefix = $"column/{columns!.Origins.Owner}/{id}/";
+            var heading = new TextBlock { VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center, FontWeight = Avalonia.Media.FontWeight.SemiBold };
+            var up = new Button { Content = "↑ Вверх" };
+            var down = new Button { Content = "↓ Вниз" };
+            AutomationProperties.SetAutomationId(up, prefix + "MoveUp");
+            AutomationProperties.SetAutomationId(down, prefix + "MoveDown");
+            up.Click += (_, _) => Move(id, -1);
+            down.Click += (_, _) => Move(id, 1);
+            groups.Add(id, (heading, columns.Elements[index].Name, up, down));
+            var arrows = new StackPanel { Spacing = 6, Orientation = Avalonia.Layout.Orientation.Horizontal, Children = { up, down } };
+            DockPanel.SetDock(arrows, Dock.Right);
+            var block = new StackPanel { Spacing = 5, Children = { new DockPanel { Children = { arrows, heading } } } };
+            foreach (var field in fieldsByColumn[prefix])
+            {
+                var input = new TextBox { Text = field.Value };
+                AutomationProperties.SetAutomationId(input, field.Id);
+                AutomationProperties.SetName(input, field.Property);
+                if (field.ColumnAttributeSpan is null)
+                    input.Watermark = field.Property switch
+                    {
+                        "Width" => "Не задано · Auto, 120, 2*, SizeToCells или SizeToHeader",
+                        "IsReadOnly" or "IsVisible" => "Не задано · True или False",
+                        _ => "Не задано · текст заголовка"
+                    };
+                edits.Add((field, input));
+                var label = new TextBlock { Text = field.Property, Width = 165, VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center };
+                DockPanel.SetDock(label, Dock.Left);
+                block.Children.Add(new DockPanel { Children = { label, input } });
+            }
+            list.Children.Add(block);
         }
-        var apply = new Button { Content = "Применить", IsEnabled = fields.Count > 0 };
+        RefreshOrder();
+        var canMove = groups.Values.Any(g => g.Up.IsEnabled || g.Down.IsEnabled);
+        var apply = new Button { Content = "Применить", IsEnabled = fields.Count > 0 || canMove };
         var cancel = new Button { Content = "Отмена" };
         var actions = new StackPanel { Orientation = Avalonia.Layout.Orientation.Horizontal, Spacing = 8, Children = { apply, cancel } };
         var error = new TextBlock { TextWrapping = Avalonia.Media.TextWrapping.Wrap };
         var help = new TextBlock
         {
-            Text = fields.Count == 0 ? "У исходных колонок нет однозначных редактируемых значений."
-                : "Пустые поля с подсказкой «Не задано» не добавляются в AXAML. Порядок, типы и сложные шаблоны редактируются в AXAML.",
+            Text = columns?.HasDisplayIndex == true ? "Порядок задан через DisplayIndex. Измените его в AXAML."
+                : !apply.IsEnabled ? "У исходных колонок нет однозначных редактируемых значений."
+                : "Можно менять местами соседние текстовые колонки и флажки. Шаблоны и неизвестные колонки остаются на месте. Пустые поля «Не задано» не добавляются в AXAML.",
             TextWrapping = Avalonia.Media.TextWrapping.Wrap
         };
         var footer = new StackPanel { Spacing = 6, Children = { help, error, actions } };
@@ -79,11 +107,37 @@ public partial class DataGridColumnEditorWindow : Window
             {
                 var changes = edits.Where(e => e.Field.Value != (e.Input.Text ?? ""))
                     .Select(e => (e.Field, e.Input.Text ?? "")).ToArray();
-                owner.SaveSourceDataGridColumns(document, dataGrid, changes);
+                if (columns != null && order.SequenceEqual(columns.Origins.Ids))
+                    owner.SaveSourceDataGridColumns(document, dataGrid, changes);
+                else
+                    owner.SaveSourceDataGridColumnDraft(document, dataGrid, columns, order, changes);
                 Close();
             }
             catch (InvalidOperationException failure) { error.Text = failure.Message; }
         };
+
+        void Move(int id, int step)
+        {
+            var from = order.IndexOf(id);
+            var to = from + step;
+            if (columns?.CanMove(from, to) != true) return;
+            (order[from], order[to]) = (order[to], order[from]);
+            list.Children.Move(from, to);
+            RefreshOrder();
+            list.UpdateLayout();
+            groups[id].Heading.BringIntoView();
+        }
+
+        void RefreshOrder()
+        {
+            for (var i = 0; i < order.Count; i++)
+            {
+                var group = groups[order[i]];
+                group.Heading.Text = $"{i + 1}. {group.Type}";
+                group.Up.IsEnabled = columns!.CanMove(i, i - 1);
+                group.Down.IsEnabled = columns.CanMove(i, i + 1);
+            }
+        }
     }
 
     private void CloseButton_Click(object? sender, RoutedEventArgs e)
