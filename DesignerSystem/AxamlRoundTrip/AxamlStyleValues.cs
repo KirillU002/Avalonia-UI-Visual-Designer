@@ -7,7 +7,11 @@ using System.Linq;
 namespace FormDesigner.DesignerSystem.AxamlRoundTrip;
 
 public sealed record StyleSourceValue(string Id, string Label, string Value, AxamlTextSpan Span, char Quote,
-    FormResource? Resource, string? Target, string? Property, string? TemplateOwner = null, string? DataGridOwner = null);
+    FormResource? Resource, string? Target, string? Property, string? TemplateOwner = null, string? DataGridOwner = null)
+{
+    // An existing Header="" also has an empty value span.
+    internal AxamlTextSpan? ColumnAttributeSpan { get; init; }
+}
 
 // Only direct Window declarations participate. Paths are local to the fixed Styles/Resources
 // slot, independent of offsets and of insertions/reorders in the visual tree.
@@ -35,12 +39,19 @@ public sealed partial class AxamlStyleValues
         return !raw.AsSpan().ContainsAny('\r','\n','\t') && Encode(value,quote) == raw;
     }
 
-    public static AxamlStyleValues Read(AxamlSyntaxDocument syntax)
+    public static AxamlStyleValues Read(AxamlSyntaxDocument syntax) => Read(syntax, null);
+
+    internal static AxamlStyleValues Read(AxamlSyntaxDocument syntax, IReadOnlyDictionary<AxamlElementSyntax, string>? columnOwners)
     {
         var result = new AxamlStyleValues();
         var root = syntax.Root;
         var application = Is(root, "Application");
-        if (!application && !Is(root,"Window")) return result;
+        if (!application && !Is(root,"Window"))
+        {
+            if (root.LocalName is "UserControl" or "Window" && AxamlControlMetadata.IsFrameworkNamespace(root))
+                result.ReadDataGridColumnValues(syntax, columnOwners);
+            return result;
+        }
         var resourcesSlot = application ? "Application.Resources" : "Window.Resources";
         foreach (var group in root.Children.Where(n => Is(n,resourcesSlot) || Is(n,"Window.Styles")).GroupBy(n => n.LocalName))
         {
@@ -85,7 +96,7 @@ public sealed partial class AxamlStyleValues
         if (!application)
         {
             result.ReadItemTemplateValues(syntax);
-            result.ReadDataGridColumnValues(syntax);
+            result.ReadDataGridColumnValues(syntax, columnOwners);
         }
         var ambiguous = result.Fields.GroupBy(f => f.Id).Where(g => g.Count() > 1).Select(g => g.Key).ToHashSet();
         result.Fields.RemoveAll(f => ambiguous.Contains(f.Id));
@@ -201,11 +212,22 @@ public sealed partial class AxamlStyleValues
     {
         var edits = new List<AxamlTextEdit>();
         var values = document.StyleSourceValues;
-        if (values is null) return edits;
+        if (values is null && source.GeneratedColumnAttributes.Count == 0) return edits;
+        values ??= new();
         var catalog = source.StyleCatalog;
         foreach (var field in catalog.Fields)
         {
-            if (!values.TryGetValue(field.Id,out var value) || value == field.Value) continue;
+            if (!values.TryGetValue(field.Id,out var value))
+            {
+                if (source.GeneratedColumnAttributes.Contains(field.Id))
+                {
+                    if (field.ColumnAttributeSpan is not { } span || span.Start < 1 || source.OriginalText[span.Start - 1] != ' ')
+                        throw new InvalidOperationException("Не удалось восстановить исходную запись колонки DataGrid.");
+                    edits.Add(new(span.Start - 1, span.Length + 1, ""));
+                }
+                continue;
+            }
+            if (value == field.Value) continue;
             if (field.Resource is {} r)
             {
                 var updated = r with { Value = value };
@@ -219,8 +241,7 @@ public sealed partial class AxamlStyleValues
             }
             else if (field.DataGridOwner != null)
             {
-                if (!TryReadDataGridColumnValue(field.Property!, value, out _))
-                    throw new InvalidOperationException("Недопустимый литерал свойства колонки DataGrid.");
+                ValidateColumnLiteral(field, value);
             }
             else if (field.TemplateOwner != null)
             {
@@ -233,7 +254,8 @@ public sealed partial class AxamlStyleValues
                 throw new InvalidOperationException("Изменение невозможно точно восстановить после Undo.");
             edits.Add(new(field.Span.Start,field.Span.Length,escaped));
         }
-        if (values.Keys.Except(catalog.Fields.Select(f => f.Id)).Any(id => !IsArchivedColumnField(id, source)) ||
+        catalog.AppendColumnInsertions(values, edits);
+        if (values.Keys.Except(catalog.Fields.Select(f => f.Id)).Any(id => !catalog.MissingColumnAttributes.ContainsKey(id) && !IsArchivedColumnField(id, source)) ||
             catalog.Fields.Select(f=>f.Id).Distinct().Count()!=catalog.Fields.Count)
             throw new InvalidOperationException("Неоднозначное соответствие исходному стилю или ресурсу.");
         return edits;

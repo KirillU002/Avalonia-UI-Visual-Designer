@@ -8479,7 +8479,10 @@ public partial class MainWindowViewModel : ObservableObject
         ActiveSession.UpdateDocument(form.Document, form);
         form.Name = string.IsNullOrWhiteSpace(form.Document.FormTitle) ? form.DisplayName : form.Document.FormTitle;
         var freshSnapshot = JsonSerializer.Serialize(form.Document, JsonOptions);
-        _currentSnapshot = freshSnapshot;
+        // Reading an AXAML patch for VS must not restart the typing interval
+        // after an explicit command has closed its Undo transaction.
+        if (!IsAxamlRoundTripDocument || _currentSnapshot != freshSnapshot)
+            _currentSnapshot = freshSnapshot;
         form.CurrentSnapshot = freshSnapshot;
         form.SavedSnapshot = _savedSnapshot;
         form.IsDirty = ActiveSession.IsDirty;
@@ -9645,6 +9648,7 @@ public partial class MainWindowViewModel : ObservableObject
             idsByName["@path:" + AxamlImportStructureReport.PathOf(element)] = reference.ControlId;
         }
         var refreshed = _axamlImportService.Import(patchedText, path, idsByName, recognition: _activeAxamlRoundTripDocument.Recognition);
+        refreshed.RoundTripDocument.RebaseColumnAttributes(_activeAxamlRoundTripDocument, acknowledgedDocument);
         AxamlPatchWriter.RebaseExpressionSnapshots(refreshed.RoundTripDocument,acknowledgedDocument);
         refreshed.RoundTripDocument.SetTextEncoding(_activeAxamlRoundTripDocument.TextEncoding);
         _activeAxamlRoundTripDocument = refreshed.RoundTripDocument;

@@ -332,6 +332,12 @@ internal static partial class Program
     {
         var vm = context.ViewModel;
         editValue ??= (name, key, value) => Phase4Edit(vm, name, key, value);
+        AssertAxamlIpcEdits(vm, sourceText, edits, (_, name, key, value) => editValue(name, key, value), expectedSource);
+    }
+
+    private static void AssertAxamlIpcEdits(MainWindowViewModel vm, string sourceText, (string Name, string Key, string Value)[] edits,
+        Action<VsHostWindow, string, string, string> editValue, string? expectedSource)
+    {
         var window = new VsHostWindow(new TestDesignerHostServices()) { DataContext = vm }; window.Show();
         var pipe = $"{DesignerHostProtocol.PipePrefix}.phase4.{Guid.NewGuid():N}";
         using var bridge = new VsHostBridge(vm, window, pipe); bridge.Start();
@@ -347,7 +353,7 @@ internal static partial class Program
             RequireCapability((await connection.ReceiveAsync(cancel.Token))!.MessageType == DesignerHostMessageTypes.DocumentOpened, "Phase 4 IPC open failed.");
             foreach (var edit in edits)
             {
-                await Dispatcher.UIThread.InvokeAsync(() => editValue(edit.Name, edit.Key, edit.Value));
+                await Dispatcher.UIThread.InvokeAsync(() => editValue(window, edit.Name, edit.Key, edit.Value));
                 var apply = Dispatcher.UIThread.InvokeAsync(bridge.ApplyAsync);
                 var envelope = (await connection.ReceiveAsync(cancel.Token))!; await apply;
                 RequireCapability(envelope.MessageType == DesignerHostMessageTypes.ApplyDesignerPatch, "Phase 4 Apply did not send a patch.");

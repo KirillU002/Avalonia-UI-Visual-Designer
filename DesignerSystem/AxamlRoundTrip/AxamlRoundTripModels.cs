@@ -163,7 +163,8 @@ public sealed class AxamlRoundTripDocument
     public string SourcePath { get; private set; }
     private AxamlStyleValues? _styleCatalog;
     public AxamlTypeRecognition Recognition { get; internal set; } = new();
-    public AxamlStyleValues StyleCatalog => _styleCatalog ??= AxamlStyleValues.Read(Syntax);
+    private Dictionary<AxamlElementSyntax, string>? _renamedColumnOwners;
+    public AxamlStyleValues StyleCatalog => _styleCatalog ??= AxamlStyleValues.Read(Syntax, _renamedColumnOwners);
     public AxamlSyntaxDocument Syntax { get; private set; }
     public AxamlSourceMap SourceMap { get; private set; }
     public AxamlCapabilityReport CapabilityReport { get; private set; }
@@ -174,8 +175,31 @@ public sealed class AxamlRoundTripDocument
     internal Dictionary<string, AxamlArchivedSource> RemovedSources { get; } = new(StringComparer.Ordinal);
     internal Dictionary<string, string> PendingTypes { get; } = new(StringComparer.Ordinal);
     internal Dictionary<string, string> GeneratedNamespaces { get; } = new(StringComparer.Ordinal);
+    internal HashSet<string> GeneratedColumnAttributes { get; } = new(StringComparer.Ordinal);
     internal AxamlInsertionUndo? InsertionUndo { get; set; }
     internal Dictionary<string, AxamlLayoutProjection.GridMeasurement> MeasuredGridTracks { get; } = new(StringComparer.Ordinal);
+
+    internal void RebaseColumnAttributes(AxamlRoundTripDocument baseline, DesignerDocumentFileModel model)
+    {
+        // History uses the original column/<name>/... keys. Carry them by source
+        // identity even if a Name edit was queued while VS acknowledged the batch.
+        foreach (var current in SourceMap.Controls)
+        {
+            if (current.Element.LocalName != "DataGrid" || !baseline.SourceMap.TryGet(current.ControlId, out var previous)) continue;
+            var original = baseline._renamedColumnOwners?.GetValueOrDefault(previous.Element)
+                ?? AxamlStyleValues.DataGridName(previous.Element);
+            if (original is null || original == AxamlStyleValues.DataGridName(current.Element)) continue;
+            (_renamedColumnOwners ??= new()).Add(current.Element, original);
+            _styleCatalog = null;
+        }
+
+        // Only attributes introduced by our patches may disappear on Undo.
+        foreach (var field in StyleCatalog.Fields)
+            if (field.DataGridOwner != null && (baseline.GeneratedColumnAttributes.Contains(field.Id) ||
+                baseline.StyleCatalog.MissingColumnAttributes.ContainsKey(field.Id) &&
+                model.StyleSourceValues?.ContainsKey(field.Id) == true))
+                GeneratedColumnAttributes.Add(field.Id);
+    }
 
     public void SetTextEncoding(Encoding encoding)
     {

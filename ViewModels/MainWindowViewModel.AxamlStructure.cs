@@ -77,6 +77,7 @@ public partial class MainWindowViewModel
         var expected=model.Controls.ToDictionary(c=>c.Id);
         if(imported.Document.Controls.Any(c=>(c.ParentId??"")!=(expected[c.Id].ParentId??"")))throw new InvalidOperationException("Source ParentId не соответствует структурной операции.");
         imported.RoundTripDocument.SetTextEncoding(baseline.TextEncoding);
+        imported.RoundTripDocument.RebaseColumnAttributes(baseline, model);
         foreach (var reference in imported.RoundTripDocument.SourceMap.Controls)
             if (baseline.SourceMap.TryGet(reference.ControlId, out var previous))
                 reference.GridEditOrigins = previous.GridEditOrigins;

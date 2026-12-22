@@ -47,6 +47,14 @@ public partial class DataGridColumnEditorWindow : Window
         foreach (var field in fields)
         {
             var input = new TextBox { Text = field.Value };
+            Avalonia.Automation.AutomationProperties.SetAutomationId(input, field.Id);
+            if (field.ColumnAttributeSpan is null)
+                input.Watermark = field.Property switch
+                {
+                    "Width" => "Не задано · Auto, 120, 2*, SizeToCells или SizeToHeader",
+                    "IsReadOnly" or "IsVisible" => "Не задано · True или False",
+                    _ => "Не задано · текст заголовка"
+                };
             edits.Add((field, input));
             list.Children.Add(new TextBlock { Text = field.Label });
             list.Children.Add(input);
@@ -58,7 +66,7 @@ public partial class DataGridColumnEditorWindow : Window
         var help = new TextBlock
         {
             Text = fields.Count == 0 ? "У исходных колонок нет однозначных редактируемых значений."
-                : "Доступны существующие локальные значения колонок. Порядок, типы и сложные шаблоны редактируются в AXAML.",
+                : "Пустые поля с подсказкой «Не задано» не добавляются в AXAML. Порядок, типы и сложные шаблоны редактируются в AXAML.",
             TextWrapping = Avalonia.Media.TextWrapping.Wrap
         };
         var footer = new StackPanel { Spacing = 6, Children = { help, error, actions } };
@@ -69,7 +77,7 @@ public partial class DataGridColumnEditorWindow : Window
         {
             try
             {
-                var changes = edits.Where(e => e.Field.Value != e.Input.Text)
+                var changes = edits.Where(e => e.Field.Value != (e.Input.Text ?? ""))
                     .Select(e => (e.Field, e.Input.Text ?? "")).ToArray();
                 owner.SaveSourceDataGridColumns(document, dataGrid, changes);
                 Close();

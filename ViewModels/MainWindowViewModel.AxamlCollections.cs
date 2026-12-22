@@ -73,11 +73,23 @@ public partial class MainWindowViewModel
             :CreateReadOnlyRow(PropertyGridCategoryData,"Items","Items","Source collection",reason);
     }
 
+    internal IReadOnlyList<StyleSourceValue> SourceDataGridColumnFields(DesignControlModel grid)
+    {
+        if (!IsSourceDataGrid(grid) || _activeAxamlRoundTripDocument is not { } source ||
+            !source.SourceMap.TryGet(grid.Id, out var reference) ||
+            AxamlStyleValues.DataGridName(reference.Element) != grid.Name || !source.CapabilityReport.CanSafelyPatch)
+            return Array.Empty<StyleSourceValue>();
+        var catalog = source.StyleCatalog;
+        return catalog.Fields.Concat(catalog.MissingColumnAttributes.Values)
+            .Where(f => f.DataGridOwner == grid.Name).OrderBy(f => f.Span.Start).ToArray();
+    }
+
     internal void SaveSourceDataGridColumns(string documentId, DesignControlModel grid, IReadOnlyList<(StyleSourceValue Field, string Value)> changes)
     {
-        if (ActiveDocumentId != documentId || IsBusy || !Controls.Contains(grid) || !IsAxamlRoundTripDocument
-            || AxamlSourceType(grid) != "DataGrid"
-            || changes.Any(change => change.Field.DataGridOwner != grid.Name || !StyleFields.Any(f => ReferenceEquals(f, change.Field))))
+        // A column index can be reused by a different column after reimport.
+        var current = SourceDataGridColumnFields(grid).ToHashSet(ReferenceEqualityComparer.Instance);
+        if (ActiveDocumentId != documentId || IsBusy || !Controls.Contains(grid) || !IsSourceDataGrid(grid)
+            || changes.Any(change => !current.Contains(change.Field)))
             throw new InvalidOperationException("Исходный DataGrid изменился. Откройте редактор колонок заново.");
         if (changes.Count == 0) return;
         var candidate = CreateDocumentFileModel();

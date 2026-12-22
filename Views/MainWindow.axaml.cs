@@ -10367,7 +10367,7 @@ public partial class MainWindow : Window
     {
         if (VM.SelectedControl is { } sourceGrid && VM.IsSourceDataGrid(sourceGrid))
         {
-            new DataGridColumnEditorWindow(VM, sourceGrid, VM.StyleFields.Where(f => f.DataGridOwner == sourceGrid.Name).ToArray()).Show(this);
+            new DataGridColumnEditorWindow(VM, sourceGrid, VM.SourceDataGridColumnFields(sourceGrid)).Show(this);
             return;
         }
         if (VM.SelectedControl is null || !VM.CanEditDataBinding)
