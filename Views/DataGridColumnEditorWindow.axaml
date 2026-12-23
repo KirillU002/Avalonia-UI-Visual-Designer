@@ -189,6 +189,7 @@
             <Button Content="Добавить"
                     Classes="editor-action"
                     Margin="0,0,8,8"
+                    IsEnabled="{Binding CanAddColumn}"
                     Click="AddColumnButton_Click"/>
             <Button Content="Удалить"
                     Classes="editor-danger"
@@ -198,6 +199,7 @@
             <Button Content="Дублировать"
                     Classes="editor-action"
                     Margin="0,0,8,8"
+                    IsVisible="{Binding CanEditSchema}"
                     IsEnabled="{Binding HasSelectedField}"
                     Click="DuplicateColumnButton_Click"/>
             <Button Content="Вверх"
@@ -217,6 +219,7 @@
             <Button Content="Скрыть все"
                     Classes="editor-action"
                     Margin="0,0,8,8"
+                    IsVisible="{Binding CanEditSchema}"
                     Click="HideAllColumnsButton_Click"/>
             <Button Content="Сбросить ширины"
                     Classes="editor-action"
@@ -225,10 +228,18 @@
             <Button Content="Sync schema"
                     Classes="editor-action"
                     Margin="0,0,8,8"
+                    IsVisible="{Binding CanEditSchema}"
+                    Click="CreateColumnsFromBindingSourceButton_Click"/>
+            <Button Content="Добавить недостающие поля"
+                    Classes="editor-action"
+                    Margin="0,0,8,8"
+                    IsVisible="{Binding IsLocalLayout}"
+                    IsEnabled="{Binding CanAddColumn}"
                     Click="CreateColumnsFromBindingSourceButton_Click"/>
             <Button Content="Очистить группировку"
                     Classes="editor-action"
                     Margin="0,0,8,8"
+                    IsVisible="{Binding CanEditSchema}"
                     IsEnabled="{Binding HasGroupedFields}"
                     Click="ClearGroupingButton_Click"/>
           </WrapPanel>
@@ -359,8 +370,10 @@
                                      Text="Путь данных"/>
                           <TextBox Classes="editor-input"
                                    Watermark="Например: Name или Customer.Email"
+                                   IsReadOnly="{Binding #EditorWindow.DataContext.IsLocalLayout}"
                                    Text="{Binding Path, Mode=TwoWay}"/>
-                          <Button Content="Выбрать из схемы…" Click="PickColumnPath_Click"/>
+                          <Button Content="Выбрать из схемы…" IsVisible="{Binding #EditorWindow.DataContext.CanEditSchema}"
+                                  Click="PickColumnPath_Click"/>
                         </StackPanel>
                       </Grid>
 
@@ -390,6 +403,7 @@
                           <TextBlock Classes="field-label"
                                      Text="Пример значения"/>
                           <TextBox Classes="editor-input"
+                                   IsReadOnly="{Binding #EditorWindow.DataContext.IsLocalLayout}"
                                    Text="{Binding SampleValue, Mode=TwoWay}"/>
                         </StackPanel>
 
@@ -456,9 +470,11 @@
                                   IsChecked="{Binding AllowResize, Mode=TwoWay}"/>
                         <CheckBox Content="Разрешить сортировку"
                                   Classes="editor-check"
+                                  IsVisible="{Binding #EditorWindow.DataContext.CanEditSchema}"
                                   IsChecked="{Binding AllowSort, Mode=TwoWay}"/>
                         <CheckBox Content="Разрешить фильтр"
                                   Classes="editor-check"
+                                  IsVisible="{Binding #EditorWindow.DataContext.CanEditSchema}"
                                   IsChecked="{Binding AllowFilter, Mode=TwoWay}"/>
                       </WrapPanel>
                     </StackPanel>
@@ -597,7 +613,7 @@
                     </StackPanel>
                   </Border>
 
-                  <Border Classes="section-card">
+                  <Border Classes="section-card" IsVisible="{Binding #EditorWindow.DataContext.CanEditSchema}">
                     <StackPanel Spacing="12">
                       <StackPanel Spacing="2">
                         <TextBlock Classes="section-title"

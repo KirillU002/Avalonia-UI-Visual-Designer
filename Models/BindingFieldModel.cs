@@ -8,7 +8,7 @@ namespace FormDesigner.Models;
 /// Описание одного поля источника данных.
 /// По этой модели дизайнер строит колонки DataGrid, подсказки и генерацию кода.
 /// </summary>
-public partial class BindingFieldModel : ObservableObject
+public partial class BindingFieldModel : ObservableObject, IGridFieldSchema
 {
     // Assigned only on export-context clones; original PostgreSQL identifiers remain in Path.
     [System.Text.Json.Serialization.JsonIgnore]

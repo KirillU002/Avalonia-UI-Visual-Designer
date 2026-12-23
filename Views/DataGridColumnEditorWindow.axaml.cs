@@ -14,6 +14,7 @@ using System.Collections.ObjectModel;
 using System.Collections.Specialized;
 using System.ComponentModel;
 using System.Linq;
+using System.Text.Json;
 
 namespace FormDesigner.Views;
 
@@ -449,10 +450,16 @@ public partial class DataGridColumnEditorWindow : Window
     private void PickColumnPath_Click(object? sender, RoutedEventArgs e)
     {
         if (sender is Button { DataContext: BindingFieldModel column } && _editor is { } editor)
-            _ = PickColumnPathAsync(column, editor.Schema);
+            _ = PickColumnPathAsync(editor.Schema, field =>
+            {
+                column.Path = field.Path;
+                column.TypeName = field.TypeName;
+                column.IsNullable = field.IsNullable;
+                column.CanWrite = field.CanWrite;
+            });
     }
 
-    private async System.Threading.Tasks.Task PickColumnPathAsync(BindingFieldModel column, IReadOnlyList<BindingFieldModel> schema)
+    private async System.Threading.Tasks.Task PickColumnPathAsync(IEnumerable<BindingFieldModel> schema, Action<BindingFieldModel> select)
     {
         var fields = schema.Where(f => f.CanRead).Select(f => new
         {
@@ -470,10 +477,7 @@ public partial class DataGridColumnEditorWindow : Window
         apply.Click += (_, _) =>
         {
             if (picker.SelectedIndex < 0) return;
-            column.Path = fields[picker.SelectedIndex].Field.Path;
-            column.TypeName = fields[picker.SelectedIndex].Field.TypeName;
-            column.IsNullable = fields[picker.SelectedIndex].Field.IsNullable;
-            column.CanWrite = fields[picker.SelectedIndex].Field.CanWrite;
+            select(fields[picker.SelectedIndex].Field);
             dialog.Close();
         };
         await dialog.ShowDialog(this);
@@ -481,7 +485,10 @@ public partial class DataGridColumnEditorWindow : Window
 
     private void AddColumnButton_Click(object? sender, RoutedEventArgs e)
     {
-        _editor?.AddColumn();
+        if (_editor is { IsLocalLayout: true } editor)
+            _ = PickColumnPathAsync(editor.MissingColumns(), field => editor.AddLocalColumns(new[] { field }));
+        else
+            _editor?.AddColumn();
     }
 
     private void DeleteColumnButton_Click(object? sender, RoutedEventArgs e)
@@ -553,7 +560,12 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
     private readonly Dictionary<BindingFieldModel, DataGridColumnEditorFieldItem> _itemsByField = new();
     private readonly bool _isNewManualBindingSource;
     private readonly string _documentId;
+    private readonly string _gridId;
+    private readonly string _bindingSourceId;
     private readonly string? _originalFields;
+    private readonly string? _originalLayout;
+    private readonly string? _initialDraft;
+    private readonly bool _originalAutoGenerate;
     private bool _isDisposed;
 
     [ObservableProperty]
@@ -571,9 +583,23 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
         _dataGrid = dataGrid;
         _targetBindingSource = bindingSource;
         _documentId = owner.ActiveDocumentId;
-        _originalFields = bindingSource is null ? null : System.Text.Json.JsonSerializer.Serialize(bindingSource.Fields);
+        _gridId = dataGrid.Id;
+        _bindingSourceId = dataGrid.BindingSourceId;
+        _originalAutoGenerate = dataGrid.AutoGenerateColumns;
+        _originalFields = bindingSource is null ? null : JsonSerializer.Serialize(bindingSource.Fields);
         _isNewManualBindingSource = bindingSource is null;
         _bindingSource = bindingSource?.Clone() ?? CreateManualBindingSource(dataGrid, owner.BindingSources);
+        IsLocalLayout = bindingSource != null && owner.UsesLocalGridColumns(dataGrid);
+        if (IsLocalLayout)
+        {
+            // The picker and templates keep the full schema. Only the presentation
+            // of this grid is copied into the editable list.
+            _originalLayout = JsonSerializer.Serialize(dataGrid.DataGridColumns);
+            _bindingSource.Fields.Clear();
+            foreach (var column in DataGridColumnLayout.Resolve(dataGrid, bindingSource!))
+                _bindingSource.Fields.Add(DataGridColumnLayout.Copy(column));
+            _initialDraft = JsonSerializer.Serialize(_bindingSource.Fields);
+        }
 
         if (_bindingSource is not null)
         {
@@ -594,6 +620,9 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
     public IReadOnlyList<string> ColumnKinds { get; } = new[] { "Auto", "Text", "CheckBox", "Template" };
     public IReadOnlyList<string> ColumnBindingModes { get; } = new[] { "Default", "OneWay", "TwoWay", "OneTime" };
     public bool SupportsNativeColumnEditor => _dataGrid.Type == DesignerControlTypes.DataGrid;
+    public bool IsLocalLayout { get; }
+    public bool CanEditSchema => !IsLocalLayout;
+    public bool CanAddColumn => !IsLocalLayout || MissingColumns().Any();
     internal DesignControlModel DataGrid => _dataGrid;
     internal IReadOnlyList<BindingFieldModel> Schema => _targetBindingSource?.Fields.ToArray() ?? _bindingSource.Fields.ToArray();
 
@@ -672,6 +701,7 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
         get
         {
             var controlName = string.IsNullOrWhiteSpace(_dataGrid.Name) ? "DataGrid" : _dataGrid.Name;
+            if (IsLocalLayout) return $"{controlName} · Индивидуальные колонки";
             return _bindingSource is null
                 ? $"{controlName}: источник данных не выбран"
                 : $"{controlName}: колонки источника {_bindingSource.Name}";
@@ -687,6 +717,8 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
 
             var totalCount = _bindingSource.Fields.Count;
             var visibleCount = _bindingSource.Fields.Count(field => field.IsVisible);
+            if (IsLocalLayout)
+                return $"Видимых колонок {visibleCount} из {totalCount}. Изменения касаются только этой таблицы. Схема, сортировка, фильтры и группировка остаются общими.";
             var hiddenCount = totalCount - visibleCount;
             var sortableCount = _bindingSource.Fields.Count(field => field.AllowSort && field.IsSortable);
             var sortedCount = _bindingSource.Fields.Count(field => !string.Equals(field.SortDirection, BindingFieldModel.SortDirectionNone, StringComparison.OrdinalIgnoreCase));
@@ -701,6 +733,12 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
     {
         if (_bindingSource is null)
             return;
+
+        if (IsLocalLayout)
+        {
+            AddLocalColumns(MissingColumns().Take(1).ToArray());
+            return;
+        }
 
         var index = _bindingSource.Fields.Count + 1;
         var path = CreateUniquePath($"Field{index}");
@@ -755,7 +793,7 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
 
     public void DuplicateSelectedColumn()
     {
-        if (_bindingSource is null || SelectedItem is null)
+        if (IsLocalLayout || _bindingSource is null || SelectedItem is null)
             return;
 
         var sourceField = SelectedItem.Field;
@@ -786,8 +824,9 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
         if (_bindingSource is null || SelectedItem is null || direction == 0)
             return;
 
+        var moved = SelectedItem.Field;
         var orderedFields = OrderedFields().ToList();
-        var currentIndex = orderedFields.IndexOf(SelectedItem.Field);
+        var currentIndex = orderedFields.IndexOf(moved);
         var targetIndex = Math.Clamp(currentIndex + direction, 0, orderedFields.Count - 1);
         if (currentIndex < 0 || currentIndex == targetIndex)
             return;
@@ -797,8 +836,8 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
         {
             (orderedFields[currentIndex], orderedFields[targetIndex]) = (orderedFields[targetIndex], orderedFields[currentIndex]);
             NormalizeVisibleIndexes(orderedFields);
-            RebuildFilteredFields(SelectedItem.Field);
-            _owner.StatusText = $"Порядок колонки «{SelectedItem.Field.Header}» изменен";
+            RebuildFilteredFields(moved);
+            _owner.StatusText = $"Порядок колонки «{moved.Header}» изменен";
         }
         finally
         {
@@ -847,10 +886,40 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
         }
     }
 
+    internal IEnumerable<BindingFieldModel> MissingColumns()
+    {
+        var existing = _bindingSource.Fields.Select(f => f.Path).ToHashSet(StringComparer.Ordinal);
+        return Schema.GroupBy(f => f.Path, StringComparer.Ordinal)
+            .Where(group => !string.IsNullOrWhiteSpace(group.Key) && !existing.Contains(group.Key) && group.Count() == 1)
+            .Select(group => group.Single()).Where(field => field.CanRead);
+    }
+
+    internal void AddLocalColumns(IReadOnlyList<BindingFieldModel> fields)
+    {
+        if (!IsLocalLayout || fields.Count == 0) return;
+        var ordered = OrderedFields().ToList();
+        foreach (var field in fields)
+        {
+            var column = DataGridColumnLayout.Copy(field);
+            column.IsVisible = true;
+            _bindingSource.Fields.Add(column);
+            ordered.Add(column);
+        }
+        NormalizeVisibleIndexes(ordered);
+        SearchText = string.Empty;
+        RebuildFilteredFields(ordered[^1]);
+    }
+
     public void CreateColumnsFromBindingSource()
     {
         if (_bindingSource is null)
             return;
+
+        if (IsLocalLayout)
+        {
+            AddLocalColumns(MissingColumns().ToArray());
+            return;
+        }
 
         var beforeCount = _bindingSource.Fields.Count;
         _owner.BeginUndoBatch();
@@ -920,11 +989,16 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
             return;
 
         var target = _targetBindingSource;
-        if (_owner.ActiveDocumentId != _documentId || !_owner.Controls.Contains(_dataGrid)
+        if (_isDisposed || _owner.ActiveDocumentId != _documentId || !_owner.Controls.Contains(_dataGrid) || _dataGrid.Id != _gridId
+            || _dataGrid.BindingSourceId != _bindingSourceId || _dataGrid.AutoGenerateColumns != _originalAutoGenerate
             || target is null && !string.IsNullOrEmpty(_dataGrid.BindingSourceId)
-            || target is not null && (!_owner.BindingSources.Contains(target) || _dataGrid.BindingSourceId != target.Id
-                || _originalFields != System.Text.Json.JsonSerializer.Serialize(target.Fields)))
+            || target is not null && (!ReferenceEquals(_owner.GetBindingSource(_bindingSourceId), target)
+                || _originalFields != JsonSerializer.Serialize(target.Fields)
+                || IsLocalLayout != _owner.UsesLocalGridColumns(_dataGrid)
+                || IsLocalLayout && _originalLayout != JsonSerializer.Serialize(_dataGrid.DataGridColumns)))
             throw new InvalidOperationException("Документ или схема источника изменились. Откройте редактор колонок заново.");
+        // Opening an old project and pressing Apply must not opt in to a local layout.
+        if (IsLocalLayout && _initialDraft == JsonSerializer.Serialize(_bindingSource.Fields)) return;
         if (_bindingSource.Fields.Any(f => f.IsVisible && f.ColumnKind == "Template" && f.CellTemplate is null))
             throw new InvalidOperationException("Создайте CellTemplate для каждой видимой колонки Template.");
         if (_bindingSource.Fields.Any(f => f.ColumnBindingMode == "TwoWay" && !f.CanWrite))
@@ -932,6 +1006,25 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
         if (_bindingSource.Fields.Where(f => f.IsVisible).Any(f => !string.IsNullOrWhiteSpace(f.Width)
             && !FormDesigner.DesignerSystem.AxamlRoundTrip.AxamlStyleValues.TryReadDataGridColumnValue("Width", f.Width.Trim(), out _)))
             throw new InvalidOperationException("Ширина колонки должна быть Auto, SizeToCells, SizeToHeader, числом или весом со звёздочкой.");
+        if (IsLocalLayout)
+        {
+            if (!_bindingSource.Fields.Any(f => f.IsVisible))
+                throw new InvalidOperationException("Оставьте хотя бы одну видимую колонку.");
+            if (target == null || !DataGridColumnLayout.MatchesSchema(_bindingSource.Fields, target))
+                throw new InvalidOperationException("Проверьте пути колонок. Для каждой колонки требуется уникальное поле источника.");
+            var schema = target.Fields.ToLookup(f => f.Path, StringComparer.Ordinal);
+            foreach (var field in _bindingSource.Fields)
+            {
+                var matching = schema[field.Path].Single();
+                if (!matching.CanRead)
+                    throw new InvalidOperationException($"Поле «{field.Path}» недоступно для чтения.");
+                if (field.ColumnBindingMode == "TwoWay" && !matching.CanWrite)
+                    throw new InvalidOperationException($"Поле «{field.Path}» доступно только для чтения.");
+            }
+            _owner.CommitLocalGridColumns(_dataGrid, _bindingSource.Fields.Select(DataGridColumnLayout.Copy).ToList());
+            _owner.StatusText = $"Колонки таблицы «{ControlDisplayName(_dataGrid)}» обновлены";
+            return;
+        }
         var previousFields = target?.Fields.Select(field => field.Clone()).ToList() ?? new List<BindingFieldModel>();
         var nextCount = _bindingSource.Fields.Count;
         _owner.BeginUndoBatch();
@@ -1101,6 +1194,7 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
         }
 
         RebuildFilteredFields(SelectedItem?.Field);
+        OnPropertyChanged(nameof(CanAddColumn));
         OnPropertyChanged(nameof(SummaryText));
         RaiseGroupingProperties();
     }

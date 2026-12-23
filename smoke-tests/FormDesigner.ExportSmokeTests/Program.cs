@@ -62,6 +62,7 @@ internal static partial class Program
         if (args.Contains("--phase8a-checks")) return RunPhase8AChecks();
         if (args.Contains("--phase8b-checks")) return RunPhase8BChecks();
         if (args.Contains("--phase8c-checks")) return RunPhase8CChecks();
+        if (args is ["--phase8c15-checks", var sharedGridOutput]) return RunSharedJsonGridChecks(sharedGridOutput);
         if (args is ["--phase8b-generated", var dataGridOutput]) return ExportPhase8BFixtures(dataGridOutput);
         if (args is ["--phase8b-column-profile", var columnsProfile]) return ProfilePhase8BColumns(columnsProfile);
         if (args is ["--phase8a-resize-profile", var controlCount, var resizeOutput])

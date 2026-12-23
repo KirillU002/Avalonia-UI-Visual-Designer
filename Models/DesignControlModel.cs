@@ -1,6 +1,8 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using System;
+using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.Linq;
 
 namespace FormDesigner.Models;
 
@@ -177,6 +179,20 @@ public partial class DesignControlModel : ObservableObject
 
     [ObservableProperty]
     private string bindingSourceId = "";
+
+    // Null means the legacy layout inherited from BindingSource.Fields.
+    [ObservableProperty]
+    private List<BindingFieldModel>? dataGridColumns;
+
+    partial void OnBindingSourceIdChanged(string value) => DataGridColumns = null;
+
+    // Both template insertion and DLL detachment clone the same schema with a new ID.
+    internal void RemapClonedBindingSource(string id)
+    {
+        var columns = DataGridColumns;
+        BindingSourceId = id;
+        DataGridColumns = columns;
+    }
 
     [ObservableProperty]
     private string textBindingPath = "";
@@ -558,6 +574,7 @@ public partial class DesignControlModel : ObservableObject
             ShowGridLines = ShowGridLines,
             AutoGenerateColumns = AutoGenerateColumns,
             BindingSourceId = BindingSourceId,
+            DataGridColumns = DataGridColumns?.Select(DataGridColumnLayout.Copy).ToList(),
             TextBindingPath = TextBindingPath,
             GeneratedButtonActionKey = GeneratedButtonActionKey,
             DataGridRowBackground = DataGridRowBackground,

@@ -323,11 +323,6 @@ public partial class MainWindow : Window
         return VM.GetBindingSource(bindingSourceId);
     }
 
-    private IEnumerable<BindingFieldModel> GetActiveBindingFields(string? bindingSourceId)
-    {
-        return VM.GetBindingFields(bindingSourceId);
-    }
-
     private IReadOnlyList<BindingSourceModel> GetActiveBindingSources()
     {
         return VM.BindingSources.ToList();
@@ -5204,7 +5199,7 @@ public partial class MainWindow : Window
     {
         // Вместо настоящего Avalonia DataGrid рисуем собственный легкий макет таблицы.
         // Так дизайнер сохраняет полный контроль над внешним видом и поведением в разных режимах.
-        var fields = GetActiveBindingFields(model.BindingSourceId).ToList();
+        var fields = VM.GetGridColumns(model);
         var groupedFields = model.AllowGrouping
             ? fields
                 .Where(field => field.GroupOrder >= 0)
@@ -5509,7 +5504,7 @@ public partial class MainWindow : Window
             DataGridVisualStyle.Create(model).Apply(empty);
             return empty;
         }
-        var fields = GetActiveBindingFields(model.BindingSourceId).ToList();
+        var fields = VM.GetGridColumns(model);
         var groupedFields = model.AllowGrouping
             ? fields
                 .Where(field => field.GroupOrder >= 0)
@@ -5520,7 +5515,7 @@ public partial class MainWindow : Window
         var visibleFields = fields.Where(field => field.IsVisible).ToList();
         var showGroupPanel = model.AllowGrouping && (model.ShowGroupPanel || groupedFields.Count > 0);
 
-        if (GetActiveBindingSource(model.BindingSourceId) is null)
+        if (GetActiveBindingSource(model.BindingSourceId) is not { } previewBindingSource)
             return CreateDataGridEmptyStatePreview(model, "DataGrid: источник данных не выбран", "Выберите BindingSource во вкладке Данные.");
 
         if (fields.Count == 0)
@@ -5694,9 +5689,22 @@ public partial class MainWindow : Window
         var availableRowsHeight = Math.Max(rowHeight, model.Height - headerHeight - filterHeight - footerHeight - groupedAreaHeight - 12);
         var visibleRowCount = Math.Min(MaxPreviewDataGridRows, Math.Max(4, (int)Math.Ceiling(availableRowsHeight / rowHeight)));
         var previewRowCount = Math.Min(MaxPreviewDataGridRows, Math.Max(18, visibleRowCount + 6));
-        var previewBindingSource = GetActiveBindingSource(model.BindingSourceId);
         var sqlPreviewRows = GetCachedInteractivePreviewRows(model.BindingSourceId);
         var usesSqlPreviewRows = sqlPreviewRows.Count > 0;
+        // Demo values are inferred from the source header. Renaming a column
+        // locally must not change the sample data for that field.
+        var sampleFields = visibleFields;
+        if (!usesSqlPreviewRows && model.DataGridColumns != null)
+        {
+            var paths = visibleFields.Select(f => f.Path).ToHashSet(StringComparer.Ordinal);
+            if (previewBindingSource.Fields.Any(f => !f.IsVisible && paths.Contains(f.Path)))
+            {
+                previewBindingSource = previewBindingSource.Clone();
+                foreach (var field in previewBindingSource.Fields)
+                    if (paths.Contains(field.Path)) field.IsVisible = true;
+            }
+            sampleFields = previewBindingSource.Fields.Where(f => paths.Contains(f.Path)).ToList();
+        }
         var suppressSyntheticRows = !usesSqlPreviewRows
             && ShouldSuppressSyntheticRowsForPreview(previewBindingSource);
         var previewRows = ApplyModernPreviewSort(
@@ -5705,7 +5713,7 @@ public partial class MainWindow : Window
                     ? ClonePreviewRows(sqlPreviewRows)
                     : suppressSyntheticRows
                         ? new List<Dictionary<string, string>>()
-                        : BuildModernPreviewRows(visibleFields, previewRowCount),
+                        : BuildModernPreviewRows(sampleFields, previewRowCount),
                 visibleFields,
                 filterValues,
                 model.FilterMode),
@@ -5929,7 +5937,7 @@ public partial class MainWindow : Window
             return;
         }
 
-        var fields = GetActiveBindingFields(model.BindingSourceId).ToList();
+        var fields = VM.GetGridColumns(model);
         if (!fields.Contains(targetField))
             return;
 
@@ -6153,8 +6161,12 @@ public partial class MainWindow : Window
         Canvas overlay,
         IBrush accentBrush)
     {
-        if (model.IsLocked || visibleFields.Count == 0)
+        // The surface renders a sized clone. Commit only to the same live grid,
+        // layout and source that supplied these handles.
+        if (model.IsLocked || visibleFields.Count == 0 || VM.GetControl(model.Id) is not { } grid
+            || GetActiveBindingSource(model.BindingSourceId) is not { } source)
             return;
+        var layout = grid.DataGridColumns;
 
         const double handleWidth = 12;
         var fallbackWidth = Math.Max(56, model.Width / Math.Max(1, visibleFields.Count));
@@ -6172,9 +6184,12 @@ public partial class MainWindow : Window
 
         void CommitResize(int columnIndex)
         {
+            if (grid.IsLocked || !ReferenceEquals(VM.GetControl(model.Id), grid)
+                || !ReferenceEquals(GetActiveBindingSource(grid.BindingSourceId), source)
+                || !ReferenceEquals(grid.DataGridColumns, layout)) return;
             var field = visibleFields[columnIndex];
             var finalWidth = ClampModernDataGridColumnWidth(field, GetInteractivePreviewColumnWidth(headerTable.ColumnDefinitions[columnIndex], fallbackWidth));
-            field.Width = Math.Round(finalWidth).ToString(CultureInfo.InvariantCulture);
+            VM.SetGridColumnWidth(grid, field, Math.Round(finalWidth).ToString(CultureInfo.InvariantCulture));
             VM.StatusText = $"Ширина колонки «{field.Header}» изменена: {Math.Round(finalWidth)} px";
         }
 

@@ -1,0 +1,227 @@
+// Compile inside each exported Standalone project using ProbeRuntime.ps1.
+// Use the generated DTO, CRUD methods and live bindings throughout.
+using Avalonia.Automation.Peers;
+using Avalonia.Automation.Provider;
+using Avalonia.Controls;
+using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Data;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
+using SmokeGenerated.GridFirst;
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+
+internal static class MetadataRuntimeProbe
+{
+    public static void Attach(IClassicDesktopStyleApplicationLifetime desktop, Window window)
+    {
+        window.ShowInTaskbar = false;
+        window.ShowActivated = false;
+        window.Opened += (_, _) => Dispatcher.UIThread.Post(() =>
+        {
+            var result = Environment.GetEnvironmentVariable("METADATA_RUNTIME_RESULT")!;
+            var checks = new List<string>();
+            try
+            {
+                Exercise(window, checks);
+                File.WriteAllLines(result, checks);
+                window.Close();
+                desktop.Shutdown(0);
+            }
+            catch (Exception ex)
+            {
+                File.WriteAllLines(result, new[] { "FAIL " + ex }.Concat(checks));
+                window.Close();
+                desktop.Shutdown(1);
+            }
+        }, DispatcherPriority.Background);
+    }
+
+    private static void Exercise(Window window, List<string> checks)
+    {
+        var vm = (MainWindowViewModel)window.DataContext!;
+        var grids = window.GetVisualDescendants().OfType<DataGrid>().ToArray();
+        var left = grids.Single(g => g.Name == "CustomerGrid");
+        var right = grids.Single(g => g.Name == "ReviewGrid");
+        VerifyRows();
+        var alice = new CustomerRow { Name = "Alice", Email = "alice@test", Enabled = true };
+        var bob = new CustomerRow { Name = "Bob", Email = "bob@test", Enabled = false };
+        vm.Customers.Add(alice);
+        vm.Customers.Add(bob);
+        vm.ApplyCustomerRowFilter();
+        VerifyRows(alice, bob);
+
+        if (left.Columns.Count != 2 || right.Columns.Count != 3 ||
+            left.Columns.Concat(right.Columns).Distinct().Count() != 5)
+            throw new InvalidOperationException("The visible column sets are not independent.");
+        var edit = Column<DataGridTextColumn>(left, 0, "Name", "Редактор", 180);
+        var status = Column<DataGridCheckBoxColumn>(left, 1, "Enabled", "Enabled", 100);
+        var toggleColumn = Column<DataGridCheckBoxColumn>(right, 0, "Enabled", "Флаг", 120);
+        var mail = Column<DataGridTextColumn>(right, 1, "Email", "Email", 140, readOnly: true);
+        var view = Column<DataGridTextColumn>(right, 2, "Name", "Просмотр", 145, readOnly: true);
+        VerifyCells(alice, "Alice", "alice@test", true);
+        VerifyCells(bob, "Bob", "bob@test", false);
+        checks.Add("PASS one generated CustomersView, two column sets, order, widths, headers, bindings and realized cells");
+
+        Select(left, alice, edit);
+        Select(right, bob, toggleColumn);
+        VerifySelection(toggleColumn);
+        vm.SelectedCustomerRow = null;
+        Layout();
+        if (left.SelectedItem != null || right.SelectedItem != bob)
+            throw new InvalidOperationException("Clearing the CRUD selection changed the wrong table.");
+        vm.SelectedCustomerRow = alice;
+        Layout();
+        left.CurrentColumn = edit;
+        alice.Name = "Updated";
+        alice.Email = "updated@test";
+        alice.Enabled = false;
+        VerifySelection(toggleColumn);
+        VerifyCells(alice, "Updated", "updated@test", false);
+        VerifyCells(bob, "Bob", "bob@test", false);
+        checks.Add("PASS independent selections, primary SelectedCustomerRow binding and external property changes");
+
+        if (!left.BeginEdit()) throw new InvalidOperationException("Cannot edit CustomerGrid.Name.");
+        Layout();
+        var input = Cell<TextBox>(left, alice, edit);
+        if (input.Text != "Updated") throw new InvalidOperationException("Incorrect value in the text editor.");
+        input.SetCurrentValue(TextBox.TextProperty, "Edited");
+        if (!left.CommitEdit()) throw new InvalidOperationException("Cannot commit CustomerGrid.Name.");
+        VerifySelection(toggleColumn);
+        VerifyCells(alice, "Edited", "updated@test", false);
+        VerifyCells(bob, "Bob", "bob@test", false);
+        checks.Add("PASS left TextBox -> generated Alice.Name -> right read-only cell");
+
+        if (!right.BeginEdit()) throw new InvalidOperationException("Cannot edit ReviewGrid.Enabled.");
+        Layout();
+        var check = Cell<CheckBox>(right, bob, toggleColumn);
+        if (check.IsChecked != false || !check.IsEffectivelyEnabled ||
+            ControlAutomationPeer.CreatePeerForElement(check) is not IToggleProvider toggle)
+            throw new InvalidOperationException("Incorrect checkbox editor for Bob.");
+        toggle.Toggle();
+        Layout();
+        if (check.IsChecked != true || !right.CommitEdit())
+            throw new InvalidOperationException("Cannot commit ReviewGrid.Enabled.");
+        VerifySelection(toggleColumn);
+        VerifyCells(alice, "Edited", "updated@test", false);
+        VerifyCells(bob, "Bob", "bob@test", true);
+        checks.Add("PASS right checkbox -> generated Bob.Enabled -> left checkbox");
+
+        foreach (var column in new[] { mail, view })
+        {
+            Select(right, bob, column);
+            if (right.BeginEdit()) throw new InvalidOperationException($"Editing allowed in {column.Header}.");
+            VerifySelection(column);
+        }
+        mail.Width = new DataGridLength(155);
+        view.DisplayIndex = 0;
+        VerifySelection(view);
+        if (mail.Width.Value != 155 || view.DisplayIndex != 0 || edit.DisplayIndex != 0 || status.DisplayIndex != 1 ||
+            edit.Width.Value != 180 || status.Width.Value != 100)
+            throw new InvalidOperationException("Changing the review layout altered the editor.");
+        VerifyCells(alice, "Edited", "updated@test", false);
+        VerifyCells(bob, "Bob", "bob@test", true);
+        checks.Add("PASS blocked read-only edits and independent runtime column changes");
+
+        // The generated filter rebuilds CustomersView after a CRUD operation.
+        // Check row identity after each reset and select the target explicitly.
+        vm.StartEditingSelectedCustomerRow();
+        if (vm.CurrentCustomerRow == alice || vm.CurrentCustomerRow.Name != "Edited" ||
+            vm.CurrentCustomerRow.Email != "updated@test")
+            throw new InvalidOperationException("The CRUD editor did not clone the primary selection.");
+        vm.CurrentCustomerRow.Name = "Saved";
+        vm.SaveCustomerRow();
+        VerifyRows(alice, bob);
+        VerifyCells(alice, "Saved", "updated@test", false);
+        VerifyCells(bob, "Bob", "bob@test", true);
+        vm.BeginCreateCustomerRow();
+        vm.CurrentCustomerRow.Name = "Carol";
+        vm.CurrentCustomerRow.Email = "carol@test";
+        vm.CurrentCustomerRow.Enabled = true;
+        vm.SaveCustomerRow();
+        var carol = vm.Customers.Single(row => row.Name == "Carol");
+        VerifyRows(alice, bob, carol);
+        VerifyCells(carol, "Carol", "carol@test", true);
+        Select(left, carol, edit);
+        Select(right, bob, toggleColumn);
+        if (vm.SelectedCustomerRow != carol || left.SelectedItem != carol)
+            throw new InvalidOperationException("Review selection redirected Delete.");
+        vm.DeleteSelectedCustomerRow();
+        VerifyRows(alice, bob);
+        VerifyCells(alice, "Saved", "updated@test", false);
+        VerifyCells(bob, "Bob", "bob@test", true);
+        checks.Add("PASS generated CRUD updates only the primary row and synchronizes Add and Delete in both grids");
+
+        void Layout()
+        {
+            window.UpdateLayout();
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+        }
+
+        void VerifyRows(params CustomerRow[] expected)
+        {
+            Layout();
+            if (!ReferenceEquals(left.ItemsSource, vm.CustomersView) || !ReferenceEquals(right.ItemsSource, vm.CustomersView) ||
+                !vm.Customers.SequenceEqual(expected) || !vm.CustomersView.SequenceEqual(expected))
+                throw new InvalidOperationException($"Expected {expected.Length} shared rows.");
+            foreach (var grid in new[] { left, right })
+            {
+                var rows = grid.GetVisualDescendants().OfType<DataGridRow>()
+                    .Where(r => r.IsEffectivelyVisible && r.Bounds.Height > 0)
+                    .OrderBy(r => r.Bounds.Y).Select(r => r.DataContext);
+                if (grid.AutoGenerateColumns || grid.IsReadOnly || !rows.SequenceEqual(expected))
+                    throw new InvalidOperationException($"Unexpected realized rows in {grid.Name}.");
+            }
+        }
+
+        void Select(DataGrid grid, CustomerRow row, DataGridColumn column)
+        {
+            grid.ScrollIntoView(row, column);
+            grid.SelectedItem = row;
+            grid.CurrentColumn = column;
+            Layout();
+            if (grid.SelectedItem != row || grid.CurrentColumn != column)
+                throw new InvalidOperationException($"Could not select {row.Name} in {grid.Name}.");
+        }
+
+        void VerifySelection(DataGridColumn current)
+        {
+            Layout();
+            if (left.SelectedItem != alice || left.CurrentColumn != edit || vm.SelectedCustomerRow != alice ||
+                right.SelectedItem != bob || right.CurrentColumn != current)
+                throw new InvalidOperationException("Row selection, current column or CRUD target migrated.");
+        }
+
+        void VerifyCells(CustomerRow row, string name, string email, bool enabled)
+        {
+            if (row.Name != name || row.Email != email || row.Enabled != enabled ||
+                Cell<TextBlock>(left, row, edit).Text != name || Cell<TextBlock>(right, row, view).Text != name ||
+                Cell<TextBlock>(right, row, mail).Text != email || Cell<CheckBox>(left, row, status).IsChecked != enabled ||
+                Cell<CheckBox>(right, row, toggleColumn).IsChecked != enabled)
+                throw new InvalidOperationException($"Unexpected DTO or rendered values for {name}.");
+        }
+    }
+
+    private static T Column<T>(DataGrid grid, int index, string path, string header, double width, bool readOnly = false)
+        where T : DataGridBoundColumn
+    {
+        if (grid.Columns[index] is not T column || column.DisplayIndex != index || !Equals(column.Header, header) ||
+            !column.IsVisible || column.IsReadOnly != readOnly || !column.Width.IsAbsolute ||
+            column.Width.Value != width || Math.Abs(column.ActualWidth - width) > 1 ||
+            column.Binding is not Binding binding || binding.Path != path || !readOnly && binding.Mode != BindingMode.TwoWay)
+            throw new InvalidOperationException($"Unexpected {grid.Name} column {index}, expected {path}.");
+        return column;
+    }
+
+    private static T Cell<T>(DataGrid grid, CustomerRow row, DataGridColumn column) where T : Control
+    {
+        if (column.GetCellContent(row) is not T cell || !ReferenceEquals(cell.DataContext, row) ||
+            cell.FindAncestorOfType<DataGridCell>() == null || cell.FindAncestorOfType<DataGrid>() != grid ||
+            !cell.IsEffectivelyVisible || cell.Bounds.Width <= 0 || cell.Bounds.Height <= 0)
+            throw new InvalidOperationException($"Missing realized {typeof(T).Name} for {grid.Name}.{row.Name}.{column.Header}.");
+        return cell;
+    }
+}

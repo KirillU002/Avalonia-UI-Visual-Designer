@@ -66,8 +66,61 @@ public partial class PreviewWindow
 
     private IEnumerable<DesignerControlFileModel> PreviewDataGrids => _document.Controls.Where(c => c.Type == DesignerControlTypes.DataGrid);
 
+    // Per-window column projections and per-render row objects. Old documents
+    // without local columns retain their existing preview data paths.
+    private readonly Dictionary<string, List<BindingFieldFileModel>> _gridColumnsByControl = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, List<BindingFieldFileModel>> _gridFieldsBySource = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, ObservableCollection<Dictionary<string, string>>> _gridRowsBySource = new(StringComparer.Ordinal);
+
+    private void PrepareGridColumns()
+    {
+        foreach (var group in PreviewDataGrids.Where(c => c.DataGridColumns != null).GroupBy(c => c.BindingSourceId))
+        {
+            if (GetBindingSource(group.Key) is not { } source) continue;
+            var visible = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var grid in group)
+            {
+                var columns = OrderBindingFieldsForDisplay(DataGridColumnLayout.Resolve(grid, source)).ToList();
+                _gridColumnsByControl[grid.Id] = columns;
+                visible.UnionWith(columns.Where(f => f.IsVisible).Select(f => f.Path));
+            }
+            // A local layout may show a normally hidden field. Use the original
+            // schema for sample values, never a grid-specific header or order.
+            _gridFieldsBySource[source.Id] = OrderBindingFieldsForDisplay(source.Fields)
+                .Where(f => f.IsVisible || visible.Contains(f.Path))
+                .Select(f =>
+                {
+                    if (f.IsVisible) return f;
+                    var copy = f.ForDisplay();
+                    copy.IsVisible = true;
+                    return copy;
+                }).ToList();
+        }
+    }
+
+    private IEnumerable<BindingFieldFileModel> GetGridColumns(DesignerControlFileModel grid) =>
+        _gridColumnsByControl.TryGetValue(grid.Id, out var columns) ? columns : GetBindingFields(grid.BindingSourceId);
+
+    private bool HasVisibleGridColumns(DesignerControlFileModel grid, BindingSourceFileModel? source) =>
+        (_gridColumnsByControl.GetValueOrDefault(grid.Id) ?? source?.Fields)?.Any(f => f.IsVisible && !string.IsNullOrWhiteSpace(f.Path)) == true;
+
+    private BindingSourceModel CreateGridLoadSource(BindingSourceFileModel source)
+    {
+        var model = CreateRuntimeBindingSourceModel(source);
+        if (_gridFieldsBySource.TryGetValue(source.Id, out var fields))
+        {
+            var paths = fields.Select(f => f.Path).ToHashSet(StringComparer.Ordinal);
+            foreach (var field in model.Fields)
+                if (paths.Contains(field.Path)) field.IsVisible = true;
+        }
+        return model;
+    }
+
     private DataGridRuntimeDataModeResolution ResolveDataGridPreviewMode(BindingSourceFileModel source)
     {
+        if (_gridFieldsBySource.ContainsKey(source.Id) && !DataSourceIdentity.IsDatabase(source.SourceKind)
+            && !source.Fields.Any(f => f.IsVisible && !string.IsNullOrWhiteSpace(f.Path)))
+            return DataGridRuntimeDataModeResolver.Resolve(CreateGridLoadSource(source), _exportedAxamlPreview?.IncludeDemoData ?? false);
         if (!DataSourceIdentity.IsDatabase(source.SourceKind)) return DataGridRuntimeDataModeResolver.Resolve(source, _exportedAxamlPreview?.IncludeDemoData ?? false);
         return source.UseRealPreviewRowsIfAvailable && source.PreviewRowMode != BindingSourceModel.PreviewRowModeSchemaOnly && SqlPreviewDataLoader.CanLoad(source)
             ? new(DataGridRuntimeDataMode.Sql, "preview-database-source", true, false)
@@ -81,7 +134,7 @@ public partial class PreviewWindow
         var source = GetBindingSource(control.BindingSourceId);
         var record = new DataGridPreviewDiagnostic(code, string.IsNullOrEmpty(_currentFormId) ? "standalone-preview" : _currentFormId,
             control.Id, control.BindingSourceId, source?.SourceKind ?? "None",
-            source is null ? "None" : !source.UseRealPreviewRowsIfAvailable || source.PreviewRowMode == BindingSourceModel.PreviewRowModeSchemaOnly || !source.Fields.Any(f => f.IsVisible && !string.IsNullOrWhiteSpace(f.Path)) ? "SchemaOnly" : !string.IsNullOrWhiteSpace(source.SourceQuery) ? "Query" : !string.IsNullOrWhiteSpace(source.SourceTableName) ? "Table" : "Static",
+            source is null ? "None" : !source.UseRealPreviewRowsIfAvailable || source.PreviewRowMode == BindingSourceModel.PreviewRowModeSchemaOnly || !HasVisibleGridColumns(control, source) ? "SchemaOnly" : !string.IsNullOrWhiteSpace(source.SourceQuery) ? "Query" : !string.IsNullOrWhiteSpace(source.SourceTableName) ? "Table" : "Static",
             loaded, grid?.ItemsSource?.Cast<object>().Count() ?? 0, grid?.DataContext?.GetType().FullName ?? "None",
             _exportedAxamlPreview is null ? "Legacy" : "AXAML", (long)Stopwatch.GetElapsedTime(_dataGridPreviewStarted).TotalMilliseconds, details);
         _dataGridDiagnostics.Add(record);
@@ -122,7 +175,7 @@ public partial class PreviewWindow
     private void WireAxamlDataGridView(DataGrid grid, DesignerControlFileModel control, BindingSourceFileModel source, ObservableCollection<Dictionary<string, string>> rows)
     {
         var names = _exportedAxamlPreview?.DataGridFieldPaths.GetValueOrDefault(source.Id);
-        var fields = OrderBindingFieldsForDisplay(source.Fields.Where(f => f.IsVisible)).Select(f => new BindingFieldFileModel
+        var fields = GetGridColumns(control).Where(f => f.IsVisible).Select(f => new BindingFieldFileModel
         {
             Path = names is not null && names.TryGetValue(f.Path, out var name) ? name : f.Path,
             Header = f.Header, TypeName = f.TypeName, AllowFilter = f.AllowFilter

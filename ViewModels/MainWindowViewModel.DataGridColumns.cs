@@ -1,0 +1,127 @@
+using FormDesigner.Models;
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Linq;
+
+namespace FormDesigner.ViewModels;
+
+public partial class MainWindowViewModel
+{
+    internal bool UsesLocalGridColumns(DesignControlModel grid) =>
+        !IsAxamlRoundTripDocument && grid.Type == DesignerControlTypes.DataGrid && !string.IsNullOrEmpty(grid.BindingSourceId) &&
+        (grid.DataGridColumns != null || Controls.Any(other => other.Id != grid.Id &&
+            other.Type == DesignerControlTypes.DataGrid && other.BindingSourceId == grid.BindingSourceId));
+
+    // Legacy projects intentionally share the source's CRUD selection until a
+    // local layout is saved. The first grid in document order owns CRUD then.
+    private bool UsesSourceSelection(DesignControlModel grid)
+    {
+        var peers = Controls.Where(c => c.Type == DesignerControlTypes.DataGrid && c.BindingSourceId == grid.BindingSourceId);
+        return peers.FirstOrDefault()?.Id == grid.Id || !peers.Any(c => c.DataGridColumns != null);
+    }
+
+    internal IReadOnlyList<BindingFieldModel> GetGridColumns(DesignControlModel grid)
+    {
+        var source = GetBindingSource(grid.BindingSourceId);
+        if (source == null) return Array.Empty<BindingFieldModel>();
+        return OrderBindingFieldsForDisplay(DataGridColumnLayout.Resolve(grid, source)).ToList();
+    }
+
+    private void EnsureLocalGridColumnsExportable()
+    {
+        foreach (var grid in Controls.Where(c => c.Type == DesignerControlTypes.DataGrid && c.DataGridColumns != null))
+            DataGridColumnLayout.ValidateExport(grid.Name, grid.DataGridColumns!, GetBindingSource(grid.BindingSourceId)?.Fields);
+        foreach (var form in CurrentProject.Forms.Where(f => f.Id != ActiveDocumentId))
+            foreach (var grid in form.Document.Controls.Where(c => c.Type == DesignerControlTypes.DataGrid && c.DataGridColumns != null))
+                DataGridColumnLayout.ValidateExport(grid.Name, grid.DataGridColumns!,
+                    form.Document.BindingSources.FirstOrDefault(s => s.Id == grid.BindingSourceId)?.Fields);
+    }
+
+    internal void CommitLocalGridColumns(DesignControlModel grid, List<BindingFieldModel> columns)
+    {
+        if (!Controls.Contains(grid) || !UsesLocalGridColumns(grid) || GetBindingSource(grid.BindingSourceId) is not { } source ||
+            !columns.Any(c => c.IsVisible) || !DataGridColumnLayout.MatchesSchema(columns, source))
+            throw new InvalidOperationException("Проверьте поля и видимость колонок выбранной таблицы.");
+
+        BeginGridEditorUndoBatch();
+        try
+        {
+            grid.DataGridColumns = columns;
+            grid.AutoGenerateColumns = false;
+        }
+        finally { CommitGridEditorUndoBatch(); }
+    }
+
+    // "Fields" in the Data tab restores the whole schema for just this grid.
+    // Keep the user's existing order and put the missing fields at the end.
+    private void PrepareLocalGridColumns(DesignControlModel grid, BindingSourceModel source)
+    {
+        if (grid.BindingSourceId != source.Id || source.Fields.Count == 0 ||
+            !DataGridColumnLayout.MatchesSchema(source.Fields, source))
+        {
+            StatusText = "Проверьте схему источника. Нужны поля с уникальными путями.";
+            return;
+        }
+        var columns = GetGridColumns(grid).Select(DataGridColumnLayout.Copy).ToList();
+        var paths = columns.Select(c => c.Path).ToHashSet(StringComparer.Ordinal);
+        columns.AddRange(source.Fields.Where(f => !paths.Contains(f.Path)).Select(DataGridColumnLayout.Copy));
+        for (var index = 0; index < columns.Count; index++)
+        {
+            var column = columns[index];
+            column.IsVisible = true;
+            column.VisibleIndex = index;
+            if (string.IsNullOrWhiteSpace(column.Header)) column.Header = column.Path;
+            if (string.IsNullOrWhiteSpace(column.Width)) column.Width = "*";
+        }
+        try
+        {
+            DataGridColumnLayout.ValidateExport(grid.Name, columns, source.Fields);
+            CommitLocalGridColumns(grid, columns);
+            StatusText = $"Колонки таблицы «{grid.Name}» подготовлены из источника «{source.Name}».";
+        }
+        catch (InvalidOperationException ex) { StatusText = ex.Message; }
+    }
+
+    internal void SetGridColumnWidth(DesignControlModel grid, BindingFieldModel field, string width)
+    {
+        if (!Controls.Contains(grid) || GetBindingSource(grid.BindingSourceId) is not { } source) return;
+        if (!UsesLocalGridColumns(grid))
+        {
+            if (source.Fields.Contains(field)) field.Width = width;
+            return;
+        }
+        var columns = DataGridColumnLayout.Resolve(grid, source).Select(DataGridColumnLayout.Copy).ToList();
+        if (!DataGridColumnLayout.MatchesSchema(columns, source) || !columns.Any(c => c.IsVisible)) return;
+        if (columns.SingleOrDefault(c => c.Path == field.Path) is not { } target || target.Width == width) return;
+        target.Width = width;
+        CommitLocalGridColumns(grid, columns);
+    }
+
+    // The Data tab also edits field properties directly through two-way bindings.
+    // Its rows must not point into the shared schema or an old selection.
+    private IReadOnlyList<BindingFieldModel> EditableGridColumns(DesignControlModel grid, BindingSourceModel source)
+    {
+        if (!UsesLocalGridColumns(grid)) return GetGridColumns(grid);
+        var original = grid.DataGridColumns;
+        var rows = DataGridColumnLayout.Resolve(grid, source).Select(DataGridColumnLayout.Copy).ToList();
+        foreach (var row in rows) row.PropertyChanged += Changed;
+        return OrderBindingFieldsForDisplay(rows).ToList();
+
+        void Changed(object? sender, PropertyChangedEventArgs args)
+        {
+            if (_isApplyingDocument || SelectedControl != grid || !ReferenceEquals(grid.DataGridColumns, original) ||
+                !ReferenceEquals(GetBindingSource(grid.BindingSourceId), source) || !UsesLocalGridColumns(grid)) return;
+            if (args.PropertyName is nameof(BindingFieldModel.IsGrouped) or nameof(BindingFieldModel.GroupOrder)) return;
+            if (!DataGridColumnLayout.MatchesSchema(rows, source) || !rows.Any(c => c.IsVisible))
+            {
+                StatusText = "Проверьте пути полей и оставьте хотя бы одну видимую колонку.";
+                OnPropertyChanged(nameof(SelectedGridColumnsForControl));
+                return;
+            }
+            // The equal-width action can change several rows in one outer Undo batch.
+            original = rows.Select(DataGridColumnLayout.Copy).ToList();
+            CommitLocalGridColumns(grid, original);
+        }
+    }
+}

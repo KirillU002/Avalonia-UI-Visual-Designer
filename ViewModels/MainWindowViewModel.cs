@@ -1833,7 +1833,7 @@ public partial class MainWindowViewModel : ObservableObject
         get
         {
             var source = SelectedBindingSourceForControl;
-            return source is null ? Array.Empty<BindingFieldModel>() : OrderBindingFieldsForDisplay(source.Fields).ToList();
+            return source is null || SelectedControl == null ? Array.Empty<BindingFieldModel>() : EditableGridColumns(SelectedControl, source);
         }
     }
 
@@ -1861,7 +1861,10 @@ public partial class MainWindowViewModel : ObservableObject
             if (source is null)
                 return "Сначала выберите источник данных для этой таблицы.";
 
-            return "Ширина понимает два режима: 120 = пиксели, * = равная доля, 2* = двойная доля. Если этот же BindingSource используется в другой таблице, ширина колонок обновится и там тоже.";
+            const string widths = "Ширина в пикселях (120) или долях (* и 2*).";
+            return SelectedControl != null && UsesLocalGridColumns(SelectedControl)
+                ? widths + " Изменения колонок сохраняются только для этой таблицы. Группировка и сортировка задаются в источнике."
+                : widths;
         }
     }
 
@@ -1876,16 +1879,17 @@ public partial class MainWindowViewModel : ObservableObject
             if (source is null)
                 return "Источник данных не выбран. Подключите BindingSource, чтобы редактировать колонки.";
 
-            var totalCount = source.Fields.Count;
+            var columns = GetGridColumns(SelectedControl!);
+            var totalCount = columns.Count;
             if (totalCount == 0)
                 return "Источник данных выбран, но колонок пока нет. Откройте редактор и добавьте поля.";
 
-            var visibleCount = source.Fields.Count(field => field.IsVisible);
+            var visibleCount = columns.Count(field => field.IsVisible);
             var hiddenCount = totalCount - visibleCount;
-            var sortableCount = source.Fields.Count(field => field.AllowSort && field.IsSortable);
+            var sortableCount = columns.Count(field => field.AllowSort && field.IsSortable);
             var sortedCount = source.Fields.Count(field => !string.Equals(field.SortDirection, BindingFieldModel.SortDirectionNone, StringComparison.OrdinalIgnoreCase));
             var groupedCount = source.Fields.Count(field => field.GroupOrder >= 0);
-            var summaryCount = source.Fields.Count(field => BindingFieldModel.NormalizeSummaryType(field.SummaryType) != BindingFieldModel.SummaryTypeNone);
+            var summaryCount = columns.Count(field => BindingFieldModel.NormalizeSummaryType(field.SummaryType) != BindingFieldModel.SummaryTypeNone);
 
             return $"Всего: {totalCount}, видимых: {visibleCount}, скрытых: {hiddenCount}, сортируемых: {sortableCount}, сортировок: {sortedCount}, группировок: {groupedCount}, итогов: {summaryCount}.";
         }
@@ -1912,7 +1916,9 @@ public partial class MainWindowViewModel : ObservableObject
             if (source.Fields.Count == 0)
                 return "BindingSource выбран, но fields пустые. Добавьте поля или создайте sample fields.";
 
-            if (source.Fields.All(field => !field.IsVisible))
+            if (SelectedControl!.DataGridColumns is { } layout && !DataGridColumnLayout.MatchesSchema(layout, source))
+                return "Поля таблицы не совпадают со схемой источника. Проверьте колонки перед экспортом.";
+            if (GetGridColumns(SelectedControl).All(field => !field.IsVisible))
                 return "Все колонки скрыты. В export таблица не получит видимых колонок.";
 
             return "";
@@ -1927,8 +1933,9 @@ public partial class MainWindowViewModel : ObservableObject
             if (source is null)
                 return "Columns: none";
 
-            var visibleCount = source.Fields.Count(field => field.IsVisible);
-            return $"Columns: {visibleCount}/{source.Fields.Count}";
+            var columns = GetGridColumns(SelectedControl!);
+            var visibleCount = columns.Count(field => field.IsVisible);
+            return $"Columns: {visibleCount}/{columns.Count}";
         }
     }
 
@@ -2425,10 +2432,11 @@ public partial class MainWindowViewModel : ObservableObject
             if (source.Fields.Count == 0)
                 return $"{source.Name} -> {source.Path}: BindingSource выбран, но поля не добавлены.";
 
-            var visibleCount = source.Fields.Count(field => field.IsVisible);
+            var columns = GetGridColumns(SelectedControl!);
+            var visibleCount = columns.Count(field => field.IsVisible);
             var sortedCount = source.Fields.Count(field => !string.Equals(field.SortDirection, BindingFieldModel.SortDirectionNone, StringComparison.OrdinalIgnoreCase));
             var groupedCount = source.Fields.Count(field => field.GroupOrder >= 0);
-            var hiddenCount = source.Fields.Count - visibleCount;
+            var hiddenCount = columns.Count - visibleCount;
 
             return $"{source.Name} -> {source.Path} : {source.ItemTypeName} (видимых: {visibleCount}, скрытых: {hiddenCount}, сортировок: {sortedCount}, группировок: {groupedCount})";
         }
@@ -4094,7 +4102,7 @@ public partial class MainWindowViewModel : ObservableObject
                     detachedSourcesByOldId[removedSource.Id] = detachedSource;
                 }
 
-                control.BindingSourceId = detachedSource.Id;
+                control.RemapClonedBindingSource(detachedSource.Id);
                 TraceDocumentDebug(
                     "DLL_REMOVE_DATAGRID_SOURCE_DETACHED",
                     $"grid={control.Name}; oldSourceKey={DataSourceIdentity.BuildKey(removedSource)}; detachedSourceId={detachedSource.Id}; form={ActiveDocumentName}",
@@ -6314,7 +6322,7 @@ public partial class MainWindowViewModel : ObservableObject
                     message = $"DataGrid '{grid.NameOrFallback()}' будет экспортирован как placeholder: BindingSource не содержит полей.";
                     recommendation = "Добавьте поля в BindingSource или импортируйте схему из DLL/SQL.";
                 }
-                else if (!source.Fields.Any(field => field.IsVisible))
+                else if (!GetGridColumns(grid).Any(field => field.IsVisible))
                 {
                     message = $"DataGrid '{grid.NameOrFallback()}' будет экспортирован как placeholder: все поля BindingSource скрыты.";
                     recommendation = "Включите видимость хотя бы одной колонки перед экспортом.";
@@ -7816,6 +7824,12 @@ public partial class MainWindowViewModel : ObservableObject
         if (source is null)
         {
             StatusText = "Сначала выберите или создайте BindingSource.";
+            return;
+        }
+
+        if (SelectedControl is { } selected && UsesLocalGridColumns(selected))
+        {
+            PrepareLocalGridColumns(selected, source);
             return;
         }
 
@@ -12279,7 +12293,7 @@ public partial class MainWindowViewModel : ObservableObject
 
                 var bindingSourceId = NormalizeId(control.BindingSourceId);
                 if (!string.IsNullOrWhiteSpace(bindingSourceId) && sourceIdMap.TryGetValue(bindingSourceId, out var newBindingSourceId))
-                    control.BindingSourceId = newBindingSourceId;
+                    control.RemapClonedBindingSource(newBindingSourceId);
 
                 controlsByOriginalId[controlFile.Id] = control;
             }
@@ -13756,6 +13770,7 @@ public partial class MainWindowViewModel : ObservableObject
                 if (_registry.TryGetControl(key, out var descriptor) && !DesignerRegistry.CanExportNativeType(_registry, descriptor))
                     throw new InvalidOperationException($"Экспорт {key} требует runtime-сборку, для которой плагин не предоставляет зависимость проекта.");
         EnsureLocalItemsSourcesExportable();
+        EnsureLocalGridColumnsExportable();
         if (GeneratedFiles.Count == 0 || IsExportCacheStale)
             GenerateXaml();
     }
@@ -15195,7 +15210,8 @@ public partial class MainWindowViewModel : ObservableObject
             var boundSources = document.BindingSources
                 .Where(source => boundSourceIds.Contains(source.Id))
                 .ToList();
-            if (boundSources.Any(source => source.Fields.Any(field => field.IsVisible && !string.IsNullOrWhiteSpace(field.Path))))
+            if (boundSources.Any(source => source.Fields.Any(field => field.IsVisible && !string.IsNullOrWhiteSpace(field.Path))) ||
+                dataGrids.Any(grid => grid.DataGridColumns?.Any(field => field.IsVisible) == true))
                 packageIds.Add("CommunityToolkit.Mvvm");
             if (boundSources.Any(source =>
                     DataSourceIdentity.IsSqlServer(source.SourceKind)
@@ -16016,8 +16032,7 @@ public partial class MainWindowViewModel : ObservableObject
 
     private int CountExportableDataGridFields(DesignControlModel control)
     {
-        var source = GetBindingSource(control.BindingSourceId);
-        return source?.Fields.Count(field => field.IsVisible) ?? 0;
+        return GetGridColumns(control).Count(field => field.IsVisible);
     }
 
     private string BuildExportDependenciesSummary()
@@ -16070,7 +16085,10 @@ public partial class MainWindowViewModel : ObservableObject
             foreach (var grid in gridControls)
             {
                 sb.AppendLine($"- {grid.Name}.ItemsSource -> {{Binding {context.ViewCollectionPropertyName}}}");
-                sb.AppendLine($"- {grid.Name}.SelectedItem -> {{Binding {context.SelectedItemPropertyName}, Mode=TwoWay}}");
+                if (UsesSourceSelection(grid))
+                    sb.AppendLine($"- {grid.Name}.SelectedItem -> {{Binding {context.SelectedItemPropertyName}, Mode=TwoWay}}");
+                else
+                    sb.AppendLine($"- {grid.Name}.SelectedItem — локальный выбор строки");
             }
 
             if (textBoxControls.Count > 0)
@@ -18523,16 +18541,19 @@ public partial class MainWindowViewModel : ObservableObject
 
     private IReadOnlyList<BindingFieldModel> GetFilterableFieldsForContext(CrudGenerationContext context)
     {
-        var hasFilterGrid = Controls.Any(control =>
+        var filterGrids = Controls.Where(control =>
             control.Type == DesignerControlTypes.DataGrid
             && control.ShowFilterRow
-            && string.Equals(control.BindingSourceId, context.Source.Id, StringComparison.OrdinalIgnoreCase));
+            && string.Equals(control.BindingSourceId, context.Source.Id, StringComparison.OrdinalIgnoreCase)).ToList();
 
-        if (!hasFilterGrid)
+        if (filterGrids.Count == 0)
             return Array.Empty<BindingFieldModel>();
 
+        // A column can be visible in one local layout while hidden in the default schema.
+        var locallyVisible = filterGrids.Where(g => g.DataGridColumns != null)
+            .SelectMany(g => g.DataGridColumns!).Where(f => f.IsVisible).Select(f => f.Path).ToHashSet(StringComparer.Ordinal);
         return OrderBindingFieldsForDisplay(context.Fields)
-            .Where(CanFilterBindingField)
+            .Where(field => field.AllowFilter && (field.IsVisible || locallyVisible.Contains(field.Path)))
             .GroupBy(field => field.Path, StringComparer.OrdinalIgnoreCase)
             .Select(group => group.First())
             .ToList();
@@ -19264,9 +19285,10 @@ public partial class MainWindowViewModel : ObservableObject
                 && DescriptorDeclaresProperty(control, nameof(DesignControlModel.BindingSourceId)));
     }
 
-    private static bool HasVisibleBindingFields(BindingSourceModel source)
+    private bool HasVisibleBindingFields(BindingSourceModel source)
     {
-        return source.Fields.Any(field => field.IsVisible && !string.IsNullOrWhiteSpace(field.Path));
+        return source.Fields.Any(field => field.IsVisible && !string.IsNullOrWhiteSpace(field.Path)) ||
+            Controls.Any(c => c.BindingSourceId == source.Id && c.DataGridColumns?.Any(f => f.IsVisible) == true);
     }
 
     private bool ShouldGenerateRuntimeBindingForSource(BindingSourceModel? source)
@@ -20558,9 +20580,9 @@ public partial class MainWindowViewModel : ObservableObject
     {
         var exportName = GetExportControlName(control);
         var source = GetBindingSource(control.BindingSourceId);
-        var visibleFields = source is null
-            ? new List<BindingFieldModel>()
-            : OrderBindingFieldsForDisplay(source.Fields.Where(field => field.IsVisible)).ToList();
+        if (control.DataGridColumns is { } layout && (source == null || !DataGridColumnLayout.MatchesSchema(layout, source)))
+            throw new InvalidOperationException($"Таблица «{control.Name}». Проверьте привязку колонок к полям источника.");
+        var visibleFields = GetGridColumns(control).Where(field => field.IsVisible).ToList();
         var hasWrappedTextColumns = visibleFields.Any(field => field.ColumnKind == "Template" ||
             string.Equals(BindingFieldModel.NormalizeTextWrapping(field.TextWrapping), BindingFieldModel.TextWrappingWrap, StringComparison.Ordinal));
         var sortedFields = source?.Fields
@@ -20586,7 +20608,7 @@ public partial class MainWindowViewModel : ObservableObject
         var itemsSourcePath = shouldGenerateRuntimeBindingForSource
             ? crudContext?.ViewCollectionPropertyName ?? source?.Path ?? ""
             : "";
-        var selectedItemPath = shouldGenerateRuntimeBindingForSource
+        var selectedItemPath = shouldGenerateRuntimeBindingForSource && UsesSourceSelection(control)
             ? crudContext?.SelectedItemPropertyName ?? ""
             : "";
         var itemsSource = string.IsNullOrWhiteSpace(itemsSourcePath) ? "" : $" ItemsSource=\"{{Binding {EscapeXml(itemsSourcePath)}}}\"";
@@ -21420,6 +21442,7 @@ public partial class MainWindowViewModel : ObservableObject
             AutoGenerateColumns = control.AutoGenerateColumns,
             ItemTemplate = control.ItemTemplate,
             BindingSourceId = control.BindingSourceId,
+            DataGridColumns = control.DataGridColumns?.Select(ToBindingFieldFileModel).ToList(),
             TextBindingPath = control.TextBindingPath,
             GeneratedButtonActionKey = control.GeneratedButtonActionKey,
             DataGridGlowColor = control.DataGridGlowColor,
@@ -21663,6 +21686,7 @@ public partial class MainWindowViewModel : ObservableObject
             AutoGenerateColumns = controlFile.AutoGenerateColumns,
             ItemTemplate = controlFile.ItemTemplate,
             BindingSourceId = controlFile.BindingSourceId,
+            DataGridColumns = controlFile.DataGridColumns?.Select(FromBindingFieldFileModel).ToList(),
             TextBindingPath = controlFile.TextBindingPath,
             GeneratedButtonActionKey = controlFile.GeneratedButtonActionKey,
             DataGridGlowColor = string.IsNullOrWhiteSpace(controlFile.DataGridGlowColor)
@@ -22389,6 +22413,8 @@ public partial class MainWindowViewModel : ObservableObject
     private static bool IsControlDataGridBehaviorChanged(DesignerControlFileModel previous, DesignerControlFileModel current)
     {
         return previous.AutoGenerateColumns != current.AutoGenerateColumns
+            || (previous.DataGridColumns != null || current.DataGridColumns != null)
+                && JsonSerializer.Serialize(previous.DataGridColumns, JsonOptions) != JsonSerializer.Serialize(current.DataGridColumns, JsonOptions)
             || previous.ShowFilterRow != current.ShowFilterRow
             || previous.FilterMode != current.FilterMode
             || previous.ShowGroupPanel != current.ShowGroupPanel

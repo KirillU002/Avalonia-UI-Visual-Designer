@@ -136,6 +136,8 @@ public class DesignerControlFileModel
     public bool ShowGridLines { get; set; } = true;
     public bool AutoGenerateColumns { get; set; }
     public string BindingSourceId { get; set; } = "";
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public List<BindingFieldFileModel>? DataGridColumns { get; set; }
     public string TextBindingPath { get; set; } = "";
     public string GeneratedButtonActionKey { get; set; } = "";
     public string DataGridRowBackground { get; set; } = "#FFFFFF";
@@ -231,8 +233,9 @@ public class BindingSourceFileModel
     public List<BindingFieldFileModel> Fields { get; set; } = new();
 }
 
-public class BindingFieldFileModel
+public class BindingFieldFileModel : IGridFieldSchema
 {
+    internal BindingFieldFileModel ForDisplay() => (BindingFieldFileModel)MemberwiseClone();
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
     public string? ColumnKind { get; set; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]

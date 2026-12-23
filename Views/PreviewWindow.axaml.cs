@@ -120,6 +120,7 @@ public partial class PreviewWindow : Window
         : this(registry, showRuntimeBadge)
     {
         _document = document ?? throw new ArgumentNullException(nameof(document));
+        PrepareGridColumns();
         ApplyWindowSettings();
     }
 
@@ -144,6 +145,7 @@ public partial class PreviewWindow : Window
     {
         _exportedAxamlPreview = exportedAxamlPreview ?? throw new ArgumentNullException(nameof(exportedAxamlPreview));
         _document = exportedAxamlPreview.Document ?? throw new ArgumentNullException(nameof(exportedAxamlPreview.Document));
+        PrepareGridColumns();
         _currentFormId = exportedAxamlPreview.ActiveFormId;
         foreach (var form in exportedAxamlPreview.ProjectForms)
             if (!string.IsNullOrWhiteSpace(form.Id)) _projectFormsById[form.Id] = form;
@@ -496,6 +498,7 @@ public partial class PreviewWindow : Window
 
     private void ApplyExportedAxamlPreviewData(Control root, string axaml)
     {
+        _gridRowsBySource.Clear();
         var bindings = ParseExportedAxamlDataGridBindings(axaml);
         if (bindings.Count > 0)
         {
@@ -529,17 +532,26 @@ public partial class PreviewWindow : Window
                     continue;
 
                 var expectedMode = ResolveDataGridPreviewMode(source);
-                var rows = ResolveExportedAxamlPreviewRows(source, control, expectedMode, out var appliedMode);
-                var view = BuildExportedAxamlDataGridView(source, binding, rows);
-                var previewRows = new ObservableCollection<Dictionary<string, string>>(view.Cast<DataRowView>().Select(row =>
-                    view.Table!.Columns.Cast<DataColumn>().ToDictionary(column => column.ColumnName,
-                        column => Convert.ToString(row[column.ColumnName], CultureInfo.InvariantCulture) ?? "", StringComparer.Ordinal)));
+                var appliedMode = expectedMode.Mode;
+                var schema = _gridFieldsBySource.GetValueOrDefault(source.Id);
+                if (!_gridRowsBySource.TryGetValue(source.Id, out var previewRows))
+                {
+                    var rows = ResolveExportedAxamlPreviewRows(source, control, expectedMode, out appliedMode, schema);
+                    var view = BuildExportedAxamlDataGridView(source, binding, rows, schema);
+                    previewRows = new ObservableCollection<Dictionary<string, string>>(view.Cast<DataRowView>().Select(row =>
+                        view.Table!.Columns.Cast<DataColumn>().ToDictionary(column => column.ColumnName,
+                            column => Convert.ToString(row[column.ColumnName], CultureInfo.InvariantCulture) ?? "", StringComparer.Ordinal)));
+                    if (schema != null) _gridRowsBySource.Add(source.Id, previewRows);
+                }
+                // The filter changes the membership of a grid's view, never the source.
+                if (schema != null && control.ShowFilterRow)
+                    previewRows = new ObservableCollection<Dictionary<string, string>>(previewRows);
                 grid.ItemsSource = previewRows;
-                AttachDataGridPreviewContext(grid, control, rows.Count);
+                AttachDataGridPreviewContext(grid, control, previewRows.Count);
                 WireAxamlDataGridView(grid, control, source, previewRows);
                 Debug.WriteLine(
                     "AXAML_PREVIEW_DATAGRID_ITEMSSOURCE_APPLIED " +
-                    $"grid={binding.Name}; itemsSource={binding.ItemsSourcePath}; rows={rows.Count}; columns={binding.Columns.Count}");
+                    $"grid={binding.Name}; itemsSource={binding.ItemsSourcePath}; rows={previewRows.Count}; columns={binding.Columns.Count}");
                 if (expectedMode.Mode != appliedMode)
                 {
                     Debug.WriteLine(
@@ -547,11 +559,11 @@ public partial class PreviewWindow : Window
                         $"grid={binding.Name}; previewMode={appliedMode}; exportMode={expectedMode.Mode}; reason={expectedMode.Reason}");
                 }
 
-                LogExportedAxamlDataGridStructure(grid, binding.Name, control, source, rows.Count);
+                LogExportedAxamlDataGridStructure(grid, binding.Name, control, GetGridColumns(control), previewRows.Count);
             }
         }
 
-        foreach (var control in PreviewDataGrids.Where(c => GetBindingSource(c.BindingSourceId)?.Fields.Any(f => f.IsVisible && !string.IsNullOrWhiteSpace(f.Path)) != true))
+        foreach (var control in PreviewDataGrids.Where(c => !HasVisibleGridColumns(c, GetBindingSource(c.BindingSourceId))))
         {
             var grid = EnumerateRuntimePreviewDataGrids(root).FirstOrDefault(g => g.Name == PreviewControlName(control));
             if (grid is null) continue;
@@ -658,9 +670,10 @@ public partial class PreviewWindow : Window
         BindingSourceFileModel source,
         DesignerControlFileModel control,
         DataGridRuntimeDataModeResolution expectedMode,
-        out DataGridRuntimeDataMode appliedMode)
+        out DataGridRuntimeDataMode appliedMode,
+        IReadOnlyList<BindingFieldFileModel>? gridFields = null)
     {
-        var visibleFields = OrderBindingFieldsForDisplay(source.Fields.Where(field => field.IsVisible)).ToList();
+        var visibleFields = gridFields ?? OrderBindingFieldsForDisplay(source.Fields.Where(field => field.IsVisible)).ToList();
         if (TryGetCachedPreviewRows(source.Id, out var cachedRows, out var dataKind))
         {
             var cachedIsRealData = string.Equals(dataKind, "RealData", StringComparison.OrdinalIgnoreCase);
@@ -706,11 +719,11 @@ public partial class PreviewWindow : Window
         DataGrid grid,
         string gridName,
         DesignerControlFileModel control,
-        BindingSourceFileModel source,
+        IEnumerable<BindingFieldFileModel> fields,
         int rowCount)
     {
         var host = grid.GetLogicalParent() as Grid;
-        var groupedFields = source.Fields.Any(field => field.IsVisible && field.GroupOrder >= 0);
+        var groupedFields = fields.Any(field => field.IsVisible && field.GroupOrder >= 0);
         var expectsGroupPanel = control.AllowGrouping && (control.ShowGroupPanel || groupedFields);
         var groupPanelRow = expectsGroupPanel ? 0 : -1;
         var filterRow = control.ShowFilterRow ? (expectsGroupPanel ? 1 : 0) : -1;
@@ -727,9 +740,10 @@ public partial class PreviewWindow : Window
     private DataView BuildExportedAxamlDataGridView(
         BindingSourceFileModel source,
         ExportedAxamlDataGridBinding binding,
-        IReadOnlyList<Dictionary<string, string>> rows)
+        IReadOnlyList<Dictionary<string, string>> rows,
+        IReadOnlyList<BindingFieldFileModel>? gridFields = null)
     {
-        var fields = OrderBindingFieldsForDisplay(source.Fields.Where(field => field.IsVisible)).ToList();
+        var fields = gridFields ?? OrderBindingFieldsForDisplay(source.Fields.Where(field => field.IsVisible)).ToList();
         IReadOnlyDictionary<string, string>? names = null;
         if (_exportedAxamlPreview?.DataGridFieldPaths.TryGetValue(source.Id, out var mapped) == true) names = mapped;
         else if (_exportedAxamlPreview?.PostgreSqlFieldPaths.TryGetValue(source.Id, out var pgMapped) == true) names = pgMapped;
@@ -1055,7 +1069,7 @@ public partial class PreviewWindow : Window
             }
             var referencedIds = _document.Controls.Select(c => c.BindingSourceId).ToHashSet(StringComparer.Ordinal);
             var sources = _document.BindingSources.Where(s => referencedIds.Contains(s.Id))
-                .Select(CreateRuntimeBindingSourceModel).Where(PreviewRowsLoader.CanLoad).DistinctBy(DataSourceIdentity.BuildKey).ToList();
+                .Select(CreateGridLoadSource).Where(PreviewRowsLoader.CanLoad).DistinctBy(DataSourceIdentity.BuildKey).ToList();
             foreach (var source in sources)
             {
                 var key = DataSourceIdentity.BuildKey(source);
@@ -1134,7 +1148,7 @@ public partial class PreviewWindow : Window
         if (!_previewRowsBySourceKey.TryGetValue(sourceKey, out var cached))
             return false;
 
-        var signature = PreviewRowsLoader.BuildSignature(CreateRuntimeBindingSourceModel(source));
+        var signature = PreviewRowsLoader.BuildSignature(CreateGridLoadSource(source));
         if (!string.Equals(cached.Signature, signature, StringComparison.Ordinal))
         {
             _previewRowsBySourceKey.Remove(sourceKey);
@@ -1245,6 +1259,7 @@ public partial class PreviewWindow : Window
         try
         {
             _isRenderingDocument = true;
+            _gridRowsBySource.Clear();
             BeginPreviewBuild();
 
             if (_document.LayoutSemanticsVersion == 2)
@@ -2428,7 +2443,7 @@ public partial class PreviewWindow : Window
     {
         // Для окна предпросмотра таблица тоже рисуется кастомно:
         // так проще обеспечить одинаковый внешний вид с дизайнером и прокрутку по колесу.
-        var fields = GetBindingFields(control.BindingSourceId).ToList();
+        var fields = GetGridColumns(control).ToList();
         var groupedFields = control.AllowGrouping
             ? fields
                 .Where(field => field.GroupOrder >= 0)
@@ -2727,7 +2742,7 @@ public partial class PreviewWindow : Window
 
     private Control CreateRuntimeDataGridPreview(DesignerControlFileModel control)
     {
-        var fields = GetBindingFields(control.BindingSourceId).ToList();
+        var fields = GetGridColumns(control).ToList();
         var groupedFields = control.AllowGrouping
             ? fields
                 .Where(field => field.GroupOrder >= 0)
@@ -2738,7 +2753,7 @@ public partial class PreviewWindow : Window
         var visibleFields = fields.Where(field => field.IsVisible).ToList();
         var showGroupPanel = control.AllowGrouping && (control.ShowGroupPanel || groupedFields.Count > 0);
 
-        if (GetBindingSource(control.BindingSourceId) is null)
+        if (GetBindingSource(control.BindingSourceId) is not { } previewBindingSource)
             return EmptyRuntimeDataGrid(control, "Источник данных не выбран.");
 
         if (fields.Count == 0)
@@ -2770,14 +2785,25 @@ public partial class PreviewWindow : Window
         var rowForegroundColor = ParseColor(
             ResolvePreviewDesignColor(control.DataGridRowForeground, "#0F172A", tokens, ThemeResourceKeys.TextBrush),
             tokens[ThemeResourceKeys.TextBrush]);
-        var previewBindingSource = GetBindingSource(control.BindingSourceId);
         var hasCachedPreviewRows = TryGetCachedPreviewRows(control.BindingSourceId, out var cachedPreviewRows, out var previewRowsDataKind);
-        var suppressSyntheticRows = !hasCachedPreviewRows && ShouldSuppressSyntheticRowsForPreview(previewBindingSource);
-        var sourceRows = hasCachedPreviewRows
-            ? ClonePreviewWindowRows(cachedPreviewRows)
-            : suppressSyntheticRows
-                ? new List<Dictionary<string, string>>()
-                : BuildPreviewWindowRows(visibleFields, Math.Max(24, (int)Math.Ceiling(control.Height / Math.Max(18, control.DataGridRowHeight)) + 8));
+        var schema = _gridFieldsBySource.GetValueOrDefault(previewBindingSource.Id);
+        var suppressSyntheticRows = !hasCachedPreviewRows && (schema == null
+            ? ShouldSuppressSyntheticRowsForPreview(previewBindingSource)
+            : ResolveDataGridPreviewMode(previewBindingSource).Mode != DataGridRuntimeDataMode.Demo);
+        List<Dictionary<string, string>> sourceRows;
+        if (_gridRowsBySource.TryGetValue(previewBindingSource.Id, out var sharedRows))
+            sourceRows = sharedRows.ToList();
+        else
+        {
+            sourceRows = hasCachedPreviewRows ? ClonePreviewWindowRows(cachedPreviewRows)
+                : suppressSyntheticRows ? new List<Dictionary<string, string>>()
+                : BuildPreviewWindowRows(schema ?? visibleFields, Math.Max(24, (int)Math.Ceiling(control.Height / Math.Max(18, control.DataGridRowHeight)) + 8));
+            if (schema != null)
+            {
+                sharedRows = new ObservableCollection<Dictionary<string, string>>(sourceRows);
+                _gridRowsBySource.Add(previewBindingSource.Id, sharedRows);
+            }
+        }
         TracePreviewWindowDataMode(control, previewBindingSource, sourceRows.Count, hasCachedPreviewRows, suppressSyntheticRows, previewRowsDataKind);
         if (suppressSyntheticRows)
         {
@@ -2786,15 +2812,22 @@ public partial class PreviewWindow : Window
                 $"grid={control.Name}; sourceKey={DataSourceIdentity.BuildKey(previewBindingSource)}; reason=real-source-awaiting-preview-rows");
         }
         var filterValues = GetPreviewDataGridFilterValues(control.Id);
-        var visibleRows = new ObservableCollection<Dictionary<string, string>>();
+        var direct = sharedRows != null && !control.ShowFilterRow && filterValues.Count == 0 && groupedFields.Count == 0;
+        var visibleRows = direct ? sharedRows! : new ObservableCollection<Dictionary<string, string>>();
         var collectionView = CreateRuntimeDataGridCollectionView(visibleRows, groupedFields);
         var currentSummaryRows = new List<Dictionary<string, string>>();
         Action refreshFooter = () => { };
 
         void RefreshRows()
         {
+            if (direct)
+            {
+                currentSummaryRows = sourceRows;
+                refreshFooter();
+                return;
+            }
             var filteredRows = ApplyPreviewWindowFilter(
-                ClonePreviewWindowRows(sourceRows),
+                sharedRows == null ? ClonePreviewWindowRows(sourceRows) : sourceRows,
                 visibleFields,
                 filterValues,
                 control.FilterMode);
@@ -3211,7 +3244,7 @@ public partial class PreviewWindow : Window
         if (string.IsNullOrWhiteSpace(path))
             return false;
 
-        field = GetBindingFields(control.BindingSourceId)
+        field = GetGridColumns(control)
             .FirstOrDefault(item => string.Equals(item.Path, path, StringComparison.OrdinalIgnoreCase));
 
         return field is { IsVisible: true };
@@ -3227,7 +3260,7 @@ public partial class PreviewWindow : Window
         if (string.IsNullOrWhiteSpace(path))
             return false;
 
-        field = GetBindingFields(control.BindingSourceId)
+        field = GetGridColumns(control)
             .FirstOrDefault(item => string.Equals(item.Path, path, StringComparison.OrdinalIgnoreCase));
 
         return field is { GroupOrder: >= 0 };
@@ -3238,7 +3271,7 @@ public partial class PreviewWindow : Window
         if (!control.AllowGrouping)
             return;
 
-        var fields = GetBindingFields(control.BindingSourceId).ToList();
+        var fields = GetGridColumns(control).ToList();
         var field = fields.FirstOrDefault(item => string.Equals(item.Path, targetField.Path, StringComparison.OrdinalIgnoreCase));
         if (field is null)
             return;
@@ -3260,7 +3293,7 @@ public partial class PreviewWindow : Window
 
     private void RemovePreviewWindowDataGridGroup(DesignerControlFileModel control, BindingFieldFileModel targetField)
     {
-        var fields = GetBindingFields(control.BindingSourceId).ToList();
+        var fields = GetGridColumns(control).ToList();
         var field = fields.FirstOrDefault(item => string.Equals(item.Path, targetField.Path, StringComparison.OrdinalIgnoreCase));
         if (field is null || field.GroupOrder < 0)
             return;
@@ -3272,7 +3305,7 @@ public partial class PreviewWindow : Window
 
     private void ClearPreviewWindowDataGridGrouping(DesignerControlFileModel control)
     {
-        var fields = GetBindingFields(control.BindingSourceId).ToList();
+        var fields = GetGridColumns(control).ToList();
         if (!fields.Any(field => field.GroupOrder >= 0))
             return;
 
@@ -3394,7 +3427,7 @@ public partial class PreviewWindow : Window
 
     private Control CreateModernDataGridPreviewCore(DesignerControlFileModel control)
     {
-        var fields = GetBindingFields(control.BindingSourceId).ToList();
+        var fields = GetGridColumns(control).ToList();
         var groupedFields = control.AllowGrouping
             ? fields
                 .Where(field => field.GroupOrder >= 0)
@@ -3811,7 +3844,7 @@ public partial class PreviewWindow : Window
         if (!CanPreviewDataGridSort(targetField))
             return;
 
-        var fields = GetBindingFields(control.BindingSourceId).ToList();
+        var fields = GetGridColumns(control).ToList();
         if (!fields.Contains(targetField))
             return;
 
