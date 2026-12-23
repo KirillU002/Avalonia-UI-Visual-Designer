@@ -1,0 +1,138 @@
+// Run the controlled Grid and Canvas projects emitted by --phase8c-checks.
+// Only their own MainWindow.axaml supplies the column bindings being tested.
+using System;
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Linq;
+using Avalonia;
+using Avalonia.Collections;
+using Avalonia.Controls;
+using Avalonia.Markup.Xaml.Styling;
+using Avalonia.Themes.Fluent;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
+
+namespace Phase8C7;
+
+public class App : Application
+{
+    public override void Initialize()
+    {
+        Styles.Add(new FluentTheme());
+        Styles.Add(new StyleInclude(new Uri("avares://Phase8C7/"))
+        {
+            Source = new Uri("avares://Avalonia.Controls.DataGrid/Themes/Fluent.xaml")
+        });
+    }
+}
+
+public partial class MainWindow : Window
+{
+    public MainWindow() => InitializeComponent();
+    public DataGrid Grid => DataGrid1;
+}
+
+public sealed class Row(string title, bool approved) : INotifyPropertyChanged
+{
+    private string _title = title;
+    private bool _approved = approved;
+    public string Title
+    {
+        get => _title;
+        set { _title = value; PropertyChanged?.Invoke(this, new(nameof(Title))); }
+    }
+    public bool Approved
+    {
+        get => _approved;
+        set { _approved = value; PropertyChanged?.Invoke(this, new(nameof(Approved))); }
+    }
+    public event PropertyChangedEventHandler PropertyChanged;
+}
+
+public static class Program
+{
+    [STAThread]
+    public static int Main()
+    {
+        AppBuilder.Configure<App>().UsePlatformDetect().SetupWithoutStarting();
+        var window = new MainWindow { ShowInTaskbar = false, ShowActivated = false, Position = new PixelPoint(-3000, -3000) };
+        try
+        {
+            var grid = window.Grid;
+            var alice = new Row("Alice", true);
+            var bob = new Row("Bob", false);
+            grid.ItemsSource = new DataGridCollectionView(new ObservableCollection<Row> { alice, bob });
+            window.Show();
+            Layout();
+            if (grid.Columns.Count != 2 || grid.Columns[0] is not DataGridTextColumn text ||
+                grid.Columns[1] is not DataGridCheckBoxColumn flag)
+                throw new InvalidOperationException("Expected native text and checkbox columns.");
+
+            Verify(alice, "Alice", true);
+            Verify(bob, "Bob", false);
+
+            var input = Begin<TextBox>(alice, text);
+            if (input.Text != "Alice") throw new InvalidOperationException("Incorrect text editor value.");
+            input.SetCurrentValue(TextBox.TextProperty, "Alice edited");
+            Commit();
+            Verify(alice, "Alice edited", true);
+            Verify(bob, "Bob", false);
+            Console.WriteLine("PASS TextBox -> Alice.Title");
+
+            var check = Begin<CheckBox>(bob, flag);
+            if (check.IsChecked != false) throw new InvalidOperationException("Incorrect checkbox editor value.");
+            check.SetCurrentValue(CheckBox.IsCheckedProperty, (bool?)true);
+            Commit();
+            Verify(alice, "Alice edited", true);
+            Verify(bob, "Bob", true);
+            Console.WriteLine("PASS CheckBox -> Bob.Approved");
+            return 0;
+
+            void Layout()
+            {
+                window.UpdateLayout();
+                Dispatcher.UIThread.RunJobs();
+                window.UpdateLayout();
+            }
+
+            T Cell<T>(Row row) where T : Control
+            {
+                var cell = grid.GetVisualDescendants().OfType<T>().Single(c =>
+                    ReferenceEquals(c.DataContext, row) && c.GetVisualAncestors().OfType<DataGridCell>().Any());
+                if (!cell.IsEffectivelyVisible || cell.Bounds.Width <= 0 || cell.Bounds.Height <= 0)
+                    throw new InvalidOperationException($"Missing realized {typeof(T).Name} for {row.Title}");
+                return cell;
+            }
+
+            void Verify(Row row, string expectedTitle, bool expectedApproved)
+            {
+                if (row.Title != expectedTitle || row.Approved != expectedApproved)
+                    throw new InvalidOperationException($"Object is {row.Title}/{row.Approved}, expected {expectedTitle}/{expectedApproved}.");
+                var title = Cell<TextBlock>(row).Text;
+                var approved = Cell<CheckBox>(row).IsChecked;
+                if (title != expectedTitle || approved != expectedApproved)
+                    throw new InvalidOperationException($"UI is {title}/{approved}, expected {expectedTitle}/{expectedApproved}.");
+                Console.WriteLine($"PASS row {title} {approved}");
+            }
+
+            T Begin<T>(Row row, DataGridColumn column) where T : Control
+            {
+                grid.SelectedItem = row;
+                grid.CurrentColumn = column;
+                if (!grid.BeginEdit()) throw new InvalidOperationException($"BeginEdit failed for {column.Header}.");
+                Layout();
+                if (!ReferenceEquals(grid.SelectedItem, row) || !ReferenceEquals(grid.CurrentColumn, column))
+                    throw new InvalidOperationException("Unexpected editing target.");
+                return Cell<T>(row);
+            }
+
+            void Commit()
+            {
+                if (!grid.CommitEdit()) throw new InvalidOperationException("DataGrid rejected cell commit.");
+                Layout();
+            }
+        }
+        catch (Exception ex) { Console.WriteLine("FAIL " + ex); return 1; }
+        finally { window.Close(); }
+    }
+}

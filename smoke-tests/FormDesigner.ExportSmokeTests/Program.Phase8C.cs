@@ -35,6 +35,232 @@ internal static partial class Program
         var passed = 0;
         var failed = 0;
 
+        const string titleBinding = "{Binding Title, Mode=TwoWay}";
+        const string flagBinding = "{Binding Approved, Mode=TwoWay}";
+        const string bindingNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+
+        static bool OffersBinding(DataGridColumnEditorWindow editor, int id) =>
+            editor.GetVisualDescendants().OfType<TextBox>().Any(b => AutomationProperties.GetAutomationId(b) == $"column/Customers/{id}/Binding");
+
+        static void ApplyBinding(DataGridColumnEditorWindow editor)
+        {
+            ClickAction(editor, "Применить");
+            if (editor.IsVisible) throw new Exception(string.Join(" ", editor.GetVisualDescendants().OfType<TextBlock>().Select(t => t.Text)));
+        }
+
+        Check("BindingSharedRootDeclaration", f =>
+        {
+            var original = MoveDocument("<DataGridTextColumn/>", "<DataGridCheckBoxColumn/>", "");
+            var first = original.Replace("<Window ", "<Window xmlns:x=\"" + bindingNs + "\" ")
+                .Replace("TextColumn/>", "TextColumn x:CompileBindings=\"False\" Binding=\"" + titleBinding + "\"/>");
+            var both = first.Replace("CheckBoxColumn/>", "CheckBoxColumn x:CompileBindings=\"False\" Binding=\"" + flagBinding + "\"/>");
+
+            var imported = new AxamlImportService().Import(original, path);
+            imported.Document.StyleSourceValues = new()
+            {
+                ["column/Customers/0/Binding"] = titleBinding, ["column/Customers/1/Binding"] = flagBinding
+            };
+            var edits = AxamlStyleValues.Edits(imported.RoundTripDocument, imported.Document);
+            RequireCapability(edits.Count == 3 && edits.All(e => e.Length == 0) &&
+                AxamlPatchWriter.ApplyEdits(original, edits) == both, "Standalone scalar edits lost the shared root prefix.");
+
+            Load(f, original);
+            var vm = f.Vm;
+            foreach (var (index, value, expected) in new[] { (0, titleBinding, first), (1, flagBinding, both) })
+            {
+                var editor = OpenColumns(f);
+                Field(editor, index, "Binding").Text = value;
+                ApplyBinding(editor);
+                RequireCapability(Text4C(vm) == expected, "The second column must reuse the first declaration.");
+                vm.MarkAxamlRoundTripSaved(path, expected);
+            }
+            foreach (var (redo, expected) in new[] { (false, first), (false, original), (true, first), (true, both) })
+            {
+                GridEditorUndo(vm, redo);
+                RequireCapability(Text4C(vm) == expected, "Undo/Redo removed a shared prefix too early or left an unused declaration.");
+                vm.MarkAxamlRoundTripSaved(path, expected);
+            }
+        });
+
+        Check("BindingRootAliases", f =>
+        {
+            const string first = "<DataGridTextColumn Header='Title'   />";
+            const string second = "<DataGridCheckBoxColumn Header='Active'></DataGridCheckBoxColumn>";
+            var original = MoveDocument(first, second, "<!-- tail -->")
+                .Replace("<Window ", "<Window xmlns:q='" + bindingNs + "' xmlns:x='urn:occupied' ");
+            Load(f, original);
+            var vm = f.Vm;
+            var editor = OpenColumns(f);
+            Field(editor, 0, "Binding").Text = titleBinding;
+            Field(editor, 1, "Binding").Text = flagBinding;
+            ApplyBinding(editor);
+            var expected = original.Replace("Header='Title'", "Header='Title' q:CompileBindings=\"False\" Binding='" + titleBinding + "'")
+                .Replace("Header='Active'", "Header='Active' q:CompileBindings=\"False\" Binding='" + flagBinding + "'");
+            var patch = vm.CreateActiveAxamlPatch(original);
+            RequireCapability(patch.Edits.Count == 2 && patch.Edits.All(e => e.Length == 0) && Text4C(vm) == expected,
+                "The root alias, quotes, paired tag or surrounding AXAML changed.");
+            vm.MarkAxamlRoundTripSaved(path, expected);
+            GridEditorUndo(vm);
+            RequireCapability(Text4C(vm) == original, "Undo removed user namespaces or kept generated directives.");
+            vm.MarkAxamlRoundTripSaved(path, original);
+            GridEditorUndo(vm, redo: true);
+            RequireCapability(Text4C(vm) == expected, "Alias Redo changed source.");
+        });
+
+        Check("BindingCompiledContext", f =>
+        {
+            var original = MoveDocument("<DataGridTextColumn Header='Compiled'/>",
+                "<DataGridCheckBoxColumn q:CompileBindings='False' Header='Explicit'/>",
+                "<DataGridTextColumn Binding='{CompiledBinding Title}'/>")
+                .Replace("<Window ", "<Window xmlns:q='" + bindingNs + "' q:CompileBindings='True' ");
+            Load(f, original);
+            var editor = OpenColumns(f);
+            RequireCapability(!OffersBinding(editor, 0) && OffersBinding(editor, 1) && !OffersBinding(editor, 2),
+                "A compiled scope was silently overridden or an explicit local False ignored.");
+            Field(editor, 1, "Binding").Text = flagBinding;
+            ApplyBinding(editor);
+            var expected = original.Replace("Header='Explicit'", "Header='Explicit' Binding='" + flagBinding + "'");
+            RequireCapability(Text4C(f.Vm) == expected, "User directive was duplicated.");
+            f.Vm.MarkAxamlRoundTripSaved(path, expected);
+            GridEditorUndo(f.Vm);
+            RequireCapability(Text4C(f.Vm) == original, "Undo removed the original CompileBindings directive.");
+            var escaped = original.Replace(bindingNs, bindingNs[..^1] + "&#108;");
+            Load(f, escaped);
+            editor = OpenColumns(f);
+            RequireCapability(!OffersBinding(editor, 0) && !OffersBinding(editor, 1) && Text4C(f.Vm) == escaped,
+                "Unresolved compile directives must never trigger implicit reflection binding.");
+            ClickAction(editor, "Отмена");
+        });
+
+        Check("BindingOccupiedAndOpaque", f =>
+        {
+            var protectedTags = new[]
+            {
+                "<DataGridTextColumn Binding='{Binding Title, Converter={StaticResource C}}'/>",
+                "<DataGridCheckBoxColumn Binding='{custom:Unknown Approved}'/>",
+                "<DataGridTextColumn custom:Binding='Title'/>",
+                "<DataGridTextColumn DataGridBoundColumn.Binding='{DynamicResource Display}'/>",
+                "<DataGridCheckBoxColumn><DataGridBoundColumn.Binding><Binding Path='Approved'/></DataGridBoundColumn.Binding></DataGridCheckBoxColumn>",
+                "<DataGridTextColumn Header='{Binding Title}'/>",
+                "<DataGridTextColumn><DataGridColumn.Header><TextBlock Text='{Binding Title}'/></DataGridColumn.Header></DataGridTextColumn>",
+                "<DataGridTextColumn custom:Note='KEEP'/>", "<DataGridTemplateColumn/>", "<custom:DataGridTextColumn/>",
+                "<DataGridTextColumn xmlns:x='urn:local'/>",
+                "<DataGridTextColumn Binding='{CompiledBinding Title}'/>",
+                "<DataGridTextColumn Binding='{Binding ElementName=Source, Path=Title}'/>"
+            };
+            var original = MoveDocument(string.Concat(protectedTags), "<DataGridTextColumn Header='Safe'/>", "");
+            Load(f, original);
+            var editor = OpenColumns(f);
+            RequireCapability(Enumerable.Range(0, protectedTags.Length).All(i => !OffersBinding(editor, i)),
+                "An unsupported binding or affected sibling expression became writable.");
+            Field(editor, protectedTags.Length, "Binding").Text = titleBinding;
+            ApplyBinding(editor);
+            RequireCapability(Text4C(f.Vm).Contains(string.Concat(protectedTags)), "Adding a binding changed opaque neighbours.");
+            f.Vm.MarkAxamlRoundTripSaved(path, Text4C(f.Vm));
+            GridEditorUndo(f.Vm);
+            RequireCapability(Text4C(f.Vm) == original, "Undo changed protected source.");
+        });
+
+        Check("BindingAtomicValidationAndCancel", f =>
+        {
+            var original = MoveDocument("<DataGridTextColumn/>", "<DataGridCheckBoxColumn/>", "");
+            Load(f, original);
+            var vm = f.Vm;
+            var before = vm.ActiveSession.CurrentSnapshot;
+            var editor = OpenColumns(f);
+            Field(editor, 0, "Header").Text = "Title";
+            Field(editor, 0, "Binding").Text = titleBinding;
+            foreach (var value in new[] { "{Binding}", "{CompiledBinding Active}", "{Binding Bad Path}", "{Binding Approved, Mode=3}",
+                "{Binding Approved, Converter={StaticResource Flag}}", "{Binding Path=Active, ElementName=Source}",
+                "{Binding Approved, FallbackValue=True}", "{Binding Approved, UpdateSourceTrigger = Default}",
+                "{Binding Approved, ElementName=}", "{Binding ElementName = , Path=Approved}", "{DynamicResource Flag}" })
+            {
+                Field(editor, 1, "Binding").Text = value;
+                ClickAction(editor, "Применить");
+                RequireCapability(editor.IsVisible && Text4C(vm) == original && vm.ActiveSession.CurrentSnapshot == before,
+                    "Invalid binding committed a partial column batch: " + value);
+            }
+            Field(editor, 1, "Binding").Text = flagBinding;
+            ClickAction(editor, "Отмена");
+            RequireCapability(Text4C(vm) == original && vm.ActiveSession.CurrentSnapshot == before, "Cancel changed the document.");
+        });
+
+        Check("BindingHistoryAcrossDeleteAndMove", f =>
+        {
+            const string a = "<DataGridTextColumn Header='Same' />";
+            const string b = "<DataGridTextColumn Header='Same' />";
+            var original = MoveDocument(a, b, "");
+            Load(f, original);
+            var vm = f.Vm;
+            var editor = OpenColumns(f);
+            Field(editor, 0, "Width").Text = "2*";
+            Field(editor, 0, "Binding").Text = titleBinding;
+            ApplyBinding(editor);
+            var bound = Text4C(vm);
+            var edits = vm.CreateActiveAxamlPatch().Edits;
+            RequireCapability(edits.Count == 2 && edits.All(e => e.Length == 0) &&
+                bound == original.Replace("<Window ", "<Window xmlns:x=\"" + bindingNs + "\" ")
+                    .Replace(a + "  <!--", "<DataGridTextColumn Header='Same' Width='2*' x:CompileBindings=\"False\" Binding='" + titleBinding + "' />  <!--"),
+                "Expected one namespace on the root and a single column insertion.");
+            var folder = Path.Combine(FindRepositoryRoot(), "artifacts", "universal-phase8c7", Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            File.WriteAllText(Path.Combine(folder, "MainWindow.axaml"), bound);
+            Console.WriteLine("PHASE8C7_NOX " + Path.GetFileName(folder));
+            vm.MarkAxamlRoundTripSaved(path, bound);
+            editor = OpenColumns(f);
+            Click(MoveButton(editor, 0, false));
+            ApplyBinding(editor);
+            var moved = Text4C(vm);
+            RequireCapability(moved.IndexOf(titleBinding, StringComparison.Ordinal) > moved.IndexOf("<!-- KEEP -->", StringComparison.Ordinal),
+                "A binding did not move with its column.");
+            vm.MarkAxamlRoundTripSaved(path, moved);
+            editor = OpenColumns(f);
+            RequireCapability(Field(editor, 0, "Binding").Text == titleBinding && Field(editor, 1, "Binding").Text == "",
+                "Identical headers confused the column identities.");
+            Delete(editor, 0);
+            ApplyBinding(editor);
+            var deleted = MoveDocument(a, "", "");
+            RequireCapability(Text4C(vm) == deleted, "Wrong column deleted.");
+            vm.MarkAxamlRoundTripSaved(path, deleted);
+            foreach (var expected in new[] { moved, bound, original })
+            {
+                GridEditorUndo(vm);
+                RequireCapability(Text4C(vm) == expected, "Undo after deletion lost order, binding or namespace.");
+                vm.MarkAxamlRoundTripSaved(path, expected);
+            }
+            foreach (var expected in new[] { bound, moved, deleted })
+            {
+                GridEditorUndo(vm, redo: true);
+                RequireCapability(Text4C(vm) == expected, "Redo after deletion changed source.");
+                vm.MarkAxamlRoundTripSaved(path, expected);
+            }
+        });
+
+        Check("BindingDelayedAckAndConflict", f =>
+        {
+            var original = MoveDocument("<DataGridTextColumn Header='Hello'/>", "", "");
+            Load(f, original);
+            var vm = f.Vm;
+            var editor = OpenColumns(f);
+            Field(editor, 0, "Binding").Text = titleBinding;
+            ApplyBinding(editor);
+            var sent = Text4C(vm);
+            var snapshot = vm.ActiveSession.CurrentSnapshot;
+            var external = original.Replace("Hello", "Changed");
+            RequireCapability(vm.CreateActiveAxamlPatch(external) is { CanApply: false, ExternalChangeDetected: true, Edits.Count: 0 },
+                "External changes were not protected.");
+            var stale = OpenColumns(f);
+            Field(stale, 0, "Binding").Text = "{Binding Wrong}";
+            GridEditorUndo(vm);
+            vm.MarkAxamlRoundTripSaved(path, sent, snapshot);
+            ClickAction(stale, "Применить");
+            RequireCapability(stale.IsVisible && Text4C(vm) == original && vm.HasUnsavedChanges, "Stale edit resurrected a binding.");
+            ClickAction(stale, "Отмена");
+            vm.MarkAxamlRoundTripSaved(path, original);
+            GridEditorUndo(vm, redo: true);
+            RequireCapability(Text4C(vm) == sent, "Late ACK corrupted Redo.");
+        });
+
         Check("TextColumn", f => EditColumn(f, 0, "DataGridTextColumn", "2*"));
         Check("CheckBoxColumn", f => EditColumn(f, 1, "DataGridCheckBoxColumn", "115"));
         Check("UserControl", f =>
@@ -668,7 +894,7 @@ internal static partial class Program
             ApplyDelete(editor);
             var vm = f.Vm;
             var saved = Text4C(vm);
-            RequireCapability(saved.Contains("xmlns:x="), "Missing local XAML binding scope.");
+            RequireCapability(saved.StartsWith("<Window xmlns:x=", StringComparison.Ordinal), "Missing root XAML namespace.");
             Load(f, saved);
             editor = OpenColumns(f);
             Delete(editor, 0);
@@ -787,6 +1013,58 @@ internal static partial class Program
             RequireCapability(!vm.HasUnsavedChanges && live.Columns.Count == 2 && live.Columns[0] is DataGridTextColumn &&
                 live.Columns[1] is DataGridCheckBoxColumn, "Reopen did not recover the two surviving native columns.");
             Console.WriteLine("PHASE8C6_FIXTURE " + Path.GetFileName(folder));
+        });
+
+        Check("BindingGridSaveReopen", f =>
+        {
+            var original = """
+                <Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                        x:Class="Phase8C7.MainWindow" Width="560" Height="300">
+                  <Grid>
+                    <DataGrid x:Name="DataGrid1" AutoGenerateColumns="False">
+                      <DataGrid.Columns>
+                        <DataGridTextColumn Header='Title'   />
+                        <!-- KEEP -->
+                        <DataGridCheckBoxColumn x:CompileBindings='False' Header="Approved" />
+                      </DataGrid.Columns>
+                    </DataGrid>
+                  </Grid>
+                </Window>
+                """.ReplaceLineEndings("\r\n");
+            var folder = Path.Combine(FindRepositoryRoot(), "artifacts", "universal-phase8c7", Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            var file = Path.Combine(folder, "MainWindow.axaml");
+            File.WriteAllText(file, original, new UTF8Encoding(true));
+            var bytes = File.ReadAllBytes(file);
+            OpenGridProject(f, original, file);
+            var vm = f.Vm;
+            vm.SelectSingleControl(Named4C(vm, "DataGrid1"));
+            var ownerId = vm.SelectedControl!.Id;
+            var editor = OpenColumns(f);
+            Field(editor, 0, "Binding", "DataGrid1").Text = titleBinding;
+            Field(editor, 1, "Binding", "DataGrid1").Text = flagBinding;
+            ApplyBinding(editor);
+            var expected = original.Replace("Header='Title'", "Header='Title' x:CompileBindings=\"False\" Binding='" + titleBinding + "'")
+                .Replace("Header=\"Approved\"", "Header=\"Approved\" Binding=\"" + flagBinding + "\"");
+            RequireCapability(vm.SelectedControl?.Id == ownerId && Save(f.Window, file) && File.ReadAllText(file) == expected, vm.StatusText);
+            var saved = File.ReadAllBytes(file);
+            GridEditorUndo(vm);
+            RequireCapability(Save(f.Window, file) && File.ReadAllBytes(file).SequenceEqual(bytes), "Binding Undo lost BOM, quotes or CRLF.");
+            GridEditorUndo(vm, redo: true);
+            RequireCapability(Save(f.Window, file) && File.ReadAllBytes(file).SequenceEqual(saved), "Binding Redo lost source bytes.");
+            OpenGridProject(f, File.ReadAllText(file), file);
+            vm.SelectSingleControl(Named4C(vm, "DataGrid1"));
+            editor = OpenColumns(f);
+            RequireCapability(Field(editor, 0, "Binding", "DataGrid1").Text == titleBinding &&
+                Field(editor, 1, "Binding", "DataGrid1").Text == flagBinding && !vm.HasUnsavedChanges, "Binding lost on reopen.");
+            Field(editor, 0, "Binding", "DataGrid1").Text = "{Binding Path=Name, Mode=OneWay}";
+            ApplyBinding(editor);
+            RequireCapability(Text4C(vm) == expected.Replace(titleBinding, "{Binding Path=Name, Mode=OneWay}"),
+                "Editing a reopened binding duplicated the directive.");
+            GridEditorUndo(vm);
+            RequireCapability(Text4C(vm) == expected, "Original binding scope disappeared.");
+            PrepareColumnBindingRuntime(folder, compiledByDefault: true);
+            Console.WriteLine("PHASE8C7_FIXTURE " + Path.GetFileName(folder));
         });
 
         Check("ToolboxColumnsGridSaveAndRuntime", f =>
@@ -1084,8 +1362,10 @@ internal static partial class Program
             ClickAction(editor, "Применить");
             RequireCapability(!editor.IsVisible, "A valid pair of new columns was rejected.");
             var changed = Text4C(vm);
-            var edit = vm.CreateActiveAxamlPatch(source).Edits.Single();
-            RequireCapability(edit.Length == 0 && changed.Remove(edit.Start, edit.NewText.Length) == source,
+            var edits = vm.CreateActiveAxamlPatch(source).Edits;
+            RequireCapability(edits.Count == 2 && edits.All(e => e.Length == 0) &&
+                edits[0].NewText == " xmlns:x=\"" + bindingNs + "\"" &&
+                changed.Remove(edits[0].Start, edits[0].NewText.Length).Remove(edits[1].Start, edits[1].NewText.Length) == source,
                 "The append changed existing XML, opaque templates, comments or whitespace.");
             var columns = XElement.Parse(changed).Descendants().Single(e => e.Name.LocalName == "DataGrid.Columns").Elements().ToArray();
             RequireCapability(columns.Length == 5 && columns[2].Name.LocalName == "DataGridTemplateColumn" &&
@@ -1249,8 +1529,8 @@ internal static partial class Program
             ClickAction(editor, "Применить");
             var pending = Text4C(vm);
             vm.MarkAxamlRoundTripSaved(path, sent, snapshot);
-            RequireCapability(Text4C(vm) == pending && pending.Contains("Width=\"80\" Header=\"Ready\" xmlns:x=") &&
-                pending.Contains("x:CompileBindings=\"False\" Binding=\"{Binding Ready}\""),
+            RequireCapability(Text4C(vm) == pending && pending.StartsWith("<Window xmlns:x=", StringComparison.Ordinal) &&
+                pending.Contains("Width=\"80\" Header=\"Ready\" x:CompileBindings=\"False\" Binding=\"{Binding Ready}\""),
                 "Pending fields changed order after ACK.");
             vm.MarkAxamlRoundTripSaved(path, pending);
             GridEditorUndo(vm);
@@ -1274,7 +1554,8 @@ internal static partial class Program
                 Field(editor, id, "Binding").Text = "{Binding Title}";
                 ClickAction(editor, "Применить");
                 var changed = Text4C(f.Vm);
-                RequireCapability(!editor.IsVisible && changed.Contains("<a:DataGridTextColumn xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" x:CompileBindings=\"False\" Binding=\"{Binding Title}\" />"),
+                RequireCapability(!editor.IsVisible && changed.StartsWith("<UserControl xmlns:x=\"" + bindingNs + "\" ", StringComparison.Ordinal) &&
+                    changed.Contains("<a:DataGridTextColumn x:CompileBindings=\"False\" Binding=\"{Binding Title}\" />"),
                     "The column did not inherit the collection prefix.");
                 f.Vm.MarkAxamlRoundTripSaved(path, changed);
                 GridEditorUndo(f.Vm);
@@ -1321,9 +1602,11 @@ internal static partial class Program
             Field(editor, id, "Binding").Text = "{Binding Code}";
             ClickAction(editor, "Применить");
             var patch = vm.CreateActiveAxamlPatch(original);
-            var insert = patch.Edits.Single();
-            RequireCapability(insert.Length == 0 && insert.Start == original.LastIndexOf("</DataGrid.Columns>", StringComparison.Ordinal) &&
-                insert.NewText == "<DataGridTextColumn xmlns:x1=\"http://schemas.microsoft.com/winfx/2006/xaml\" x1:CompileBindings=\"False\" Binding=\"{Binding Code}\" />",
+            var insert = patch.Edits.Last();
+            RequireCapability(patch.Edits.Count == 2 && patch.Edits.All(e => e.Length == 0) &&
+                patch.Edits[0].Start == "<Window".Length && patch.Edits[0].NewText == " xmlns:x2=\"" + bindingNs + "\"" &&
+                insert.Start == original.LastIndexOf("</DataGrid.Columns>", StringComparison.Ordinal) &&
+                insert.NewText == "<DataGridTextColumn x2:CompileBindings=\"False\" Binding=\"{Binding Code}\" />",
                 "The append changed the wrong grid or reused a foreign x prefix.");
             var snapshot = vm.ActiveSession.CurrentSnapshot;
             vm.SelectedControl!.Name = "Clients";
@@ -1740,7 +2023,21 @@ internal static partial class Program
         }
         catch (Exception ex) { Console.WriteLine("FAIL Phase8C_VsHostDeleteIpc: " + ex); failed++; }
 
-        Console.WriteLine($"Phase 8C.6 checks: {passed}/{passed + failed}");
+        try
+        {
+            AssertAddBindingIpc((window, vm, index) =>
+            {
+                var name = vm.SelectedControl!.Name;
+                var editor = OpenVsColumns(window, vm, name);
+                Field(editor, index, "Binding", name).Text = index == 0 ? titleBinding : flagBinding;
+                ApplyBinding(editor);
+            });
+            Console.WriteLine("PASS Phase8C_VsHostAddBindingIpc");
+            passed++;
+        }
+        catch (Exception ex) { Console.WriteLine("FAIL Phase8C_VsHostAddBindingIpc: " + ex); failed++; }
+
+        Console.WriteLine($"Phase 8C.7 checks: {passed}/{passed + failed}");
         return failed == 0 ? 0 : 1;
 
         static string MoveDocument(string a, string b, string c) => $"""

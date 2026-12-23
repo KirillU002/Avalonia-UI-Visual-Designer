@@ -139,9 +139,10 @@ public sealed partial class AxamlPatchWriter
             AppendNewControlInsert(source, roundTripDocument, addedControls, edits);
         }
 
+        var namespacePlan = new AxamlInsertionNamespaces(roundTripDocument);
         try
         {
-            foreach (var edit in AxamlStyleValues.Edits(roundTripDocument, document))
+            foreach (var edit in AxamlStyleValues.Edits(roundTripDocument, document, null, namespacePlan))
             {
                 // A new owner attribute and expansion of its '/>' share one
                 // offset. The VS text buffer requires one edit at this point.
@@ -150,6 +151,7 @@ public sealed partial class AxamlPatchWriter
                 if (insertion < 0) edits.Add(edit);
                 else edits[insertion] = edit with { NewText = edits[insertion].NewText + edit.NewText };
             }
+            namespacePlan.CompleteScalarEdits(edits);
         }
         catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or FormatException or System.Xml.XmlException or OverflowException)
         {
@@ -177,6 +179,7 @@ public sealed partial class AxamlPatchWriter
         }
         diagnostics.Add(new AxamlRoundTripDiagnostic("AXAML_PATCH_CREATED", AxamlDiagnosticSeverity.Information, $"edits count={edits.Count}"));
         var result = AxamlPatchResult.Success(patched, edits.OrderBy(edit => edit.Start).ToList(), diagnostics);
+        result.GeneratedNamespaces = namespacePlan.Added;
         if (result.HasChanges && roundTripDocument.InsertionUndo is { } history &&
             result.Edits.All(edit => roundTripDocument.SourceMap.Controls.Any(r => r.IsInsertedDataGrid &&
                 r.Element.ElementSpan.Start < edit.Start && edit.End <= r.Element.ElementSpan.End)))

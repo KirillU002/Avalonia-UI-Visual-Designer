@@ -83,7 +83,7 @@ public partial class DataGridColumnEditorWindow : Window
                     input.Watermark = field.Property switch
                     {
                         "Width" => "Не задано · Auto, 120, 2*, SizeToCells или SizeToHeader",
-                        "Binding" => "Не задано · {Binding Name}",
+                        "Binding" => "Не задано · {Binding Title, Mode=TwoWay}",
                         "IsReadOnly" or "IsVisible" => "Не задано · True или False",
                         _ => "Не задано · текст заголовка"
                     };
@@ -114,8 +114,7 @@ public partial class DataGridColumnEditorWindow : Window
                 : columns.AppendBlockReason ?? (columns.NeedsBlock
                     ? "При применении первой колонки будет создан блок DataGrid.Columns."
                     : "Шаблоны и неизвестные колонки остаются на месте. Пустые поля «Не задано» не добавляются в AXAML.")
-                    + (columns.CanAddBinding ? " Для новых привязок используется обычный Binding без компиляции."
-                        : " Для этого контекста задайте Binding в AXAML."),
+                    + " Новые привязки используют обычный Binding. Если поле Binding недоступно, проверьте выражение и режим компиляции в AXAML.",
             TextWrapping = Avalonia.Media.TextWrapping.Wrap
         };
         var confirmation = new StackPanel { Spacing = 6, IsVisible = false };

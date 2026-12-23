@@ -77,7 +77,21 @@ internal sealed class AxamlInsertionNamespaces(AxamlRoundTripDocument source)
         }
     }
 
-    internal string DeclarationText => string.Concat(Added.Select(p => $" {p.Key}=\"{SecurityElement.Escape(p.Value)}\""));
+    internal string XamlPrefix() => PrefixFor(source.Syntax.Root, "x", XamlUri);
+
+    internal AxamlTextEdit? Declaration => Added.Count == 0 ? null :
+        new(source.Syntax.Root.OpeningTagSpan.Start + source.Syntax.Root.Name.Length + 1, 0,
+            string.Concat(Added.Select(p => $" {p.Key}=\"{SecurityElement.Escape(p.Value)}\"")));
+
+    // Both the standalone style edits and the full patch must declare the
+    // generated prefix exactly once, and keep it until the last use is gone.
+    internal void CompleteScalarEdits(List<AxamlTextEdit> edits)
+    {
+        if (Declaration is { } declaration) edits.Add(declaration);
+        if (edits.Count == 0 || source.GeneratedNamespaces.Count == 0) return;
+        var patched = AxamlPatchWriter.ApplyEdits(source.OriginalText, edits);
+        edits.AddRange(RemoveUnused(patched));
+    }
 
     internal void RestoreMissing(AxamlElementSyntax archived, AxamlElementSyntax destination, string fragment)
     {
@@ -92,12 +106,12 @@ internal sealed class AxamlInsertionNamespaces(AxamlRoundTripDocument source)
         }
     }
 
-    internal IEnumerable<AxamlTextEdit> RemoveUnused(AxamlSyntaxDocument syntax)
+    internal IEnumerable<AxamlTextEdit> RemoveUnused(string patchedText)
     {
         foreach (var (name, uri) in source.GeneratedNamespaces)
         {
             if (source.Syntax.Root.FindAttribute(name) is not { } attribute || attribute.Value != uri ||
-                syntax.Text.Contains(name["xmlns:".Length..] + ":", StringComparison.Ordinal))
+                patchedText.Contains(name["xmlns:".Length..] + ":", StringComparison.Ordinal))
                 continue;
             // The writer generated exactly one space before the declaration.
             var start = attribute.FullSpan.Start;

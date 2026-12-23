@@ -35,7 +35,7 @@ public sealed partial class AxamlPatchWriter
             foreach(var r in source.SourceMap.Controls)entries[r.ControlId]=new(source.OriginalText,r,source.SourceMap.ByControlId);
             var children=models.Values.ToLookup(c=>c.ParentId??"");
             var restoredColumns = new Dictionary<string, AxamlTextEdit>(StringComparer.Ordinal);
-            var styleEdits = AxamlStyleValues.Edits(source, document, restoredColumns)
+            var styleEdits = AxamlStyleValues.Edits(source, document, restoredColumns, namespacePlan)
                 .Select(e => new StructuralEdit(e.Start, e.Length, new(e.NewText, new()))).ToList();
             var sourceChildren=new Dictionary<IReadOnlyDictionary<string,AxamlSourceReference>,ILookup<string,AxamlSourceReference>>(ReferenceEqualityComparer.Instance);
             string[] Desired(string id)=>children[id].OrderBy(c=>c.StackOrder).Select(c=>c.Id).ToArray();
@@ -212,9 +212,8 @@ public sealed partial class AxamlPatchWriter
             // The Window content root cannot be duplicated/reparented. Descend through its original slots.
             var edits=Plan("",null,root).Concat(styleEdits).ToList();
             if (restoredColumns.Count != 0) throw new InvalidOperationException("Не найден исходный фрагмент для колонок DataGrid.");
-            if (namespacePlan.Added.Count > 0)
-                edits.Add(new(source.Syntax.Root.OpeningTagSpan.Start + source.Syntax.Root.Name.Length + 1, 0,
-                    new(namespacePlan.DeclarationText, new())));
+            if (namespacePlan.Declaration is { } declaration)
+                edits.Add(new(declaration.Start, 0, new(declaration.NewText, new())));
             edits=edits.GroupBy(e=>e.Start).Select(group=>
             {
                 var same=group.OrderBy(e=>e.Length).ToArray();
@@ -283,7 +282,7 @@ public sealed partial class AxamlPatchWriter
     {
         if (source.GeneratedNamespaces.Count != 0)
         {
-            var unused = plan.RemoveUnused(patch.ParsedSyntax!).ToArray();
+            var unused = plan.RemoveUnused(patch.PatchedText).ToArray();
             if (unused.Length != 0)
             {
                 edits.AddRange(unused.Select(edit => new StructuralEdit(edit.Start, edit.Length, new(edit.NewText, new()))));

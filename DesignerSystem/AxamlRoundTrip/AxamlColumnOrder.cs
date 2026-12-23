@@ -13,8 +13,10 @@ namespace FormDesigner.DesignerSystem.AxamlRoundTrip;
 // by this session, including precisely the whitespace introduced before it.
 // Physical slots keep comments and whitespace at their original offsets relative
 // to adjacent slots. A deleted tag leaves a hole, not a renumbered sibling.
-internal sealed record AxamlColumnSlot(int Gap, int Segment, string? ProtectedReason,
+internal sealed record AxamlColumnSlot(int Gap, int Segment, string? ProtectedReason, ColumnBindingScope MissingBindingScope,
     string? Tag, int Start, int AttributeEnd, AxamlAttributeSyntax[] Attributes);
+
+internal enum ColumnBindingScope { Blocked, Inherited, NeedsDirective }
 
 internal sealed record AxamlColumnOrigins(string Owner, string[] Slots, AxamlColumnSlot[] Originals,
     int LastSegment, string Separator, bool WasSelfClosing, string? BlockPrefix)
@@ -33,8 +35,8 @@ internal sealed class AxamlColumnOrder
     internal bool NeedsBlock => _container.LocalName == "DataGrid";
     internal string? AppendBlockReason { get; }
     internal bool CanAppend => AppendBlockReason == null;
-    internal string? BindingScope { get; }
-    internal bool CanAddBinding => BindingScope != null;
+    internal ColumnBindingScope BindingScope { get; }
+    internal bool CanAddBinding => BindingScope != ColumnBindingScope.Blocked;
 
     internal static string NewId(bool checkBox) => (checkBox ? "C" : "T") + Guid.NewGuid().ToString("N");
     internal static bool IsAdded(string id) => id.Length == 33 && id[0] is 'C' or 'T' && Guid.TryParseExact(id.AsSpan(1), "N", out _);
@@ -83,6 +85,7 @@ internal sealed class AxamlColumnOrder
                 : AxamlStyleValues.ColumnDeletionReason(syntax, column);
             var span = column.ElementSpan;
             originals[i] = new(span.Start - cursor, barrier ? -1 : segment, reason,
+                !barrier ? AxamlStyleValues.MissingColumnBindingScope(column) : ColumnBindingScope.Blocked,
                 reason == null ? syntax.Text.Substring(span.Start, span.Length) : null, span.Start,
                 column.Attributes.LastOrDefault()?.FullSpan.End ?? span.Start + 1 + column.Name.Length,
                 reason == null ? column.Attributes.ToArray() : Array.Empty<AxamlAttributeSyntax>());

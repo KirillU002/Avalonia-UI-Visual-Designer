@@ -98,7 +98,9 @@ public static class PropertyExpressions
         foreach (var part in parts)
         {
             var eq = part.IndexOf('='); var key = eq < 0 ? "Path" : part[..eq].Trim(); var v = eq < 0 ? part : part[(eq + 1)..].Trim();
-            if (!seen.Add(key) || eq < 0 && seen.Count != 1) return false;
+            // An omitted option is different from a named argument with no
+            // value. XamlX rejects e.g. ElementName= before the closing brace.
+            if (!seen.Add(key) || eq < 0 && seen.Count != 1 || eq >= 0 && v.Length == 0) return false;
             string? Scalar()
             {
                 if (v == "{x:Null}") return MetadataValueCodec.NullText;
@@ -109,7 +111,10 @@ public static class PropertyExpressions
             {
                 case "Path": binding = binding with { Path = v }; break;
                 case "Mode": binding = binding with { Mode = v }; break;
-                case "UpdateSourceTrigger": binding = binding with { UpdateSourceTrigger = v }; break;
+                case "UpdateSourceTrigger":
+                    // Even "=Default" needs an actual markup extension property.
+                    if (!SupportsMarkupUpdateSourceTrigger) return false;
+                    binding = binding with { UpdateSourceTrigger = v }; break;
                 case "ElementName": binding = binding with { ElementName = v }; break;
                 case "RelativeSource":
                     if (v is not ("{RelativeSource Self}" or "{RelativeSource TemplatedParent}")) return false;

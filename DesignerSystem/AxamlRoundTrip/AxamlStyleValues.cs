@@ -12,7 +12,8 @@ public sealed record StyleSourceValue(string Id, string Label, string Value, Axa
     // An existing Header="" also has an empty value span.
     internal AxamlTextSpan? ColumnAttributeSpan { get; init; }
     internal bool IsAddedColumnProperty { get; init; }
-    internal string BindingScope { get; init; } = "";
+    internal bool IsNewSourceBinding { get; init; }
+    internal bool NeedsBindingDirective { get; init; }
 }
 
 // Only direct Window declarations participate. Paths are local to the fixed Styles/Resources
@@ -211,11 +212,16 @@ public sealed partial class AxamlStyleValues
         { Notices.Add(node.Name+" "+selector+" — селектор или содержимое доступны только для чтения."); }
     }
 
-    public static List<AxamlTextEdit> Edits(AxamlRoundTripDocument source, DesignerDocumentFileModel document) =>
-        Edits(source, document, null);
+    public static List<AxamlTextEdit> Edits(AxamlRoundTripDocument source, DesignerDocumentFileModel document)
+    {
+        var namespaces = new AxamlInsertionNamespaces(source);
+        var edits = Edits(source, document, null, namespaces);
+        namespaces.CompleteScalarEdits(edits);
+        return edits;
+    }
 
     internal static List<AxamlTextEdit> Edits(AxamlRoundTripDocument source, DesignerDocumentFileModel document,
-        Dictionary<string, AxamlTextEdit>? restoredColumns)
+        Dictionary<string, AxamlTextEdit>? restoredColumns, AxamlInsertionNamespaces namespaces)
     {
         var edits = new List<AxamlTextEdit>();
         var values = document.StyleSourceValues;
@@ -262,9 +268,9 @@ public sealed partial class AxamlStyleValues
                 throw new InvalidOperationException("Изменение невозможно точно восстановить после Undo.");
             edits.Add(new(field.Span.Start,field.Span.Length,escaped));
         }
-        catalog.AppendColumnInsertions(values, edits);
+        catalog.AppendColumnInsertions(values, edits, namespaces);
         var unknown = values.Keys.Except(catalog.Fields.Select(f => f.Id)).ToHashSet(StringComparer.Ordinal);
-        catalog.ApplyColumnOrders(source, values, edits, unknown);
+        catalog.ApplyColumnOrders(source, values, edits, unknown, namespaces);
         if (restoredColumns != null)
         {
             // These offsets refer to the archived fragment, never to the VS
@@ -276,7 +282,7 @@ public sealed partial class AxamlStyleValues
                 var key = AxamlColumnOrder.HistoryKey(control.Id);
                 unknown.Remove(key);
                 var edit = columns.RestoreInsertedBody(archive, values.GetValueOrDefault(key),
-                    id => CreateColumn(columns, id, values, unknown));
+                    id => CreateColumn(columns, id, values, unknown, namespaces));
                 if (edit != null) restoredColumns.Add(control.Id, edit);
             }
         }
