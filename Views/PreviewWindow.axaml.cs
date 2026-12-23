@@ -544,7 +544,7 @@ public partial class PreviewWindow : Window
                     if (schema != null) _gridRowsBySource.Add(source.Id, previewRows);
                 }
                 // The filter changes the membership of a grid's view, never the source.
-                if (schema != null && control.ShowFilterRow)
+                if (control.ShowFilterRow && (source.IndependentGridFilters || schema != null))
                     previewRows = new ObservableCollection<Dictionary<string, string>>(previewRows);
                 grid.ItemsSource = previewRows;
                 AttachDataGridPreviewContext(grid, control, previewRows.Count);
@@ -1163,11 +1163,11 @@ public partial class PreviewWindow : Window
         return true;
     }
 
-    private Dictionary<string, string> GetPreviewDataGridFilterValues(string controlId)
+    private Dictionary<string, string> GetPreviewDataGridFilterValues(string controlId, bool independent = false)
     {
         if (!_dataGridFilterValuesByControlId.TryGetValue(controlId, out var values))
         {
-            values = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            values = new Dictionary<string, string>(independent ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase);
             _dataGridFilterValuesByControlId[controlId] = values;
         }
 
@@ -1261,7 +1261,11 @@ public partial class PreviewWindow : Window
         try
         {
             _isRenderingDocument = true;
-            _gridRowsBySource.Clear();
+            // Legacy interactions may rebuild the visual tree on selection. A
+            // filtered grid must retain its row references until Reset/Reload.
+            foreach (var source in _document.BindingSources)
+                if (!source.IndependentGridFilters || _exportedAxamlPreview != null)
+                    _gridRowsBySource.Remove(source.Id);
             BeginPreviewBuild();
 
             if (_document.LayoutSemanticsVersion == 2)
@@ -1767,6 +1771,7 @@ public partial class PreviewWindow : Window
         {
             Id = source.Id,
             CrudOwnerGridId = source.CrudOwnerGridId,
+            IndependentGridFilters = source.IndependentGridFilters,
             Name = source.Name,
             Path = source.Path,
             ItemTypeName = source.ItemTypeName,
@@ -2784,14 +2789,17 @@ public partial class PreviewWindow : Window
                 "PREVIEW_DATAGRID_SYNTHETIC_ROWS_SUPPRESSED " +
                 $"grid={control.Name}; sourceKey={DataSourceIdentity.BuildKey(previewBindingSource)}; reason=real-source-awaiting-preview-rows");
         }
-        var filterValues = GetPreviewDataGridFilterValues(control.Id);
+        var independent = previewBindingSource.IndependentGridFilters;
+        var filterValues = GetPreviewDataGridFilterValues(control.Id, independent);
         var direct = sharedRows != null && !control.ShowFilterRow && filterValues.Count == 0 && groupedFields.Count == 0;
         var visibleRows = direct ? sharedRows! : new ObservableCollection<Dictionary<string, string>>();
         var collectionView = CreateRuntimeDataGridCollectionView(visibleRows, groupedFields);
         var currentSummaryRows = new List<Dictionary<string, string>>();
         Action refreshFooter = () => { };
+        var generation = _previewBuildGeneration;
+        var filtering = false;
 
-        void RefreshRows()
+        void RefreshRows(DataGrid grid)
         {
             if (direct)
             {
@@ -2807,11 +2815,21 @@ public partial class PreviewWindow : Window
             filteredRows = ApplyPreviewWindowGroupingOrder(filteredRows, groupedFields);
             currentSummaryRows = filteredRows;
 
-            visibleRows.Clear();
-            foreach (var row in filteredRows)
-                visibleRows.Add(row);
-
-            collectionView?.Refresh();
+            if (independent)
+            {
+                var previous = grid.SelectedItem;
+                filtering = true;
+                try { UpdateFilteredRows(grid, visibleRows, filteredRows, collectionView); }
+                finally { filtering = false; }
+                if (!ReferenceEquals(previous, grid.SelectedItem)) SelectionChanged(grid);
+            }
+            else
+            {
+                visibleRows.Clear();
+                foreach (var row in filteredRows)
+                    visibleRows.Add(row);
+                collectionView?.Refresh();
+            }
             refreshFooter();
         }
 
@@ -2842,23 +2860,22 @@ public partial class PreviewWindow : Window
             dataGrid.RowHeight = Math.Max(18, control.DataGridRowHeight);
         DataGridVisualStyle.Create(CreateRuntimeControlModel(control)).Apply(dataGrid);
 
-        dataGrid.SelectionChanged += (_, _) =>
+        dataGrid.SelectionChanged += (_, _) => SelectionChanged(dataGrid);
+        void SelectionChanged(DataGrid grid)
         {
-            var rowValues = dataGrid.SelectedItem is IReadOnlyDictionary<string, string> selectedRow
-                ? selectedRow
-                : null;
-            if (rowValues is null)
+            if (independent)
             {
-                if (ApplyRuntimeInteractions(control, InteractionModel.EventDataGridSelectionChanged, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)))
-                    Dispatcher.UIThread.Post(ScheduleRenderDocument, DispatcherPriority.Background);
-                return;
+                if (filtering || _isRenderingDocument || _databasePreviewClosed || generation != _previewBuildGeneration) return;
+                if (grid.SelectedItem is Dictionary<string, string> selectedRow)
+                    _legacyGridSelection[control.Id] = selectedRow;
+                else
+                    _legacyGridSelection.Remove(control.Id);
             }
-
+            var rowValues = grid.SelectedItem as IReadOnlyDictionary<string, string>
+                ?? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             if (ApplyRuntimeInteractions(control, InteractionModel.EventDataGridSelectionChanged, rowValues))
-            {
                 Dispatcher.UIThread.Post(ScheduleRenderDocument, DispatcherPriority.Background);
-            }
-        };
+        }
 
         foreach (var field in visibleFields)
         {
@@ -2870,8 +2887,10 @@ public partial class PreviewWindow : Window
             dataGrid.Columns.Add(column);
         }
 
-        RefreshRows();
+        RefreshRows(dataGrid);
         AttachDataGridPreviewContext(dataGrid, control, sourceRows.Count);
+        if (independent && _legacyGridSelection.TryGetValue(control.Id, out var selection) && visibleRows.Contains(selection))
+            dataGrid.SelectedItem = selection;
 
         var rows = new RowDefinitions();
         if (showGroupPanel)
@@ -2961,8 +2980,9 @@ public partial class PreviewWindow : Window
                 };
                 textBox.TextChanged += (_, _) =>
                 {
+                    if (independent && (_databasePreviewClosed || generation != _previewBuildGeneration)) return;
                     filterValues[field.Path] = textBox.Text ?? string.Empty;
-                    RefreshRows();
+                    RefreshRows(dataGrid);
                 };
 
                 Grid.SetColumn(textBox, index);

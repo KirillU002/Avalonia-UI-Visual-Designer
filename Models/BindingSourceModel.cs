@@ -23,8 +23,12 @@ public partial class BindingSourceModel : ObservableObject
     [ObservableProperty]
     private string? crudOwnerGridId;
 
-    internal long CrudOwnerRevision { get; private set; }
-    partial void OnCrudOwnerGridIdChanged(string? value) => CrudOwnerRevision++;
+    [ObservableProperty]
+    private bool independentGridFilters;
+
+    internal long GridSettingsRevision { get; private set; }
+    partial void OnCrudOwnerGridIdChanged(string? value) => GridSettingsRevision++;
+    partial void OnIndependentGridFiltersChanged(bool value) => GridSettingsRevision++;
 
     [ObservableProperty]
     private string name = "Source";
@@ -116,6 +120,7 @@ public partial class BindingSourceModel : ObservableObject
         {
             Id = Id,
             CrudOwnerGridId = CrudOwnerGridId,
+            IndependentGridFilters = IndependentGridFilters,
             Name = Name,
             Path = Path,
             ItemTypeName = ItemTypeName,

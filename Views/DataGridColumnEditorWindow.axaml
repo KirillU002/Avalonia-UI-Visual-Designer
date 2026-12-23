@@ -141,12 +141,17 @@
               <ComboBox x:Name="CrudOwnerPicker" Width="305" HorizontalAlignment="Left"
                         ItemsSource="{Binding CrudOwners}" SelectedItem="{Binding SelectedCrudOwner, Mode=TwoWay}"
                         PlaceholderText="Выберите таблицу заново"
-                        ToolTip.Tip="Изменение и удаление используют строку, выбранную в этой таблице. В автоматическом режиме выбор общий, а при индивидуальных колонках используется первая таблица."/>
+                        ToolTip.Tip="В автоматическом режиме выбор общий. При индивидуальных колонках или раздельных фильтрах команды используют первую таблицу."/>
             </StackPanel>
-            <CheckBox x:Name="RestoreColumnsToggle" IsVisible="{Binding CanRestoreSourceColumns}"
+            <StackPanel>
+              <CheckBox x:Name="IndependentFiltersToggle" IsChecked="{Binding IndependentGridFilters, Mode=TwoWay}"
+                      Content="Раздельные фильтры таблиц"
+                      ToolTip.Tip="У каждой таблицы этого источника своя строка фильтров. Включите AllowFilter у нужных таблиц. Общий поиск работает для всех."/>
+              <CheckBox x:Name="RestoreColumnsToggle" IsVisible="{Binding CanRestoreSourceColumns}"
                       IsChecked="{Binding RestoreSourceColumns, Mode=TwoWay}" VerticalAlignment="Center"
                       Content="Вернуть колонки источника"
                       ToolTip.Tip="После применения только эта таблица вернётся к колонкам источника. Локальные правки в этом окне будут отброшены."/>
+            </StackPanel>
           </WrapPanel>
           <TextBlock x:Name="EditorError" Foreground="#991B1B" TextWrapping="Wrap"/>
         </StackPanel>

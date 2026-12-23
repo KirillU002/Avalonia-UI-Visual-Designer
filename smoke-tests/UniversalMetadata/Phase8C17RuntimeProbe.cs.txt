@@ -1,0 +1,355 @@
+// Compile inside each exported Standalone project using ProbeRuntime.ps1.
+// Use the generated DTO, CRUD methods and live bindings throughout.
+using Avalonia.Automation.Peers;
+using Avalonia.Automation.Provider;
+using Avalonia.Controls;
+using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Data;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
+using SmokeGenerated.GridFirst;
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.IO;
+using System.Linq;
+
+internal static class MetadataRuntimeProbe
+{
+    public static void Attach(IClassicDesktopStyleApplicationLifetime desktop, Window window)
+    {
+        window.ShowInTaskbar = false;
+        window.ShowActivated = false;
+        window.Opened += (_, _) => Dispatcher.UIThread.Post(() =>
+        {
+            var result = Environment.GetEnvironmentVariable("METADATA_RUNTIME_RESULT")!;
+            var checks = new List<string>();
+            try
+            {
+                Exercise(window, checks);
+                File.WriteAllLines(result, checks);
+                window.Close();
+                desktop.Shutdown(0);
+            }
+            catch (Exception ex)
+            {
+                File.WriteAllLines(result, new[] { "FAIL " + ex }.Concat(checks));
+                window.Close();
+                desktop.Shutdown(1);
+            }
+        }, DispatcherPriority.Background);
+    }
+
+    private static void Exercise(Window window, List<string> checks)
+    {
+        var vm = (MainWindowViewModel)window.DataContext!;
+        var grids = window.GetVisualDescendants().OfType<DataGrid>().ToArray();
+        var first = grids.Single(g => g.Name == "CustomerGrid");
+        var owner = grids.Single(g => g.Name == "OrdersOwner");
+        Layout();
+        var firstName = Column<DataGridTextColumn>(first, "Name");
+        var firstEmail = Column<DataGridTextColumn>(first, "Email");
+        var ownerName = Column<DataGridTextColumn>(owner, "Name");
+        var ownerEmail = Column<DataGridTextColumn>(owner, "Email");
+        var flag = Column<DataGridCheckBoxColumn>(owner, "Enabled");
+        var prefix = FilterBox(first, firstName);
+        var firstAddress = FilterBox(first, firstEmail);
+        var contains = FilterBox(owner, ownerName);
+        var ownerAddress = FilterBox(owner, ownerEmail);
+        var empty = Array.Empty<CustomerRow>();
+        VerifyRows(empty, empty, empty);
+
+        // A and C deliberately have the same name. The owner will see B and C,
+        // while the first grid sees A and C. Only C is present in both.
+        var a = new CustomerRow { Name = "Alice", Email = "a@west", Enabled = true };
+        var b = new CustomerRow { Name = "Malice", Email = "b@east", Enabled = false };
+        var c = new CustomerRow { Name = "Alice", Email = "c@east", Enabled = false };
+        var all = new[] { a, b, c };
+        var ac = new[] { a, c };
+        var bc = new[] { b, c };
+        foreach (var row in all) vm.Customers.Add(row);
+        VerifyRows(all, all, all);
+        var leftView = first.ItemsSource;
+        var rightView = owner.ItemsSource;
+        if (ReferenceEquals(leftView, rightView) || ReferenceEquals(leftView, vm.Customers) || ReferenceEquals(rightView, vm.Customers))
+            throw new InvalidOperationException("Views must be independent from each other and the master collection.");
+        var resets = 0;
+        foreach (var rows in new[] { vm.Customers, leftView, rightView })
+            ((System.Collections.Specialized.INotifyCollectionChanged)rows!).CollectionChanged += (_, e) =>
+            {
+                if (e.Action == System.Collections.Specialized.NotifyCollectionChangedAction.Reset) resets++;
+            };
+        Enter(prefix, "AL");
+        VerifyRows(all, ac, all);
+        if (!string.IsNullOrEmpty(contains.Text))
+            throw new InvalidOperationException("The Name filter leaked to OrdersOwner.");
+        Enter(contains, "Mal");
+        VerifyRows(all, ac, new[] { b });
+        Enter(contains, "AL");
+        VerifyRows(all, ac, all);
+        Enter(ownerAddress, "east");
+        VerifyRows(all, ac, bc);
+        if (prefix.Text != "AL" || contains.Text != "AL" || !string.IsNullOrEmpty(firstAddress.Text))
+            throw new InvalidOperationException("Filtering one column changed a different filter.");
+        checks.Add("PASS independent StartsWith and Contains TextBoxes, combined filters and intersecting object identities");
+
+        Select(owner, c, flag);
+        Select(first, a, firstName);
+        VerifyTarget(c, 1, 2);
+        Enter(firstAddress, "a@");
+        VerifyRows(all, new[] { a }, bc);
+        VerifyTarget(c, 1, 2);
+        Enter(firstAddress, "");
+        VerifyRows(all, ac, bc);
+        VerifyTarget(c, 1, 2);
+        checks.Add("PASS filtering CustomerGrid preserves the owner selection and CRUD target");
+
+        vm.CustomerRowSearchText = "c@";
+        VerifyRows(all, new[] { c }, new[] { c });
+        if (vm.SelectedCustomerRow != c || owner.SelectedItem != c || owner.SelectedIndex != 0)
+            throw new InvalidOperationException("Search discarded a visible owner selection when its index changed.");
+        vm.CustomerRowSearchText = "";
+        VerifyRows(all, ac, bc);
+        VerifyTarget(c, 1, 2);
+        if (ownerAddress.Text != "east" || prefix.Text != "AL") throw new InvalidOperationException("Global search changed filters.");
+        checks.Add("PASS shared search composes with separate filters and preserves the visible selected object");
+
+        Select(first, c, firstName);
+        if (!first.BeginEdit()) throw new InvalidOperationException("Cannot edit CustomerGrid.Name.");
+        Layout();
+        var input = Cell<TextBox>(first, c, firstName);
+        if (input.Text != "Alice") throw new InvalidOperationException("Unexpected source value for c@east.");
+        input.SetCurrentValue(TextBox.TextProperty, "Alice C");
+        if (!first.CommitEdit()) throw new InvalidOperationException("Cannot commit CustomerGrid.Name.");
+        VerifyRows(all, ac, bc);
+        if (c.Name != "Alice C" || a.Name != "Alice" || b.Name != "Malice")
+            throw new InvalidOperationException("Editing a duplicate name wrote to the wrong DTO.");
+        Select(first, a, firstName);
+        Select(owner, c, flag);
+        if (!owner.BeginEdit()) throw new InvalidOperationException("Cannot edit OrdersOwner.Enabled.");
+        Layout();
+        var check = Cell<CheckBox>(owner, c, flag);
+        if (check.IsChecked != false || !check.IsEffectivelyEnabled ||
+            ControlAutomationPeer.CreatePeerForElement(check) is not IToggleProvider toggle)
+            throw new InvalidOperationException("Unexpected checkbox editor for c@east.");
+        toggle.Toggle();
+        Layout();
+        if (check.IsChecked != true || !owner.CommitEdit())
+            throw new InvalidOperationException("Cannot commit OrdersOwner.Enabled.");
+        VerifyRows(all, ac, bc);
+        if (!c.Enabled || !a.Enabled || b.Enabled) throw new InvalidOperationException("Incorrect checkbox write.");
+        checks.Add("PASS native TextBox and checkbox writes update both realized copies of the shared row");
+
+        Select(first, a, firstName);
+        Select(owner, c, flag);
+        VerifyTarget(c, 1, 2);
+        Enter(ownerAddress, "b@");
+        VerifyHiddenTarget();
+        Enter(ownerAddress, "east");
+        VerifyRows(all, ac, bc);
+        checks.Add("PASS owner filter clears a hidden selection and Delete leaves the source untouched");
+
+        Select(first, a, firstName);
+        Select(owner, c, flag);
+        VerifyTarget(c, 1, 2);
+        c.Email = "c@west";
+        vm.DeleteSelectedCustomerRow();
+        vm.SaveCustomerRow();
+        if (c.Email != "c@west" || !vm.Customers.SequenceEqual(all))
+            throw new InvalidOperationException("CRUD changed a hidden target before the deferred filter refresh.");
+        VerifyHiddenTarget();
+        vm.SaveCustomerRow();
+        VerifyRows(all, ac, new[] { b });
+        checks.Add("PASS hidden target rejects stale Save and Delete before and after the dispatcher refresh");
+        c.Email = "c@east";
+        c.Name = "Alice";
+        VerifyRows(all, ac, bc);
+        checks.Add("PASS DTO property changes re-evaluate membership, protect the hidden row and retain the other selection");
+
+        Select(owner, c, flag);
+        Select(first, a, firstName);
+        VerifyTarget(c, 1, 2);
+        vm.StartEditingSelectedCustomerRow();
+        if (vm.CurrentCustomerRow == c || vm.CurrentCustomerRow.Email != "c@east")
+            throw new InvalidOperationException("The owner editor cloned the wrong item.");
+        vm.CurrentCustomerRow.Name = "Alice saved";
+        vm.SaveCustomerRow();
+        VerifyRows(all, ac, bc);
+        if (c.Name != "Alice saved" || a.Name != "Alice" || b.Name != "Malice")
+            throw new InvalidOperationException("Save used the displayed index or duplicate name.");
+        checks.Add("PASS owner Save updates view[1] = source[2] despite duplicate displayed names");
+
+        vm.BeginCreateCustomerRow();
+        vm.CurrentCustomerRow.Name = c.Name;
+        vm.CurrentCustomerRow.Email = "d@east";
+        vm.CurrentCustomerRow.Enabled = true;
+        Select(first, c, firstName);
+        if (vm.SelectedCustomerRow != null || owner.SelectedItem != null || vm.CurrentCustomerRow.Email != "d@east")
+            throw new InvalidOperationException("CustomerGrid redirected Create.");
+        vm.SaveCustomerRow();
+        var d = vm.Customers.Single(row => row.Email == "d@east");
+        var expanded = new[] { a, b, c, d };
+        VerifyRows(expanded, new[] { a, c, d }, new[] { b, c, d });
+        if (d.Name != "Alice saved" || !d.Enabled) throw new InvalidOperationException("Unexpected created row.");
+        Select(owner, d, flag);
+        Select(first, a, firstName);
+        VerifyTarget(d, 2, 3);
+        vm.DeleteSelectedCustomerRow();
+        VerifyRows(all, ac, bc);
+        if (c.Email != "c@east" || c.Name != "Alice saved")
+            throw new InvalidOperationException("Delete changed the other row with the same name.");
+        checks.Add("PASS Create enters both filtered views, Delete removes only owner view[2] = source[3]");
+
+        Enter(ownerAddress, "");
+        VerifyRows(all, ac, all);
+        Enter(prefix, "");
+        Enter(contains, "");
+        VerifyRows(all, all, all);
+        checks.Add("PASS clearing filters restores the same DTOs and order in both tables");
+        if (resets != 0 || !ReferenceEquals(leftView, first.ItemsSource) || !ReferenceEquals(rightView, owner.ItemsSource))
+            throw new InvalidOperationException("Filtering replaced a view or reset a collection.");
+        checks.Add("PASS view references persisted and neither views nor source emitted a reset");
+
+        Enter(ownerAddress, "east");
+        vm.BeginCreateCustomerRow();
+        vm.CurrentCustomerRow.Name = "Hidden";
+        vm.CurrentCustomerRow.Email = "x@west";
+        vm.SaveCustomerRow();
+        vm.SaveCustomerRow();
+        Layout();
+        if (vm.Customers.Count != 4 || vm.Customers[3].Email != "x@west" ||
+            vm.SelectedCustomerRow != null || owner.SelectedItem != null)
+            throw new InvalidOperationException($"Saving a hidden new row twice produced {vm.Customers.Count} rows, selection {vm.SelectedCustomerRow?.Email}.");
+        vm.Customers.RemoveAt(3);
+        VerifyRows(all, all, bc);
+        Enter(ownerAddress, "  east  ");
+        VerifyRows(all, all, bc);
+        Enter(ownerAddress, "");
+        checks.Add("PASS a new hidden row is saved once and column filters trim whitespace as in preview");
+
+        Select(owner, c, flag);
+        Select(first, a, firstName);
+        vm.Customers.Move(2, 0);
+        var moved = new[] { c, a, b };
+        VerifyRows(moved, moved, moved);
+        if (owner.SelectedItem != c || vm.SelectedCustomerRow != c || first.SelectedItem != a)
+            throw new InvalidOperationException("Reordering the underlying rows changed the visible owner or sibling selection.");
+        vm.Customers.Move(0, 2);
+        VerifyRows(all, all, all);
+        checks.Add("PASS moving a shared row preserves the selected owner object at the new index");
+
+        // Native sort is last so it cannot change the preceding filter/CRUD checks.
+        var reverse = new[] { c, b, a };
+        ownerEmail.Sort(ListSortDirection.Descending);
+        VerifyVisualOrder(all, reverse);
+        firstEmail.Sort(ListSortDirection.Descending);
+        VerifyVisualOrder(reverse, reverse);
+        ownerEmail.Sort(ListSortDirection.Ascending);
+        VerifyVisualOrder(reverse, all);
+        checks.Add("PASS independent native Email sort in both directions, source order unchanged");
+
+        void Layout()
+        {
+            window.UpdateLayout();
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+        }
+
+        void Enter(TextBox inputBox, string text)
+        {
+            inputBox.SetCurrentValue(TextBox.TextProperty, text);
+            Layout();
+            if ((inputBox.Text ?? "") != text)
+                throw new InvalidOperationException($"Filter {inputBox.Watermark} rejected '{text}'.");
+        }
+
+        void VerifyHiddenTarget()
+        {
+            VerifyRows(all, ac, new[] { b });
+            if (owner.SelectedIndex != -1 || owner.SelectedItem != null || vm.SelectedCustomerRow != null ||
+                first.SelectedItem != a)
+                throw new InvalidOperationException("Filtering out the owner target selected another row or affected CustomerGrid.");
+            vm.DeleteSelectedCustomerRow();
+            VerifyRows(all, ac, new[] { b });
+            if (first.SelectedItem != a) throw new InvalidOperationException("Delete without a target changed CustomerGrid.");
+        }
+
+        void VerifyRows(CustomerRow[] source, CustomerRow[] left, CustomerRow[] right)
+        {
+            Layout();
+            if (!vm.Customers.SequenceEqual(source)) throw new InvalidOperationException("Source references or order changed.");
+            VerifyGrid(first, left, true);
+            VerifyGrid(owner, right, true);
+        }
+
+        void VerifyVisualOrder(CustomerRow[] left, CustomerRow[] right)
+        {
+            Layout();
+            if (!vm.Customers.SequenceEqual(all)) throw new InvalidOperationException("Native sorting mutated the shared collection.");
+            // Native DataGrid sort may arrange a wrapper over ItemsSource.
+            VerifyGrid(first, left, false);
+            VerifyGrid(owner, right, false);
+        }
+
+        void Select(DataGrid grid, CustomerRow row, DataGridColumn column)
+        {
+            grid.ScrollIntoView(row, column);
+            grid.SelectedItem = row;
+            grid.CurrentColumn = column;
+            Layout();
+            if (grid.SelectedItem != row || grid.CurrentColumn != column)
+                throw new InvalidOperationException($"Could not select {row.Email} in {grid.Name}.");
+        }
+
+        void VerifyTarget(CustomerRow target, int index, int sourceIndex)
+        {
+            Layout();
+            if (!ReferenceEquals(owner.SelectedItem, target) || !ReferenceEquals(vm.SelectedCustomerRow, target) ||
+                owner.SelectedIndex != index || !ReferenceEquals(vm.Customers[sourceIndex], target) ||
+                ReferenceEquals(vm.Customers[index], target))
+                throw new InvalidOperationException($"Unexpected owner or source index for {target.Email}.");
+        }
+    }
+
+    private static void VerifyGrid(DataGrid grid, CustomerRow[] expected, bool checkSource)
+    {
+        if (grid.ItemsSource == null || checkSource && !grid.ItemsSource.Cast<CustomerRow>().SequenceEqual(expected))
+            throw new InvalidOperationException($"Unexpected filtered ItemsSource in {grid.Name}, expected {Addresses(expected)}.");
+        var rows = grid.GetVisualDescendants().OfType<DataGridRow>()
+            .Where(r => r.IsEffectivelyVisible && r.Bounds.Height > 0)
+            .OrderBy(r => r.Bounds.Y).Select(r => (CustomerRow)r.DataContext!).ToArray();
+        if (!rows.SequenceEqual(expected))
+            throw new InvalidOperationException($"Unexpected rows in {grid.Name}, expected {Addresses(expected)}, got {Addresses(rows)}.");
+        var name = Column<DataGridTextColumn>(grid, "Name");
+        var email = Column<DataGridTextColumn>(grid, "Email");
+        var flag = Column<DataGridCheckBoxColumn>(grid, "Enabled");
+        foreach (var row in expected)
+            if (Cell<TextBlock>(grid, row, name).Text != row.Name || Cell<TextBlock>(grid, row, email).Text != row.Email ||
+                Cell<CheckBox>(grid, row, flag).IsChecked != row.Enabled)
+                throw new InvalidOperationException($"Unexpected realized values for {grid.Name}.{row.Email}.");
+
+        static string Addresses(CustomerRow[] rows) => string.Join(", ", rows.Select(row => row.Email));
+    }
+
+    private static T Column<T>(DataGrid grid, string path) where T : DataGridBoundColumn =>
+        grid.Columns.OfType<T>().Single(c => c.Binding is Binding binding && binding.Path == path);
+
+    private static TextBox FilterBox(DataGrid grid, DataGridColumn column)
+    {
+        var host = grid.Parent as Grid ?? throw new InvalidOperationException($"Missing filter host for {grid.Name}.");
+        var box = host.Children.OfType<Grid>().SelectMany(row => row.GetVisualDescendants().OfType<TextBox>())
+            .Single(t => t.Watermark == $"Фильтр: {column.Header}");
+        if (!box.IsEffectivelyVisible || !box.IsEffectivelyEnabled || box.Bounds.Width <= 0 || box.Bounds.Height <= 0)
+            throw new InvalidOperationException($"Unavailable filter for {grid.Name}.{column.Header}.");
+        return box;
+    }
+
+    private static T Cell<T>(DataGrid grid, CustomerRow row, DataGridColumn column) where T : Control
+    {
+        if (column.GetCellContent(row) is not T cell || !ReferenceEquals(cell.DataContext, row) ||
+            cell.FindAncestorOfType<DataGridCell>() == null || cell.FindAncestorOfType<DataGrid>() != grid ||
+            !cell.IsEffectivelyVisible || cell.Bounds.Width <= 0 || cell.Bounds.Height <= 0)
+            throw new InvalidOperationException($"Missing realized {typeof(T).Name} for {grid.Name}.{row.Name}.{column.Header}.");
+        return cell;
+    }
+}

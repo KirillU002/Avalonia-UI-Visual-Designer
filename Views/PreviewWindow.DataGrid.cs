@@ -1,3 +1,4 @@
+using Avalonia.Collections;
 using Avalonia.Controls;
 using Avalonia.Data;
 using Avalonia.Threading;
@@ -71,10 +72,12 @@ public partial class PreviewWindow
     private readonly Dictionary<string, List<BindingFieldFileModel>> _gridColumnsByControl = new(StringComparer.Ordinal);
     private readonly Dictionary<string, List<BindingFieldFileModel>> _gridFieldsBySource = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ObservableCollection<Dictionary<string, string>>> _gridRowsBySource = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, Dictionary<string, string>> _legacyGridSelection = new(StringComparer.Ordinal);
 
     private void PrepareGridColumns()
     {
         _runtimeDataGridHeaderDrag = null;
+        _legacyGridSelection.Clear();
         _gridRowsBySource.Clear();
         _gridFieldsBySource.Clear();
         _gridColumnsByControl.Clear();
@@ -82,7 +85,7 @@ public partial class PreviewWindow
         {
             if (GetBindingSource(group.Key) is not { } source) continue;
             var hasOwner = !string.IsNullOrWhiteSpace(source.CrudOwnerGridId) && group.Any(c => c.Id == source.CrudOwnerGridId);
-            if (!hasOwner && !group.Any(c => c.DataGridColumns != null)) continue;
+            if (!source.IndependentGridFilters && !hasOwner && !group.Any(c => c.DataGridColumns != null)) continue;
             var visible = new HashSet<string>(StringComparer.Ordinal);
             foreach (var grid in group)
             {
@@ -194,23 +197,47 @@ public partial class PreviewWindow
         for (var index = 0; index < Math.Min(fields.Count, grid.Columns.Count); index++)
             grid.Columns[index].CustomSortComparer = new PreviewDictionaryDataGridSortComparer(fields[index]);
         if (!control.ShowFilterRow || grid.Parent is not Control host) return;
+        var generation = _previewBuildGeneration;
         var original = rows.ToList();
         var filters = new Dictionary<string, string>(StringComparer.Ordinal);
         foreach (var textBox in host.GetLogicalDescendants().OfType<TextBox>().Where(t => t.Watermark?.StartsWith("Фильтр: ", StringComparison.Ordinal) == true))
         {
             if (textBox.Parent is not Border border) continue;
+            if (source.IndependentGridFilters && (border.Parent is not Grid filterRow ||
+                !ReferenceEquals(filterRow.Parent, host) || Grid.GetRow(filterRow) != Grid.GetRow(grid) - 1)) continue;
             var index = Grid.GetColumn(border);
             if (index >= fields.Count) continue;
             var field = fields[index];
             textBox.TextChanged += (_, _) =>
             {
+                if (_databasePreviewClosed || generation != _previewBuildGeneration) return;
                 filters[field.Path] = textBox.Text ?? "";
                 var filtered = ApplyPreviewWindowFilter(original, fields, filters, control.FilterMode);
-                rows.Clear();
-                foreach (var row in filtered) rows.Add(row);
+                if (source.IndependentGridFilters)
+                    UpdateFilteredRows(grid, rows, filtered);
+                else
+                {
+                    rows.Clear();
+                    foreach (var row in filtered) rows.Add(row);
+                }
                 TraceDataGrid("DATAGRID_ITEMSSOURCE_ASSIGNED", control, original.Count, grid, "filter-changed");
             };
         }
+    }
+
+    // Both lists are subsequences of the same stable source (or group) order.
+    // Change only membership, retaining the actual row even for duplicate values.
+    private static void UpdateFilteredRows(DataGrid grid, ObservableCollection<Dictionary<string, string>> visible,
+        IReadOnlyList<Dictionary<string, string>> filtered, DataGridCollectionView? groupedView = null)
+    {
+        var matches = new HashSet<Dictionary<string, string>>(filtered, ReferenceEqualityComparer.Instance);
+        var selected = grid.SelectedItem is Dictionary<string, string> row && matches.Contains(row) ? row : null;
+        for (var i = visible.Count - 1; i >= 0; i--)
+            if (!matches.Contains(visible[i])) visible.RemoveAt(i);
+        for (var i = 0; i < filtered.Count; i++)
+            if (i == visible.Count || !ReferenceEquals(visible[i], filtered[i])) visible.Insert(i, filtered[i]);
+        groupedView?.Refresh();
+        if (!ReferenceEquals(grid.SelectedItem, selected)) grid.SelectedItem = selected;
     }
 
     private void ShowDataGridSourceError(string sourceId, string message)

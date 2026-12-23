@@ -10,7 +10,7 @@ public partial class MainWindowViewModel
 {
     internal bool UsesLocalGridColumns(DesignControlModel grid) =>
         !IsAxamlRoundTripDocument && grid.Type == DesignerControlTypes.DataGrid && !string.IsNullOrEmpty(grid.BindingSourceId) &&
-        (grid.DataGridColumns != null || GetBindingSource(grid.BindingSourceId)?.CrudOwnerGridId != null ||
+        (grid.DataGridColumns != null || GetBindingSource(grid.BindingSourceId) is { CrudOwnerGridId: not null } or { IndependentGridFilters: true } ||
             Controls.Any(other => other.Id != grid.Id &&
             other.Type == DesignerControlTypes.DataGrid && other.BindingSourceId == grid.BindingSourceId));
 
@@ -18,10 +18,12 @@ public partial class MainWindowViewModel
     // survives renames, reordering and reverting all column layouts.
     private bool UsesSourceSelection(DesignControlModel grid)
     {
-        if (GetBindingSource(grid.BindingSourceId)?.CrudOwnerGridId is { } owner)
+        var source = GetBindingSource(grid.BindingSourceId);
+        if (source?.CrudOwnerGridId is { } owner)
             return owner.Length != 0 && owner == grid.Id;
         var peers = GridsForSource(grid.BindingSourceId);
-        return peers.FirstOrDefault()?.Id == grid.Id || !peers.Any(c => c.DataGridColumns != null);
+        return peers.FirstOrDefault()?.Id == grid.Id ||
+            (source?.IndependentGridFilters != true && !peers.Any(c => c.DataGridColumns != null));
     }
 
     internal IEnumerable<DesignControlModel> GridsForSource(string sourceId) =>
@@ -87,7 +89,7 @@ public partial class MainWindowViewModel
         CommitGridConfiguration(grid, columns, false, GetBindingSource(grid.BindingSourceId)?.CrudOwnerGridId);
 
     internal void CommitGridConfiguration(DesignControlModel grid, List<BindingFieldModel>? columns,
-        bool reset, string? ownerId)
+        bool reset, string? ownerId, bool? independentFilters = null)
     {
         if (!Controls.Contains(grid) || !UsesLocalGridColumns(grid) || GetBindingSource(grid.BindingSourceId) is not { } source ||
             columns != null && (!columns.Any(c => c.IsVisible) || !DataGridColumnLayout.MatchesSchema(columns, source)))
@@ -95,7 +97,8 @@ public partial class MainWindowViewModel
         if (ownerId != source.CrudOwnerGridId && ownerId != null &&
             (ownerId.Length == 0 || GridsForSource(source.Id).Count(g => g.Id == ownerId) != 1))
             throw new InvalidOperationException("Основная таблица изменилась. Выберите её заново.");
-        if (columns == null && (!reset || grid.DataGridColumns == null) && source.CrudOwnerGridId == ownerId) return;
+        if (columns == null && (!reset || grid.DataGridColumns == null) && source.CrudOwnerGridId == ownerId &&
+            (independentFilters == null || independentFilters == source.IndependentGridFilters)) return;
 
         BeginGridEditorUndoBatch();
         try
@@ -107,6 +110,7 @@ public partial class MainWindowViewModel
                 grid.AutoGenerateColumns = false;
             }
             source.CrudOwnerGridId = ownerId;
+            if (independentFilters.HasValue) source.IndependentGridFilters = independentFilters.Value;
         }
         finally { CommitGridEditorUndoBatch(); }
     }

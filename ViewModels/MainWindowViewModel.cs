@@ -16094,7 +16094,7 @@ public partial class MainWindowViewModel : ObservableObject
 
             foreach (var grid in gridControls)
             {
-                sb.AppendLine($"- {grid.Name}.ItemsSource -> {{Binding {context.ViewCollectionPropertyName}}}");
+                sb.AppendLine($"- {grid.Name}.ItemsSource -> {{Binding {GridItemsPath(context, grid)}}}");
                 if (UsesSourceSelection(grid))
                     sb.AppendLine($"- {grid.Name}.SelectedItem -> {{Binding {context.SelectedItemPropertyName}, Mode=TwoWay}}");
                 else
@@ -16343,8 +16343,8 @@ public partial class MainWindowViewModel : ObservableObject
             {
                 runtimeDataGridChecks.Add(new RuntimeDataGridSelfCheck(
                     exportedGridName,
-                    context.ViewCollectionPropertyName,
-                    context.ViewCollectionPropertyName));
+                    GridItemsPath(context, control),
+                    GridItemsPath(context, control)));
             }
         }
         var autoLoadSqlContexts = false;
@@ -16530,7 +16530,9 @@ public partial class MainWindowViewModel : ObservableObject
         {
             sb.AppendLine("/*");
             sb.AppendLine(" Следующий шаг после расстановки элементов на форме:");
-            sb.AppendLine($" 1. DataGrid привяжите к {primaryCrud.ViewCollectionPropertyName}, а SelectedItem к {primaryCrud.SelectedItemPropertyName}.");
+            sb.AppendLine(primaryCrud.GridViews.Count == 0
+                ? $" 1. DataGrid привяжите к {primaryCrud.ViewCollectionPropertyName}, а SelectedItem к {primaryCrud.SelectedItemPropertyName}."
+                : $" 1. Фильтры у таблиц раздельные. Основная таблица использует {primaryCrud.SelectedItemPropertyName}.");
             if (textBoxControls.Count > 0)
                 sb.AppendLine($" 2. Строку поиска привяжите к {primaryCrud.SearchTextPropertyName}.");
             sb.AppendLine($" 3. Поля редактирования привязывайте к {primaryCrud.CurrentItemPropertyName}.Свойство.");
@@ -16846,6 +16848,7 @@ public partial class MainWindowViewModel : ObservableObject
                 sb.AppendLine();
                 sb.AppendLine($"    public ObservableCollection<{context.ItemTypeName}> {context.CollectionPropertyName} {{ get; }} = new();");
                 sb.AppendLine($"    public ObservableCollection<{context.ItemTypeName}> {context.ViewCollectionPropertyName} {{ get; }} = new();");
+                AppendGridViews(sb, context);
                 sb.AppendLine();
             }
 
@@ -16889,6 +16892,8 @@ public partial class MainWindowViewModel : ObservableObject
                         sb.AppendLine($"        Seed{context.ItemTypeName}();");
                     sb.AppendLine($"        Apply{context.ItemTypeName}Filter();");
                 }
+                if (context.GridViews.Count > 0)
+                    sb.AppendLine($"        ObserveGridRows({context.CollectionPropertyName}, Apply{context.ItemTypeName}Filter);");
                 sb.AppendLine($"        System.Diagnostics.Debug.WriteLine($\"RUNTIME_DATAGRID_COLLECTION_CREATED source={EscapeCSharp(context.Source.Name)} collection={context.ViewCollectionPropertyName} rows={{{context.ViewCollectionPropertyName}.Count}}\");");
             }
             sb.AppendLine("    }");
@@ -16898,12 +16903,19 @@ public partial class MainWindowViewModel : ObservableObject
             {
                 var filterFields = GetFilterableFieldsForContext(context);
                 var filterMode = GetSourceFilterMode(context.Source.Id);
+                var independent = context.GridViews.Count > 0;
+                var invalidSelection = independent ? $" || syncing{context.ItemTypeName}Selection || !CanEdit{context.ItemTypeName}({context.SelectedItemPropertyName})" : "";
                 sb.AppendLine($"    partial void On{context.SearchTextPropertyName}Changed(string value) => Apply{context.ItemTypeName}Filter();");
                 foreach (var field in filterFields)
                     sb.AppendLine($"    partial void On{GetColumnFilterPropertyName(context, field)}Changed(string value) => Apply{context.ItemTypeName}Filter();");
                 sb.AppendLine();
                 sb.AppendLine($"    partial void On{context.SelectedItemPropertyName}Changed({context.ItemTypeName}? value)");
                 sb.AppendLine("    {");
+                if (independent)
+                {
+                    sb.AppendLine($"        if (syncing{context.ItemTypeName}Selection) return;");
+                    sb.AppendLine($"        lost{context.ItemTypeName}Selection = value is null;");
+                }
                 sb.AppendLine("        if (value is null)");
                 sb.AppendLine("            return;");
                 sb.AppendLine();
@@ -16913,12 +16925,13 @@ public partial class MainWindowViewModel : ObservableObject
                 sb.AppendLine($"    public void BeginCreate{context.ItemTypeName}()");
                 sb.AppendLine("    {");
                 sb.AppendLine($"        {context.SelectedItemPropertyName} = null;");
+                if (independent) sb.AppendLine($"        lost{context.ItemTypeName}Selection = false;");
                 sb.AppendLine($"        {context.CurrentItemPropertyName} = new {context.ItemTypeName}();");
                 sb.AppendLine("    }");
                 sb.AppendLine();
                 sb.AppendLine($"    public void StartEditingSelected{context.ItemTypeName}()");
                 sb.AppendLine("    {");
-                sb.AppendLine($"        if ({context.SelectedItemPropertyName} is null)");
+                sb.AppendLine($"        if ({context.SelectedItemPropertyName} is null{invalidSelection})");
                 sb.AppendLine("            return;");
                 sb.AppendLine();
                 sb.AppendLine($"        {context.CurrentItemPropertyName} = {context.SelectedItemPropertyName}.Clone();");
@@ -16931,11 +16944,20 @@ public partial class MainWindowViewModel : ObservableObject
                 sb.AppendLine();
                 sb.AppendLine($"    public void Save{context.ItemTypeName}()");
                 sb.AppendLine("    {");
+                if (independent)
+                    sb.AppendLine($"        if (syncing{context.ItemTypeName}Selection || lost{context.ItemTypeName}Selection || ({context.SelectedItemPropertyName} != null && !CanEdit{context.ItemTypeName}({context.SelectedItemPropertyName}))) return;");
                 sb.AppendLine($"        if ({context.SelectedItemPropertyName} is null)");
                 sb.AppendLine("        {");
                 sb.AppendLine($"            var createdItem = {context.CurrentItemPropertyName}.Clone();");
                 sb.AppendLine($"            {context.CollectionPropertyName}.Add(createdItem);");
-                sb.AppendLine($"            {context.SelectedItemPropertyName} = createdItem;");
+                if (independent)
+                {
+                    sb.AppendLine($"            Apply{context.ItemTypeName}Filter();");
+                    sb.AppendLine($"            if (CanEdit{context.ItemTypeName}(createdItem)) {context.SelectedItemPropertyName} = createdItem;");
+                    sb.AppendLine($"            else lost{context.ItemTypeName}Selection = true;");
+                    sb.AppendLine("            return;");
+                }
+                else sb.AppendLine($"            {context.SelectedItemPropertyName} = createdItem;");
                 sb.AppendLine("        }");
                 sb.AppendLine("        else");
                 sb.AppendLine("        {");
@@ -16947,7 +16969,7 @@ public partial class MainWindowViewModel : ObservableObject
                 sb.AppendLine();
                 sb.AppendLine($"    public void DeleteSelected{context.ItemTypeName}()");
                 sb.AppendLine("    {");
-                sb.AppendLine($"        if ({context.SelectedItemPropertyName} is null)");
+                sb.AppendLine($"        if ({context.SelectedItemPropertyName} is null{invalidSelection})");
                 sb.AppendLine("            return;");
                 sb.AppendLine();
                 sb.AppendLine($"        {context.CollectionPropertyName}.Remove({context.SelectedItemPropertyName});");
@@ -16975,7 +16997,13 @@ public partial class MainWindowViewModel : ObservableObject
                     sb.AppendLine("        }");
                 }
                 sb.AppendLine();
-                sb.AppendLine($"        ReplaceItems({context.ViewCollectionPropertyName}, query);");
+                if (independent)
+                {
+                    sb.AppendLine($"        SyncGridRows({context.ViewCollectionPropertyName}, query);");
+                    foreach (var view in context.GridViews.Values)
+                        sb.AppendLine($"        Refresh{view.Name}();");
+                }
+                else sb.AppendLine($"        ReplaceItems({context.ViewCollectionPropertyName}, query);");
                 sb.AppendLine("    }");
                 sb.AppendLine();
 
@@ -17049,6 +17077,7 @@ public partial class MainWindowViewModel : ObservableObject
                 }
             }
 
+            if (crudContexts.Any(c => c.GridViews.Count > 0)) AppendGridFilterHelpers(sb);
             sb.AppendLine("    private static bool ContainsText(object? value, string query)");
             sb.AppendLine("    {");
             sb.AppendLine("        if (value is null)");
@@ -18552,6 +18581,7 @@ public partial class MainWindowViewModel : ObservableObject
 
     private IReadOnlyList<BindingFieldModel> GetFilterableFieldsForContext(CrudGenerationContext context)
     {
+        if (context.GridViews.Count > 0) return Array.Empty<BindingFieldModel>();
         var filterGrids = Controls.Where(control =>
             control.Type == DesignerControlTypes.DataGrid
             && control.ShowFilterRow
@@ -18854,7 +18884,7 @@ public partial class MainWindowViewModel : ObservableObject
 
         var sourceCandidates = boundSources.Count > 0 ? boundSources : BindingSources.ToList();
 
-        return sourceCandidates.Select(source =>
+        var contexts = sourceCandidates.Select(source =>
         {
             var sourceKey = BuildCrudGenerationSourceKey(activeFormId, source);
             var itemTypeName = projectItemTypeNames.TryGetValue(sourceKey, out var projectItemTypeName)
@@ -18895,6 +18925,8 @@ public partial class MainWindowViewModel : ObservableObject
                 SearchFields = searchFields
             };
         }).ToList();
+        PlanGridFilters(contexts);
+        return contexts;
     }
 
     private Dictionary<string, string> BuildProjectCrudItemTypeNameMap()
@@ -20617,7 +20649,7 @@ public partial class MainWindowViewModel : ObservableObject
         var shouldGenerateRuntimeBindingForSource = ShouldGenerateRuntimeBindingForSource(source);
         var crudContext = shouldGenerateRuntimeBindingForSource ? GetCrudGenerationContext(source) : null;
         var itemsSourcePath = shouldGenerateRuntimeBindingForSource
-            ? crudContext?.ViewCollectionPropertyName ?? source?.Path ?? ""
+            ? crudContext != null ? GridItemsPath(crudContext, control) : source?.Path ?? ""
             : "";
         var selectedItemPath = shouldGenerateRuntimeBindingForSource && UsesSourceSelection(control)
             ? crudContext?.SelectedItemPropertyName ?? ""
@@ -21260,8 +21292,8 @@ public partial class MainWindowViewModel : ObservableObject
         for (var index = 0; index < visibleFields.Count; index++)
         {
             var field = visibleFields[index];
-            var filterTextBinding = crudContext is not null && field.AllowFilter
-                ? $" Text=\"{{Binding {EscapeXml(GetColumnFilterPropertyName(crudContext, field))}, Mode=TwoWay}}\""
+            var filterTextBinding = GridFilterPath(crudContext, control, field) is { } path
+                ? $" Text=\"{{Binding {EscapeXml(path)}, Mode=TwoWay}}\""
                 : "";
 
             sb.AppendLine($"{Indent(indentLevel + 1)}<Border Grid.Column=\"{index}\" BorderBrush=\"{gridLineBrush}\" BorderThickness=\"0,0,1,1\" Padding=\"{ToInvariant(Math.Max(4, cellPadding * 0.5))}\">");
@@ -21498,6 +21530,7 @@ public partial class MainWindowViewModel : ObservableObject
         {
             Id = source.Id,
             CrudOwnerGridId = source.CrudOwnerGridId,
+            IndependentGridFilters = source.IndependentGridFilters,
             Name = source.Name,
             Path = source.Path,
             ItemTypeName = source.ItemTypeName,
@@ -21614,6 +21647,7 @@ public partial class MainWindowViewModel : ObservableObject
         {
             Id = string.IsNullOrWhiteSpace(sourceFile.Id) ? Guid.NewGuid().ToString("N") : sourceFile.Id,
             CrudOwnerGridId = sourceFile.CrudOwnerGridId,
+            IndependentGridFilters = sourceFile.IndependentGridFilters,
             Name = string.IsNullOrWhiteSpace(sourceFile.Name) ? "Source" : sourceFile.Name,
             Path = string.IsNullOrWhiteSpace(sourceFile.Path) ? "Items" : sourceFile.Path,
             ItemTypeName = string.IsNullOrWhiteSpace(sourceFile.ItemTypeName) ? "ItemRow" : sourceFile.ItemTypeName,
@@ -24789,6 +24823,7 @@ public partial class MainWindowViewModel : ObservableObject
 
     private sealed class CrudGenerationContext
     {
+        public Dictionary<string, GridFilterView> GridViews { get; } = new(StringComparer.Ordinal);
         public BindingSourceModel Source { get; init; } = new();
         public string ItemTypeName { get; init; } = "";
         public string CollectionPropertyName { get; init; } = "";

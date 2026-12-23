@@ -562,7 +562,8 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
     public bool CanRestoreSourceColumns { get; }
     [ObservableProperty] private OwnerChoice? selectedCrudOwner;
     [ObservableProperty] private bool restoreSourceColumns;
-    private readonly long _ownerRevision;
+    [ObservableProperty] private bool independentGridFilters;
+    private readonly long _settingsRevision;
     private readonly long _layoutRevision;
     private readonly List<(DesignControlModel Grid, string Id, string Name)> _initialPeers = new();
 
@@ -605,7 +606,8 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
         IsLocalLayout = bindingSource != null && owner.UsesLocalGridColumns(dataGrid);
         if (IsLocalLayout)
         {
-            _ownerRevision = bindingSource!.CrudOwnerRevision;
+            _settingsRevision = bindingSource!.GridSettingsRevision;
+            IndependentGridFilters = bindingSource.IndependentGridFilters;
             _layoutRevision = dataGrid.GridLayoutRevision;
             CanRestoreSourceColumns = dataGrid.DataGridColumns != null;
             var choices = new List<OwnerChoice> { new(null, "Автоматически (по настройкам проекта)") };
@@ -1021,7 +1023,7 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
                 || _originalFields != JsonSerializer.Serialize(target.Fields)
                 || IsLocalLayout != _owner.UsesLocalGridColumns(_dataGrid)
                 || IsLocalLayout && (_originalLayout != JsonSerializer.Serialize(_dataGrid.DataGridColumns)
-                    || _layoutRevision != _dataGrid.GridLayoutRevision || _ownerRevision != target.CrudOwnerRevision
+                    || _layoutRevision != _dataGrid.GridLayoutRevision || _settingsRevision != target.GridSettingsRevision
                     || !_initialPeers.SequenceEqual(_owner.GridsForSource(_bindingSourceId).Select(g => (g, g.Id, g.Name))))))
             throw new InvalidOperationException("Документ или схема источника изменились. Откройте редактор колонок заново.");
         if (IsLocalLayout)
@@ -1032,7 +1034,7 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
             // draft into the shared schema or normalizes legacy column values.
             if (RestoreSourceColumns || _initialDraft == JsonSerializer.Serialize(_bindingSource.Fields))
             {
-                _owner.CommitGridConfiguration(_dataGrid, null, RestoreSourceColumns, SelectedCrudOwner.GridId);
+                _owner.CommitGridConfiguration(_dataGrid, null, RestoreSourceColumns, SelectedCrudOwner.GridId, IndependentGridFilters);
                 return;
             }
         }
@@ -1059,7 +1061,7 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
                     throw new InvalidOperationException($"Поле «{field.Path}» доступно только для чтения.");
             }
             _owner.CommitGridConfiguration(_dataGrid, _bindingSource.Fields.Select(DataGridColumnLayout.Copy).ToList(),
-                false, SelectedCrudOwner!.GridId);
+                false, SelectedCrudOwner!.GridId, IndependentGridFilters);
             _owner.StatusText = $"Колонки таблицы «{ControlDisplayName(_dataGrid)}» обновлены";
             return;
         }
