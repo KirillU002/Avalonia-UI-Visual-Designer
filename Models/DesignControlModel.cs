@@ -184,17 +184,27 @@ public partial class DesignControlModel : ObservableObject
     [ObservableProperty]
     private List<BindingFieldModel>? dataGridColumns;
 
+    [ObservableProperty]
+    private DataGridInitialSort? initialSort;
+
     internal long GridLayoutRevision { get; private set; }
     partial void OnDataGridColumnsChanged(List<BindingFieldModel>? value) => GridLayoutRevision++;
+    partial void OnInitialSortChanged(DataGridInitialSort? value) => GridLayoutRevision++;
 
-    partial void OnBindingSourceIdChanged(string value) => DataGridColumns = null;
+    partial void OnBindingSourceIdChanged(string value)
+    {
+        DataGridColumns = null;
+        InitialSort = null;
+    }
 
     // Both template insertion and DLL detachment clone the same schema with a new ID.
     internal void RemapClonedBindingSource(string id)
     {
         var columns = DataGridColumns;
+        var sort = InitialSort;
         BindingSourceId = id;
         DataGridColumns = columns;
+        InitialSort = sort;
     }
 
     [ObservableProperty]
@@ -578,6 +588,7 @@ public partial class DesignControlModel : ObservableObject
             AutoGenerateColumns = AutoGenerateColumns,
             BindingSourceId = BindingSourceId,
             DataGridColumns = DataGridColumns?.Select(DataGridColumnLayout.Copy).ToList(),
+            InitialSort = InitialSort,
             TextBindingPath = TextBindingPath,
             GeneratedButtonActionKey = GeneratedButtonActionKey,
             DataGridRowBackground = DataGridRowBackground,

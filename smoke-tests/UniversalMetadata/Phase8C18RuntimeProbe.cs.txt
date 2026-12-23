@@ -1,0 +1,292 @@
+// Compile inside each exported Standalone project using ProbeRuntime.ps1.
+// Use the generated DTO, CRUD methods and live bindings throughout.
+using Avalonia.Controls;
+using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Data;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
+using SmokeGenerated.GridFirst;
+using System;
+using System.Collections.Generic;
+using System.Collections.Specialized;
+using System.IO;
+using System.Linq;
+
+internal static class MetadataRuntimeProbe
+{
+    public static void Attach(IClassicDesktopStyleApplicationLifetime desktop, Window window)
+    {
+        window.ShowInTaskbar = false;
+        window.ShowActivated = false;
+        window.Opened += (_, _) => Dispatcher.UIThread.Post(() =>
+        {
+            var result = Environment.GetEnvironmentVariable("METADATA_RUNTIME_RESULT")!;
+            var checks = new List<string>();
+            try
+            {
+                Exercise(window, checks);
+                File.WriteAllLines(result, checks);
+                window.Close();
+                desktop.Shutdown(0);
+            }
+            catch (Exception ex)
+            {
+                File.WriteAllLines(result, new[] { "FAIL " + ex }.Concat(checks));
+                window.Close();
+                desktop.Shutdown(1);
+            }
+        }, DispatcherPriority.Background);
+    }
+
+    private static void Exercise(Window window, List<string> checks)
+    {
+        var vm = (MainWindowViewModel)window.DataContext!;
+        var grids = window.GetVisualDescendants().OfType<DataGrid>().ToArray();
+        var first = grids.Single(g => g.Name == "CustomerGrid");
+        var owner = grids.Single(g => g.Name == "OrdersOwner");
+        Layout();
+        var firstName = Column<DataGridTextColumn>(first, "Name");
+        var firstEmail = Column<DataGridTextColumn>(first, "Email");
+        var ownerEmail = Column<DataGridTextColumn>(owner, "Email");
+        var flag = Column<DataGridCheckBoxColumn>(owner, "Enabled");
+        var prefix = FilterBox(first, firstName);
+        var contains = FilterBox(owner, ownerEmail);
+        var leftView = first.ItemsSource;
+        var rightView = owner.ItemsSource;
+        if (ReferenceEquals(leftView, rightView) || ReferenceEquals(leftView, vm.Customers) || ReferenceEquals(rightView, vm.Customers))
+            throw new InvalidOperationException("Each grid must have a separate projection.");
+        var resets = 0;
+        foreach (var rows in new[] { vm.Customers, leftView, rightView })
+            ((INotifyCollectionChanged)rows!).CollectionChanged += (_, e) =>
+            {
+                if (e.Action == NotifyCollectionChangedAction.Reset) resets++;
+            };
+        var empty = Array.Empty<CustomerRow>();
+        VerifyRows(empty, empty, empty);
+
+        // Hard-coded expectations, no Sort calls or application of the designer settings by the probe.
+        // The source is in neither visual order. Uppercase Z sorts before lowercase a case-sensitively.
+        var mid = new CustomerRow { Id = 52, Name = "Alice", Email = "m@west", Enabled = true };
+        var high = new CustomerRow { Id = 71, Name = "Malice", Email = "Z@east", Enabled = false };
+        var low = new CustomerRow { Id = 14, Name = "Alice", Email = "a@east", Enabled = false };
+        var source = new[] { mid, high, low };
+        var ascending = new[] { low, mid, high };
+        var descending = new[] { high, mid, low };
+        foreach (var item in source) vm.Customers.Add(item);
+        VerifyRows(source, ascending, descending);
+        checks.Add("PASS startup Email ascending and descending in both ItemsSource and realized cells, source unchanged");
+
+        Select(owner, mid, flag);
+        Select(first, low, firstEmail);
+        VerifySelection(low, 0, mid, 1);
+        // high precedes low in Customers even though the ascending view initially has low first.
+        foreach (var tie in new[] { "A@east", "a@east" })
+        {
+            high.Email = tie;
+            VerifyRows(source, new[] { high, low, mid }, new[] { mid, high, low });
+            VerifySelection(low, 1, mid, 0);
+        }
+        high.Email = "Z@east";
+        VerifyRows(source, ascending, descending);
+        VerifySelection(low, 0, mid, 1);
+        checks.Add("PASS case-insensitive and exact Email ties preserve source order and both selections by reference");
+
+        Select(first, low, firstEmail);
+        if (!first.BeginEdit()) throw new InvalidOperationException("Cannot edit CustomerGrid.Email.");
+        Layout();
+        var input = Cell<TextBox>(first, low, firstEmail);
+        if (input.Text != "a@east") throw new InvalidOperationException("Wrong Email editor.");
+        input.SetCurrentValue(TextBox.TextProperty, "zz@east");
+        if (!first.CommitEdit()) throw new InvalidOperationException("Cannot commit CustomerGrid.Email.");
+        VerifyRows(source, new[] { mid, high, low }, new[] { low, high, mid });
+        VerifySelection(low, 2, mid, 2);
+        if (low.Email != "zz@east" || mid.Email != "m@west" || high.Email != "Z@east")
+            throw new InvalidOperationException("Editing a duplicate name wrote to the wrong DTO.");
+        low.Email = "a@east";
+        VerifyRows(source, ascending, descending);
+        VerifySelection(low, 0, mid, 1);
+        checks.Add("PASS editing Email in a live cell and on the DTO repositions both grids without redirecting selection");
+
+        // Set only for the additional exports in sorting/Shared.
+        if (Environment.GetEnvironmentVariable("PHASE8C18_SHARED_FILTERS") == "1")
+        {
+            var otherName = FilterBox(owner, Column<DataGridTextColumn>(owner, "Name"));
+            Enter(otherName, "AL");
+            VerifyRows(source, new[] { low, mid }, new[] { mid, low });
+            VerifySelection(low, 0, mid, 0);
+            if (prefix.Text != "AL") throw new InvalidOperationException("Shared query was not mirrored.");
+            checks.Add("PASS shared filter from secondary input uses first grid mode and preserves opposite orders");
+            mid.Name = "Bob";
+            vm.DeleteSelectedCustomerRow();
+            VerifyRows(source, new[] { low }, new[] { low });
+            VerifySelection(low, 0, null, -1);
+            vm.DeleteSelectedCustomerRow();
+            VerifyRows(source, new[] { low }, new[] { low });
+            checks.Add("PASS shared filter blocks deletion of a hidden selection before and after the refresh");
+            Enter(prefix, "");
+            VerifyRows(source, ascending, descending);
+            if (!string.IsNullOrEmpty(otherName.Text)) throw new InvalidOperationException("Shared filter still set.");
+            checks.Add("PASS clearing the first input restores both independent orders");
+            return;
+        }
+
+        Enter(prefix, "AL");
+        VerifyRows(source, new[] { low, mid }, descending);
+        VerifySelection(low, 0, mid, 1);
+        Select(owner, low, flag);
+        Select(first, mid, firstName);
+        Enter(contains, "east");
+        var left = new[] { low, mid };
+        var right = new[] { high, low };
+        VerifyRows(source, left, right);
+        VerifySelection(mid, 1, low, 1);
+        checks.Add("PASS StartsWith and Contains preserve opposite sort orders on overlapping views with distinct selections");
+
+        low.Email = "x@west";
+        vm.DeleteSelectedCustomerRow(); // Before the queued refresh, the live predicate already excludes low.
+        VerifyRows(source, new[] { mid, low }, new[] { high });
+        VerifySelection(mid, 0, null, -1);
+        vm.DeleteSelectedCustomerRow();
+        VerifyRows(source, new[] { mid, low }, new[] { high });
+        VerifySelection(mid, 0, null, -1);
+        low.Email = "a@east";
+        VerifyRows(source, left, right);
+        checks.Add("PASS a hidden owner row cannot delete its neighbor before or after refresh, sibling selection preserved");
+
+        Select(owner, low, flag);
+        Select(first, mid, firstName);
+        VerifySelection(mid, 1, low, 1);
+        vm.StartEditingSelectedCustomerRow();
+        if (vm.CurrentCustomerRow == low || vm.CurrentCustomerRow.Id != 14 || vm.CurrentCustomerRow.Email != "a@east")
+            throw new InvalidOperationException("Owner did not clone view[1] = source[2].");
+        vm.CurrentCustomerRow.Email = "zz@east";
+        vm.SaveCustomerRow();
+        var savedLeft = new[] { mid, low };
+        var savedRight = new[] { low, high };
+        VerifyRows(source, savedLeft, savedRight);
+        VerifySelection(mid, 0, low, 0);
+        if (low.Id != 14 || low.Email != "zz@east" || mid.Id != 52 || mid.Email != "m@west" || high.Id != 71 || high.Email != "Z@east")
+            throw new InvalidOperationException("Save used the displayed index or duplicate name.");
+        checks.Add("PASS Save edits owner view[1] = source[2] and follows the selected object to view[0]");
+
+        vm.BeginCreateCustomerRow();
+        vm.CurrentCustomerRow.Id = 37;
+        vm.CurrentCustomerRow.Name = "Alice";
+        vm.CurrentCustomerRow.Email = "n@east";
+        vm.CurrentCustomerRow.Enabled = true;
+        Select(first, low, firstName);
+        VerifySelection(low, 1, null, -1);
+        vm.SaveCustomerRow();
+        var added = vm.Customers.Single(row => row.Email == "n@east");
+        var expanded = new[] { mid, high, low, added };
+        VerifyRows(expanded, new[] { mid, added, low }, new[] { low, high, added });
+        VerifySelection(low, 2, added, 2);
+        if (added.Id != 37 || added.Name != "Alice" || !added.Enabled) throw new InvalidOperationException("Unexpected created row.");
+        vm.DeleteSelectedCustomerRow();
+        VerifyRows(source, savedLeft, savedRight);
+        if (!vm.Customers.Select(row => row.Id).SequenceEqual(new[] { 52, 71, 14 }) ||
+            mid.Email != "m@west" || low.Email != "zz@east" || high.Email != "Z@east")
+            throw new InvalidOperationException("Delete changed an existing row.");
+        checks.Add("PASS Create inserts into both sorted views, Delete removes only owner view[2] = source[3]");
+
+        Enter(contains, "");
+        VerifyRows(source, savedLeft, new[] { low, high, mid });
+        Enter(prefix, "");
+        VerifyRows(source, new[] { mid, high, low }, new[] { low, high, mid });
+        low.Email = "a@east";
+        VerifyRows(source, ascending, descending);
+        checks.Add("PASS clearing filters retains both initial sorts and original DTOs without resets or view replacement");
+
+        void Layout()
+        {
+            window.UpdateLayout();
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+        }
+
+        void Enter(TextBox inputBox, string text)
+        {
+            inputBox.SetCurrentValue(TextBox.TextProperty, text);
+            Layout();
+            if ((inputBox.Text ?? "") != text)
+                throw new InvalidOperationException($"Filter {inputBox.Watermark} rejected '{text}'.");
+        }
+
+        void VerifyRows(CustomerRow[] expectedSource, CustomerRow[] expectedLeft, CustomerRow[] expectedRight)
+        {
+            Layout();
+            if (resets != 0 || !ReferenceEquals(leftView, first.ItemsSource) || !ReferenceEquals(rightView, owner.ItemsSource))
+                throw new InvalidOperationException("Sorting replaced a view or reset a collection.");
+            if (!vm.Customers.SequenceEqual(expectedSource, ReferenceEqualityComparer.Instance))
+                throw new InvalidOperationException("Source references or order changed.");
+            VerifyGrid(first, expectedLeft);
+            VerifyGrid(owner, expectedRight);
+        }
+
+        void Select(DataGrid grid, CustomerRow row, DataGridColumn column)
+        {
+            grid.ScrollIntoView(row, column);
+            grid.SelectedItem = row;
+            grid.CurrentColumn = column;
+            Layout();
+            if (grid.SelectedItem != row || grid.CurrentColumn != column)
+                throw new InvalidOperationException($"Could not select {row.Email} in {grid.Name}.");
+        }
+
+        void VerifySelection(CustomerRow selected, int index, CustomerRow? target, int targetIndex)
+        {
+            Layout();
+            if (!ReferenceEquals(first.SelectedItem, selected) || first.SelectedIndex != index ||
+                !ReferenceEquals(owner.SelectedItem, target) || owner.SelectedIndex != targetIndex ||
+                !ReferenceEquals(vm.SelectedCustomerRow, target))
+                throw new InvalidOperationException(
+                    $"Expected CustomerGrid[{index}] = {selected.Email}, OrdersOwner[{targetIndex}] = {target?.Email}. " +
+                    $"Got CustomerGrid[{first.SelectedIndex}] = {(first.SelectedItem as CustomerRow)?.Email}, " +
+                    $"OrdersOwner[{owner.SelectedIndex}] = {(owner.SelectedItem as CustomerRow)?.Email}, " +
+                    $"CRUD target = {vm.SelectedCustomerRow?.Email}.");
+        }
+    }
+
+    private static void VerifyGrid(DataGrid grid, CustomerRow[] expected)
+    {
+        var items = grid.ItemsSource.Cast<CustomerRow>().ToArray();
+        if (!items.SequenceEqual(expected, ReferenceEqualityComparer.Instance))
+            throw new InvalidOperationException($"Unexpected ItemsSource in {grid.Name}, expected {Addresses(expected)}, got {Addresses(items)}.");
+        var rows = grid.GetVisualDescendants().OfType<DataGridRow>()
+            .Where(r => r.IsEffectivelyVisible && r.Bounds.Height > 0)
+            .OrderBy(r => r.Bounds.Y).Select(r => (CustomerRow)r.DataContext!).ToArray();
+        if (!rows.SequenceEqual(expected, ReferenceEqualityComparer.Instance))
+            throw new InvalidOperationException($"Unexpected rows in {grid.Name}, expected {Addresses(expected)}, got {Addresses(rows)}.");
+        var name = Column<DataGridTextColumn>(grid, "Name");
+        var email = Column<DataGridTextColumn>(grid, "Email");
+        var flag = Column<DataGridCheckBoxColumn>(grid, "Enabled");
+        foreach (var row in expected)
+            if (Cell<TextBlock>(grid, row, name).Text != row.Name || Cell<TextBlock>(grid, row, email).Text != row.Email ||
+                Cell<CheckBox>(grid, row, flag).IsChecked != row.Enabled)
+                throw new InvalidOperationException($"Unexpected realized values for {grid.Name}.{row.Email}.");
+
+        static string Addresses(CustomerRow[] rows) => string.Join(", ", rows.Select(row => row.Email));
+    }
+
+    private static T Column<T>(DataGrid grid, string path) where T : DataGridBoundColumn =>
+        grid.Columns.OfType<T>().Single(c => c.Binding is Binding binding && binding.Path == path);
+
+    private static TextBox FilterBox(DataGrid grid, DataGridColumn column)
+    {
+        var host = grid.Parent as Grid ?? throw new InvalidOperationException($"Missing filter host for {grid.Name}.");
+        var box = host.Children.OfType<Grid>().SelectMany(row => row.GetVisualDescendants().OfType<TextBox>())
+            .Single(t => t.Watermark == $"Фильтр: {column.Header}");
+        if (!box.IsEffectivelyVisible || !box.IsEffectivelyEnabled || box.Bounds.Width <= 0 || box.Bounds.Height <= 0)
+            throw new InvalidOperationException($"Unavailable filter for {grid.Name}.{column.Header}.");
+        return box;
+    }
+
+    private static T Cell<T>(DataGrid grid, CustomerRow row, DataGridColumn column) where T : Control
+    {
+        if (column.GetCellContent(row) is not T cell || !ReferenceEquals(cell.DataContext, row) ||
+            cell.FindAncestorOfType<DataGridCell>() == null || cell.FindAncestorOfType<DataGrid>() != grid ||
+            !cell.IsEffectivelyVisible || cell.Bounds.Width <= 0 || cell.Bounds.Height <= 0)
+            throw new InvalidOperationException($"Missing realized {typeof(T).Name} for {grid.Name}.{row.Name}.{column.Header}.");
+        return cell;
+    }
+}

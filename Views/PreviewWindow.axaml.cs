@@ -499,6 +499,7 @@ public partial class PreviewWindow : Window
     private void ApplyExportedAxamlPreviewData(Control root, string axaml)
     {
         _gridRowsBySource.Clear();
+        foreach (var filter in _sharedGridFilters.Values) filter.Refresh = null;
         var bindings = ParseExportedAxamlDataGridBindings(axaml);
         if (bindings.Count > 0)
         {
@@ -543,8 +544,12 @@ public partial class PreviewWindow : Window
                             column => Convert.ToString(row[column.ColumnName], CultureInfo.InvariantCulture) ?? "", StringComparer.Ordinal)));
                     if (schema != null) _gridRowsBySource.Add(source.Id, previewRows);
                 }
-                // The filter changes the membership of a grid's view, never the source.
-                if (control.ShowFilterRow && (source.IndependentGridFilters || schema != null))
+                // Cache only the unsorted source. Each grid in a sorted group
+                // gets a separate view, including peers without an initial sort.
+                if (_sourcesWithInitialSort.Contains(source.Id))
+                    previewRows = new ObservableCollection<Dictionary<string, string>>(
+                        OrderInitialGridRows(control, source, previewRows, ExportedGridFieldPaths(source)));
+                else if (control.ShowFilterRow && schema != null)
                     previewRows = new ObservableCollection<Dictionary<string, string>>(previewRows);
                 grid.ItemsSource = previewRows;
                 AttachDataGridPreviewContext(grid, control, previewRows.Count);
@@ -737,6 +742,15 @@ public partial class PreviewWindow : Window
             $"grid={gridName}; groupPanelVisible={groupPanelVisible}; filterRowVisible={filterRowVisible}; columns={grid.Columns.Count}; rows={rowCount}; dataGridRow={dataGridRow}; rowDefinitions={host?.RowDefinitions.Count ?? 0}");
     }
 
+    private IReadOnlyDictionary<string, string>? ExportedGridFieldPaths(BindingSourceFileModel source)
+    {
+        if (_exportedAxamlPreview?.DataGridFieldPaths.TryGetValue(source.Id, out var mapped) == true) return mapped;
+        if (_exportedAxamlPreview?.PostgreSqlFieldPaths.TryGetValue(source.Id, out var pgMapped) == true) return pgMapped;
+        return DataSourceIdentity.IsPostgreSql(source.SourceKind)
+            ? PostgreSqlExportNames.FieldPaths(source.Fields.Select(f => f.Path), PostgreSqlExportNames.Identifier(source.ItemTypeName))
+            : null;
+    }
+
     private DataView BuildExportedAxamlDataGridView(
         BindingSourceFileModel source,
         ExportedAxamlDataGridBinding binding,
@@ -744,10 +758,7 @@ public partial class PreviewWindow : Window
         IReadOnlyList<BindingFieldFileModel>? gridFields = null)
     {
         var fields = gridFields ?? OrderBindingFieldsForDisplay(source.Fields.Where(field => field.IsVisible)).ToList();
-        IReadOnlyDictionary<string, string>? names = null;
-        if (_exportedAxamlPreview?.DataGridFieldPaths.TryGetValue(source.Id, out var mapped) == true) names = mapped;
-        else if (_exportedAxamlPreview?.PostgreSqlFieldPaths.TryGetValue(source.Id, out var pgMapped) == true) names = pgMapped;
-        else if (DataSourceIdentity.IsPostgreSql(source.SourceKind)) names = PostgreSqlExportNames.FieldPaths(source.Fields.Select(f => f.Path), PostgreSqlExportNames.Identifier(source.ItemTypeName));
+        var names = ExportedGridFieldPaths(source);
         var table = new DataTable(binding.ItemsSourcePath) { CaseSensitive = DataSourceIdentity.IsPostgreSql(source.SourceKind) };
         var used = new HashSet<string>(StringComparer.Ordinal);
         foreach (var field in fields)
@@ -1261,10 +1272,11 @@ public partial class PreviewWindow : Window
         try
         {
             _isRenderingDocument = true;
+            foreach (var filter in _sharedGridFilters.Values) filter.Refresh = null;
             // Legacy interactions may rebuild the visual tree on selection. A
             // filtered grid must retain its row references until Reset/Reload.
             foreach (var source in _document.BindingSources)
-                if (!source.IndependentGridFilters || _exportedAxamlPreview != null)
+                if (!UsesIndependentGridView(source) || _exportedAxamlPreview != null)
                     _gridRowsBySource.Remove(source.Id);
             BeginPreviewBuild();
 
@@ -1555,6 +1567,7 @@ public partial class PreviewWindow : Window
             DataGridShowAlternatingRows = control.DataGridShowAlternatingRows,
             ShowFilterRow = control.ShowFilterRow,
             FilterMode = DesignControlModel.NormalizeDataGridFilterMode(control.FilterMode),
+            InitialSort = control.InitialSort,
             ShowGroupPanel = control.ShowGroupPanel,
             AllowGrouping = control.AllowGrouping,
             ShowFooter = control.ShowFooter,
@@ -1643,6 +1656,7 @@ public partial class PreviewWindow : Window
             DataGridShowAlternatingRows = control.DataGridShowAlternatingRows,
             ShowFilterRow = control.ShowFilterRow,
             FilterMode = DesignControlModel.NormalizeDataGridFilterMode(control.FilterMode),
+            InitialSort = control.InitialSort,
             ShowGroupPanel = control.ShowGroupPanel,
             AllowGrouping = control.AllowGrouping,
             ShowFooter = control.ShowFooter
@@ -2789,9 +2803,13 @@ public partial class PreviewWindow : Window
                 "PREVIEW_DATAGRID_SYNTHETIC_ROWS_SUPPRESSED " +
                 $"grid={control.Name}; sourceKey={DataSourceIdentity.BuildKey(previewBindingSource)}; reason=real-source-awaiting-preview-rows");
         }
-        var independent = previewBindingSource.IndependentGridFilters;
-        var filterValues = GetPreviewDataGridFilterValues(control.Id, independent);
-        var direct = sharedRows != null && !control.ShowFilterRow && filterValues.Count == 0 && groupedFields.Count == 0;
+        var separateOrder = _sourcesWithInitialSort.Contains(previewBindingSource.Id);
+        if (control.InitialSort != null)
+            sourceRows = OrderInitialGridRows(control, previewBindingSource, sourceRows).ToList();
+        var independent = UsesIndependentGridView(previewBindingSource);
+        var sharedFilter = _sharedGridFilters.GetValueOrDefault(previewBindingSource.Id);
+        var filterValues = sharedFilter?.Values ?? GetPreviewDataGridFilterValues(control.Id, independent);
+        var direct = sharedRows != null && !separateOrder && !control.ShowFilterRow && filterValues.Count == 0 && groupedFields.Count == 0;
         var visibleRows = direct ? sharedRows! : new ObservableCollection<Dictionary<string, string>>();
         var collectionView = CreateRuntimeDataGridCollectionView(visibleRows, groupedFields);
         var currentSummaryRows = new List<Dictionary<string, string>>();
@@ -2809,9 +2827,9 @@ public partial class PreviewWindow : Window
             }
             var filteredRows = ApplyPreviewWindowFilter(
                 sharedRows == null ? ClonePreviewWindowRows(sourceRows) : sourceRows,
-                visibleFields,
+                sharedFilter != null ? _gridFieldsBySource[previewBindingSource.Id] : visibleFields,
                 filterValues,
-                control.FilterMode);
+                sharedFilter?.Mode ?? control.FilterMode);
             filteredRows = ApplyPreviewWindowGroupingOrder(filteredRows, groupedFields);
             currentSummaryRows = filteredRows;
 
@@ -2887,6 +2905,7 @@ public partial class PreviewWindow : Window
             dataGrid.Columns.Add(column);
         }
 
+        if (sharedFilter != null) sharedFilter.Refresh += () => RefreshRows(dataGrid);
         RefreshRows(dataGrid);
         AttachDataGridPreviewContext(dataGrid, control, sourceRows.Count);
         if (independent && _legacyGridSelection.TryGetValue(control.Id, out var selection) && visibleRows.Contains(selection))
@@ -2978,7 +2997,9 @@ public partial class PreviewWindow : Window
                     Margin = new Thickness(4),
                     FontSize = Math.Max(10, control.DataGridRowFontSize - 1)
                 };
-                textBox.TextChanged += (_, _) =>
+                if (sharedFilter != null)
+                    WireSharedGridFilter(sharedFilter, textBox, field.Path);
+                else textBox.TextChanged += (_, _) =>
                 {
                     if (independent && (_databasePreviewClosed || generation != _previewBuildGeneration)) return;
                     filterValues[field.Path] = textBox.Text ?? string.Empty;
@@ -4645,13 +4666,14 @@ public partial class PreviewWindow : Window
         List<Dictionary<string, string>> rows,
         IReadOnlyList<BindingFieldFileModel> fields,
         IReadOnlyDictionary<string, string> filterValues,
-        string? filterMode)
+        string? filterMode,
+        IReadOnlyDictionary<string, string>? exportedNames = null)
     {
         var activeFilters = fields
             .Where(field => field.IsVisible && field.AllowFilter)
             .Select(field => new
             {
-                Field = field,
+                Path = exportedNames?.GetValueOrDefault(field.Path) ?? field.Path,
                 Query = filterValues.TryGetValue(field.Path, out var value) ? value?.Trim() ?? string.Empty : string.Empty
             })
             .Where(filter => !string.IsNullOrWhiteSpace(filter.Query))
@@ -4663,7 +4685,7 @@ public partial class PreviewWindow : Window
         return rows
             .Where(row => activeFilters.All(filter =>
                 MatchesPreviewDataGridFilter(
-                    row.GetValueOrDefault(filter.Field.Path, string.Empty),
+                    row.GetValueOrDefault(filter.Path, string.Empty),
                     filter.Query,
                     filterMode)))
             .ToList();

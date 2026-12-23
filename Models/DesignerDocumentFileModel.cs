@@ -138,6 +138,8 @@ public class DesignerControlFileModel
     public string BindingSourceId { get; set; } = "";
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public List<BindingFieldFileModel>? DataGridColumns { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public DataGridInitialSort? InitialSort { get; set; }
     public string TextBindingPath { get; set; } = "";
     public string GeneratedButtonActionKey { get; set; } = "";
     public string DataGridRowBackground { get; set; } = "#FFFFFF";

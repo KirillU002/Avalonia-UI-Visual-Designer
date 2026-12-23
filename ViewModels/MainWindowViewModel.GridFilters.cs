@@ -9,23 +9,27 @@ namespace FormDesigner.ViewModels;
 public partial class MainWindowViewModel
 {
     // One plan for AXAML, the generated VM and runtime diagnostics. The model
-    // stores only the opt-in flag; filter text belongs to the running window.
+    // stores the sort key and filter mode. Filter text belongs to the running window.
     private sealed record GridFilterColumn(string Path, string Property, string Filter);
-    private sealed record GridFilterView(string Name, string Mode, bool OwnsSelection, List<GridFilterColumn> Columns);
+    private sealed record GridSort(string Property, bool Descending, bool IsText);
+    private sealed record GridFilterView(string Name, string Mode, bool OwnsSelection, List<GridFilterColumn> Columns,
+        GridSort? Sort, string? LocalSelection);
 
     private void PlanGridFilters(List<CrudGenerationContext> contexts)
     {
-        if (!contexts.Any(c => c.Source.IndependentGridFilters)) return;
+        var sortedSources = Controls.Where(g => g.Type == DesignerControlTypes.DataGrid && g.InitialSort != null)
+            .Select(g => g.BindingSourceId).ToHashSet(StringComparer.Ordinal);
+        if (sortedSources.Count == 0 && !contexts.Any(c => c.Source.IndependentGridFilters)) return;
         var used = contexts.SelectMany(c => new[] { c.CollectionPropertyName, c.ViewCollectionPropertyName,
             c.CurrentItemPropertyName, c.SelectedItemPropertyName, c.SearchTextPropertyName })
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        foreach (var context in contexts.Where(c => c.Source.IndependentGridFilters))
+        foreach (var context in contexts.Where(c => c.Source.IndependentGridFilters || sortedSources.Contains(c.Source.Id)))
         {
             foreach (var grid in GridsForSource(context.Source.Id).OrderBy(g => g.Id, StringComparer.Ordinal))
             {
                 var name = EnsureUniqueGeneratedIdentifier("Grid" + SanitizeIdentifier(grid.Name, "Data") + "Rows", used);
                 var columns = new List<GridFilterColumn>();
-                if (grid.ShowFilterRow)
+                if (grid.ShowFilterRow && context.Source.IndependentGridFilters)
                 {
                     foreach (var field in GetGridColumns(grid).Where(CanFilterBindingField).DistinctBy(f => f.Path))
                     {
@@ -36,8 +40,17 @@ public partial class MainWindowViewModel
                         columns.Add(new(field.Path, property, filter));
                     }
                 }
+                GridSort? sort = null;
+                if (grid.InitialSort is { } key && key.IsAvailable(context.Source.Fields, grid.DataGridColumns) &&
+                    context.Fields.FirstOrDefault(f => f.Path == key.Path) is { } mappedKey)
+                {
+                    sort = new(GetGeneratedRowPropertyName(mappedKey),
+                        key.Direction == BindingFieldModel.SortDirectionDescending, NormalizeCSharpType(mappedKey.TypeName) == "string");
+                }
+                var owner = UsesSourceSelection(grid);
+                var local = !owner && sort != null ? EnsureUniqueGeneratedIdentifier("Selected" + name, used) : null;
                 context.GridViews[grid.Id] = new(name, DesignControlModel.NormalizeDataGridFilterMode(grid.FilterMode),
-                    UsesSourceSelection(grid), columns);
+                    owner, columns, sort, local);
             }
         }
     }
@@ -48,12 +61,14 @@ public partial class MainWindowViewModel
     private static string? GridFilterPath(CrudGenerationContext? context, DesignControlModel grid, BindingFieldModel field)
     {
         if (context == null || !field.AllowFilter) return null;
-        return context.GridViews.TryGetValue(grid.Id, out var view)
-            ? view.Columns.FirstOrDefault(c => c.Path == field.Path)?.Filter
-            : GetColumnFilterPropertyName(context, field);
+        if (context.Source.IndependentGridFilters && context.GridViews.TryGetValue(grid.Id, out var view))
+            return view.Columns.FirstOrDefault(c => c.Path == field.Path)?.Filter;
+        // Use the same DTO mapping as the sort key, including quoted database identifiers.
+        var mapped = context.Fields.FirstOrDefault(f => f.Path == field.Path);
+        return mapped == null ? null : GetColumnFilterPropertyName(context, mapped);
     }
 
-    private static void AppendGridViews(StringBuilder sb, CrudGenerationContext context)
+    private void AppendGridViews(StringBuilder sb, CrudGenerationContext context, IReadOnlyList<BindingFieldModel> sharedFilters)
     {
         if (context.GridViews.Count == 0) return;
         var row = context.ItemTypeName;
@@ -62,6 +77,8 @@ public partial class MainWindowViewModel
         foreach (var view in context.GridViews.Values)
         {
             sb.AppendLine($"    public ObservableCollection<{row}> {view.Name} {{ get; }} = new();");
+            if (view.LocalSelection != null)
+                sb.AppendLine($"    [ObservableProperty] private {row}? {ToCamelCase(view.LocalSelection)};");
             foreach (var column in view.Columns)
             {
                 sb.AppendLine($"    [ObservableProperty] private string {ToCamelCase(column.Filter)} = string.Empty;");
@@ -74,8 +91,20 @@ public partial class MainWindowViewModel
             sb.AppendLine("        " + (view.Columns.Count == 0 ? "true" : string.Join(" &&\n        ", conditions)) + ";");
             sb.AppendLine($"    private void Refresh{view.Name}()");
             sb.AppendLine("    {");
-            var query = $"{context.ViewCollectionPropertyName}.Where(Matches{view.Name})";
-            if (!view.OwnsSelection)
+            var query = $"{context.CollectionPropertyName}.Where(Matches{row}Search).Where(Matches{view.Name})";
+            if (view.Sort is { } sort)
+            {
+                var method = sort.Descending ? "OrderByDescending" : "OrderBy";
+                var comparer = sort.IsText ? ", StringComparer.OrdinalIgnoreCase" : "";
+                query += $".{method}(item => item.{sort.Property}{comparer})";
+            }
+            if (view.LocalSelection is { } local)
+            {
+                sb.AppendLine($"        var selected = {local};");
+                sb.AppendLine($"        SyncGridRows({view.Name}, {query});");
+                sb.AppendLine($"        {local} = selected != null && {view.Name}.Contains(selected) ? selected : null;");
+            }
+            else if (!view.OwnsSelection)
                 sb.AppendLine($"        SyncGridRows({view.Name}, {query});");
             else
             {
@@ -109,7 +138,13 @@ public partial class MainWindowViewModel
         sb.AppendLine(owner == null ? "        false;" :
             $"        {context.CollectionPropertyName}.Contains(item) && Matches{row}Search(item) && Matches{owner.Name}(item);");
         sb.AppendLine($"    private bool Matches{row}Search({row} item) =>");
-        sb.AppendLine($"        string.IsNullOrWhiteSpace({context.SearchTextPropertyName}) || {BuildSearchPredicate(context)};");
+        var mode = GetSourceFilterMode(context.Source.Id);
+        foreach (var field in sharedFilters)
+        {
+            var filter = GetColumnFilterPropertyName(context, field);
+            sb.AppendLine($"        (string.IsNullOrWhiteSpace({filter}) || MatchesColumnFilter(item.{GetGeneratedRowPropertyName(field)}, {filter}, \"{mode}\")) &&");
+        }
+        sb.AppendLine($"        (string.IsNullOrWhiteSpace({context.SearchTextPropertyName}) || {BuildSearchPredicate(context)});");
         sb.AppendLine();
     }
 

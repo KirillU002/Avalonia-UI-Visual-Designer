@@ -1919,7 +1919,9 @@ public partial class MainWindowViewModel : ObservableObject
             if (source.Fields.Count == 0)
                 return "BindingSource выбран, но fields пустые. Добавьте поля или создайте sample fields.";
 
-            if (SelectedControl!.DataGridColumns is { } layout && !DataGridColumnLayout.MatchesSchema(layout, source))
+            if (SelectedControl!.InitialSort is { } sort && !sort.IsAvailable(source.Fields, SelectedControl.DataGridColumns))
+                return sort.Error(SelectedControl.Name);
+            if (SelectedControl.DataGridColumns is { } layout && !DataGridColumnLayout.MatchesSchema(layout, source))
                 return "Поля таблицы не совпадают со схемой источника. Проверьте колонки перед экспортом.";
             if (GetGridColumns(SelectedControl).All(field => !field.IsVisible))
                 return "Все колонки скрыты. В export таблица не получит видимых колонок.";
@@ -16532,7 +16534,7 @@ public partial class MainWindowViewModel : ObservableObject
             sb.AppendLine(" Следующий шаг после расстановки элементов на форме:");
             sb.AppendLine(primaryCrud.GridViews.Count == 0
                 ? $" 1. DataGrid привяжите к {primaryCrud.ViewCollectionPropertyName}, а SelectedItem к {primaryCrud.SelectedItemPropertyName}."
-                : $" 1. Фильтры у таблиц раздельные. Основная таблица использует {primaryCrud.SelectedItemPropertyName}.");
+                : $" 1. У таблиц отдельные представления. Основная таблица использует {primaryCrud.SelectedItemPropertyName}.");
             if (textBoxControls.Count > 0)
                 sb.AppendLine($" 2. Строку поиска привяжите к {primaryCrud.SearchTextPropertyName}.");
             sb.AppendLine($" 3. Поля редактирования привязывайте к {primaryCrud.CurrentItemPropertyName}.Свойство.");
@@ -16848,7 +16850,7 @@ public partial class MainWindowViewModel : ObservableObject
                 sb.AppendLine();
                 sb.AppendLine($"    public ObservableCollection<{context.ItemTypeName}> {context.CollectionPropertyName} {{ get; }} = new();");
                 sb.AppendLine($"    public ObservableCollection<{context.ItemTypeName}> {context.ViewCollectionPropertyName} {{ get; }} = new();");
-                AppendGridViews(sb, context);
+                AppendGridViews(sb, context, filterFields);
                 sb.AppendLine();
             }
 
@@ -18581,7 +18583,7 @@ public partial class MainWindowViewModel : ObservableObject
 
     private IReadOnlyList<BindingFieldModel> GetFilterableFieldsForContext(CrudGenerationContext context)
     {
-        if (context.GridViews.Count > 0) return Array.Empty<BindingFieldModel>();
+        if (context.Source.IndependentGridFilters && context.GridViews.Count > 0) return Array.Empty<BindingFieldModel>();
         var filterGrids = Controls.Where(control =>
             control.Type == DesignerControlTypes.DataGrid
             && control.ShowFilterRow
@@ -18595,7 +18597,7 @@ public partial class MainWindowViewModel : ObservableObject
             .SelectMany(g => g.DataGridColumns!).Where(f => f.IsVisible).Select(f => f.Path).ToHashSet(StringComparer.Ordinal);
         return OrderBindingFieldsForDisplay(context.Fields)
             .Where(field => field.AllowFilter && (field.IsVisible || locallyVisible.Contains(field.Path)))
-            .GroupBy(field => field.Path, StringComparer.OrdinalIgnoreCase)
+            .GroupBy(field => field.Path, StringComparer.Ordinal)
             .Select(group => group.First())
             .ToList();
     }
@@ -20653,7 +20655,7 @@ public partial class MainWindowViewModel : ObservableObject
             : "";
         var selectedItemPath = shouldGenerateRuntimeBindingForSource && UsesSourceSelection(control)
             ? crudContext?.SelectedItemPropertyName ?? ""
-            : "";
+            : crudContext?.GridViews.GetValueOrDefault(control.Id)?.LocalSelection ?? "";
         var itemsSource = string.IsNullOrWhiteSpace(itemsSourcePath) ? "" : $" ItemsSource=\"{{Binding {EscapeXml(itemsSourcePath)}}}\"";
         var selectedItem = string.IsNullOrWhiteSpace(selectedItemPath) ? "" : $" SelectedItem=\"{{Binding {EscapeXml(selectedItemPath)}, Mode=TwoWay}}\"";
         if (source is not null)
@@ -21486,6 +21488,7 @@ public partial class MainWindowViewModel : ObservableObject
             ItemTemplate = control.ItemTemplate,
             BindingSourceId = control.BindingSourceId,
             DataGridColumns = control.DataGridColumns?.Select(ToBindingFieldFileModel).ToList(),
+            InitialSort = control.InitialSort,
             TextBindingPath = control.TextBindingPath,
             GeneratedButtonActionKey = control.GeneratedButtonActionKey,
             DataGridGlowColor = control.DataGridGlowColor,
@@ -21734,6 +21737,7 @@ public partial class MainWindowViewModel : ObservableObject
             ItemTemplate = controlFile.ItemTemplate,
             BindingSourceId = controlFile.BindingSourceId,
             DataGridColumns = controlFile.DataGridColumns?.Select(FromBindingFieldFileModel).ToList(),
+            InitialSort = controlFile.InitialSort,
             TextBindingPath = controlFile.TextBindingPath,
             GeneratedButtonActionKey = controlFile.GeneratedButtonActionKey,
             DataGridGlowColor = string.IsNullOrWhiteSpace(controlFile.DataGridGlowColor)
@@ -22460,6 +22464,7 @@ public partial class MainWindowViewModel : ObservableObject
     private static bool IsControlDataGridBehaviorChanged(DesignerControlFileModel previous, DesignerControlFileModel current)
     {
         return previous.AutoGenerateColumns != current.AutoGenerateColumns
+            || previous.InitialSort != current.InitialSort
             || (previous.DataGridColumns != null || current.DataGridColumns != null)
                 && JsonSerializer.Serialize(previous.DataGridColumns, JsonOptions) != JsonSerializer.Serialize(current.DataGridColumns, JsonOptions)
             || previous.ShowFilterRow != current.ShowFilterRow

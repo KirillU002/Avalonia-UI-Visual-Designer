@@ -559,6 +559,43 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
     }
 
     public IReadOnlyList<OwnerChoice> CrudOwners { get; } = Array.Empty<OwnerChoice>();
+    public sealed record SortChoice(DataGridInitialSort? Sort, string Label)
+    {
+        public override string ToString() => Label;
+    }
+
+    public bool CanEditInitialSort => SupportsNativeColumnEditor && !_owner.IsAxamlRoundTripDocument;
+    public IReadOnlyList<SortChoice> InitialSortChoices { get; private set; } = Array.Empty<SortChoice>();
+    [ObservableProperty] private SortChoice? selectedInitialSort;
+
+    private void RefreshInitialSortChoices()
+    {
+        if (!CanEditInitialSort) return;
+        var current = SelectedInitialSort?.Sort;
+        var choices = new List<SortChoice> { new(null, "Без начальной сортировки") };
+        var schema = IsLocalLayout ? _targetBindingSource!.Fields : _bindingSource.Fields;
+        var fields = RestoreSourceColumns ? schema : _bindingSource.Fields;
+        var byPath = schema.ToLookup(f => f.Path, StringComparer.Ordinal);
+        foreach (var column in fields.Where(c => c.IsVisible && !string.IsNullOrWhiteSpace(c.Path)))
+        {
+            var matches = byPath[column.Path];
+            if (matches.Count() != 1 || !DataGridInitialSort.CanSort(matches.Single())) continue;
+            var caption = column.Header == column.Path ? column.Path : $"{column.Path} · {column.Header}";
+            choices.Add(new(new(column.Path, BindingFieldModel.SortDirectionAscending), "↑ " + caption));
+            choices.Add(new(new(column.Path, BindingFieldModel.SortDirectionDescending), "↓ " + caption));
+        }
+        var selected = choices.FirstOrDefault(c => c.Sort == current);
+        if (selected == null)
+        {
+            selected = new(current, $"Недоступно · {current!.Path}");
+            choices.Add(selected);
+        }
+        InitialSortChoices = choices;
+        OnPropertyChanged(nameof(InitialSortChoices));
+        SelectedInitialSort = selected;
+    }
+
+    partial void OnRestoreSourceColumnsChanged(bool value) => RefreshInitialSortChoices();
     public bool CanRestoreSourceColumns { get; }
     [ObservableProperty] private OwnerChoice? selectedCrudOwner;
     [ObservableProperty] private bool restoreSourceColumns;
@@ -600,6 +637,7 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
         _gridId = dataGrid.Id;
         _bindingSourceId = dataGrid.BindingSourceId;
         _originalAutoGenerate = dataGrid.AutoGenerateColumns;
+        _layoutRevision = dataGrid.GridLayoutRevision;
         _originalFields = bindingSource is null ? null : JsonSerializer.Serialize(bindingSource.Fields);
         _isNewManualBindingSource = bindingSource is null;
         _bindingSource = bindingSource?.Clone() ?? CreateManualBindingSource(dataGrid, owner.BindingSources);
@@ -608,7 +646,6 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
         {
             _settingsRevision = bindingSource!.GridSettingsRevision;
             IndependentGridFilters = bindingSource.IndependentGridFilters;
-            _layoutRevision = dataGrid.GridLayoutRevision;
             CanRestoreSourceColumns = dataGrid.DataGridColumns != null;
             var choices = new List<OwnerChoice> { new(null, "Автоматически (по настройкам проекта)") };
             foreach (var grid in owner.GridsForSource(dataGrid.BindingSourceId))
@@ -625,8 +662,10 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
             _bindingSource.Fields.Clear();
             foreach (var column in DataGridColumnLayout.Resolve(dataGrid, bindingSource!))
                 _bindingSource.Fields.Add(DataGridColumnLayout.Copy(column));
-            _initialDraft = JsonSerializer.Serialize(_bindingSource.Fields);
         }
+        _initialDraft = JsonSerializer.Serialize(_bindingSource.Fields);
+        SelectedInitialSort = new(dataGrid.InitialSort, "");
+        RefreshInitialSortChoices();
 
         if (_bindingSource is not null)
         {
@@ -1018,14 +1057,18 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
         var target = _targetBindingSource;
         if (_isDisposed || _owner.ActiveDocumentId != _documentId || !_owner.Controls.Contains(_dataGrid) || _dataGrid.Id != _gridId
             || _dataGrid.BindingSourceId != _bindingSourceId || _dataGrid.AutoGenerateColumns != _originalAutoGenerate
+            || _layoutRevision != _dataGrid.GridLayoutRevision
             || target is null && !string.IsNullOrEmpty(_dataGrid.BindingSourceId)
             || target is not null && (!ReferenceEquals(_owner.GetBindingSource(_bindingSourceId), target)
                 || _originalFields != JsonSerializer.Serialize(target.Fields)
                 || IsLocalLayout != _owner.UsesLocalGridColumns(_dataGrid)
                 || IsLocalLayout && (_originalLayout != JsonSerializer.Serialize(_dataGrid.DataGridColumns)
-                    || _layoutRevision != _dataGrid.GridLayoutRevision || _settingsRevision != target.GridSettingsRevision
+                    || _settingsRevision != target.GridSettingsRevision
                     || !_initialPeers.SequenceEqual(_owner.GridsForSource(_bindingSourceId).Select(g => (g, g.Id, g.Name))))))
             throw new InvalidOperationException("Документ или схема источника изменились. Откройте редактор колонок заново.");
+        if (CanEditInitialSort && (SelectedInitialSort == null || !InitialSortChoices.Contains(SelectedInitialSort)))
+            throw new InvalidOperationException("Выберите начальную сортировку заново или отключите её.");
+        var sort = SelectedInitialSort?.Sort;
         if (IsLocalLayout)
         {
             if (SelectedCrudOwner == null || !CrudOwners.Any(c => ReferenceEquals(c, SelectedCrudOwner)))
@@ -1034,7 +1077,17 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
             // draft into the shared schema or normalizes legacy column values.
             if (RestoreSourceColumns || _initialDraft == JsonSerializer.Serialize(_bindingSource.Fields))
             {
-                _owner.CommitGridConfiguration(_dataGrid, null, RestoreSourceColumns, SelectedCrudOwner.GridId, IndependentGridFilters);
+                _owner.CommitGridConfiguration(_dataGrid, null, RestoreSourceColumns, SelectedCrudOwner.GridId, sort, IndependentGridFilters);
+                return;
+            }
+        }
+        else if (CanEditInitialSort)
+        {
+            if (sort != null)
+                MainWindowViewModel.ValidateInitialSort(_dataGrid.Name, sort, _bindingSource.Fields, null, _bindingSource.SourceKind);
+            if (target != null && sort != _dataGrid.InitialSort && _initialDraft == JsonSerializer.Serialize(_bindingSource.Fields))
+            {
+                _owner.CommitInitialSort(_dataGrid, sort);
                 return;
             }
         }
@@ -1061,13 +1114,13 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
                     throw new InvalidOperationException($"Поле «{field.Path}» доступно только для чтения.");
             }
             _owner.CommitGridConfiguration(_dataGrid, _bindingSource.Fields.Select(DataGridColumnLayout.Copy).ToList(),
-                false, SelectedCrudOwner!.GridId, IndependentGridFilters);
+                false, SelectedCrudOwner!.GridId, sort, IndependentGridFilters);
             _owner.StatusText = $"Колонки таблицы «{ControlDisplayName(_dataGrid)}» обновлены";
             return;
         }
         var previousFields = target?.Fields.Select(field => field.Clone()).ToList() ?? new List<BindingFieldModel>();
         var nextCount = _bindingSource.Fields.Count;
-        _owner.BeginUndoBatch();
+        _owner.BeginGridEditorUndoBatch();
         try
         {
             if (target is null)
@@ -1107,6 +1160,7 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
             }
 
             _dataGrid.AutoGenerateColumns = false;
+            if (CanEditInitialSort) _dataGrid.InitialSort = sort;
 
             var added = _bindingSource.Fields.Count(field => previousFields.All(previous => !string.Equals(previous.Path, field.Path, StringComparison.OrdinalIgnoreCase)));
             var removed = previousFields.Count(field => _bindingSource.Fields.All(next => !string.Equals(next.Path, field.Path, StringComparison.OrdinalIgnoreCase)));
@@ -1121,7 +1175,7 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
         }
         finally
         {
-            _owner.CommitUndoBatch();
+            _owner.CommitGridEditorUndoBatch();
         }
     }
 
@@ -1234,6 +1288,7 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
         }
 
         RebuildFilteredFields(SelectedItem?.Field);
+        RefreshInitialSortChoices();
         OnPropertyChanged(nameof(CanAddColumn));
         OnPropertyChanged(nameof(SummaryText));
         RaiseGroupingProperties();
@@ -1241,6 +1296,10 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
 
     private void Field_PropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (e.PropertyName is nameof(BindingFieldModel.Header) or nameof(BindingFieldModel.Path)
+            or nameof(BindingFieldModel.AllowSort) or nameof(BindingFieldModel.IsSortable)
+            or nameof(BindingFieldModel.IsVisible) or nameof(BindingFieldModel.TypeName) or nameof(BindingFieldModel.CanRead))
+            RefreshInitialSortChoices();
         if (e.PropertyName is nameof(BindingFieldModel.Header)
             or nameof(BindingFieldModel.Path)
             or nameof(BindingFieldModel.SampleValue)

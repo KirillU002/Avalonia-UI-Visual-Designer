@@ -12,7 +12,9 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
+using System.Globalization;
 using System.Linq;
+using System.Numerics;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Xml.Linq;
@@ -73,6 +75,42 @@ public partial class PreviewWindow
     private readonly Dictionary<string, List<BindingFieldFileModel>> _gridFieldsBySource = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ObservableCollection<Dictionary<string, string>>> _gridRowsBySource = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Dictionary<string, string>> _legacyGridSelection = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _sourcesWithInitialSort = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, SharedGridFilter> _sharedGridFilters = new(StringComparer.Ordinal);
+
+    // Ordering and selection are local. With shared filters, the first grid
+    // showing a filter row determines the matching mode for the entire source.
+    private sealed class SharedGridFilter(string mode)
+    {
+        public string Mode { get; } = mode;
+        public Dictionary<string, string> Values { get; } = new(StringComparer.Ordinal);
+        public Action? Refresh { get; set; }
+    }
+
+    private void WireSharedGridFilter(SharedGridFilter filter, TextBox editor, string path)
+    {
+        var generation = _previewBuildGeneration;
+        void SyncText()
+        {
+            var value = filter.Values.GetValueOrDefault(path, string.Empty);
+            if ((editor.Text ?? string.Empty) != value) editor.Text = value;
+        }
+        filter.Refresh += SyncText;
+        SyncText();
+        editor.TextChanged += (_, _) =>
+        {
+            if (_databasePreviewClosed || generation != _previewBuildGeneration) return;
+            var value = editor.Text ?? string.Empty;
+            // TextChanged can be deferred. Comparing to the committed value also
+            // stops a mirrored edit from propagating back to its origin.
+            if (value == filter.Values.GetValueOrDefault(path, string.Empty)) return;
+            filter.Values[path] = value;
+            filter.Refresh?.Invoke();
+        };
+    }
+
+    private bool UsesIndependentGridView(BindingSourceFileModel source) =>
+        source.IndependentGridFilters || _sourcesWithInitialSort.Contains(source.Id);
 
     private void PrepareGridColumns()
     {
@@ -81,11 +119,19 @@ public partial class PreviewWindow
         _gridRowsBySource.Clear();
         _gridFieldsBySource.Clear();
         _gridColumnsByControl.Clear();
+        _sourcesWithInitialSort.Clear();
+        _sharedGridFilters.Clear();
         foreach (var group in PreviewDataGrids.GroupBy(c => c.BindingSourceId))
         {
             if (GetBindingSource(group.Key) is not { } source) continue;
+            if (group.Any(c => c.InitialSort != null))
+            {
+                _sourcesWithInitialSort.Add(source.Id);
+                if (!source.IndependentGridFilters && group.FirstOrDefault(c => c.ShowFilterRow) is { } first)
+                    _sharedGridFilters[source.Id] = new SharedGridFilter(DesignControlModel.NormalizeDataGridFilterMode(first.FilterMode));
+            }
             var hasOwner = !string.IsNullOrWhiteSpace(source.CrudOwnerGridId) && group.Any(c => c.Id == source.CrudOwnerGridId);
-            if (!source.IndependentGridFilters && !hasOwner && !group.Any(c => c.DataGridColumns != null)) continue;
+            if (!UsesIndependentGridView(source) && !hasOwner && !group.Any(c => c.DataGridColumns != null)) continue;
             var visible = new HashSet<string>(StringComparer.Ordinal);
             foreach (var grid in group)
             {
@@ -114,6 +160,48 @@ public partial class PreviewWindow
 
     private IEnumerable<BindingFieldFileModel> GetGridColumns(DesignerControlFileModel grid) =>
         _gridColumnsByControl.TryGetValue(grid.Id, out var columns) ? columns : GetBindingFields(grid.BindingSourceId);
+
+    // OrderBy is stable. Project only the order of the shared row references,
+    // and parse by the schema type, never by digits embedded in a text value.
+    private IEnumerable<Dictionary<string, string>> OrderInitialGridRows(DesignerControlFileModel grid,
+        BindingSourceFileModel source, IEnumerable<Dictionary<string, string>> rows,
+        IReadOnlyDictionary<string, string>? exportedNames = null)
+    {
+        if (grid.InitialSort is not { } sort || !sort.IsAvailable(source.Fields, GetGridColumns(grid))) return rows;
+        var field = source.Fields.Single(f => f.Path == sort.Path);
+        var path = field.Path;
+        if (exportedNames != null && !exportedNames.TryGetValue(field.Path, out path)) return rows;
+
+        IEnumerable<Dictionary<string, string>> Order<T>(Func<string, T> parse, IComparer<T>? comparer = null)
+        {
+            T Key(Dictionary<string, string> row) => parse(row.GetValueOrDefault(path, string.Empty));
+            return sort.Direction == BindingFieldModel.SortDirectionDescending
+                ? rows.OrderByDescending(Key, comparer)
+                : rows.OrderBy(Key, comparer);
+        }
+
+        static T? Number<T>(string text) where T : struct, INumber<T> =>
+            T.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) ||
+            T.TryParse(text, NumberStyles.Float, CultureInfo.CurrentCulture, out value) ? value : null;
+        static T? Value<T>(string text) where T : struct, IParsable<T> =>
+            T.TryParse(text, CultureInfo.CurrentCulture, out var value) ||
+            T.TryParse(text, CultureInfo.InvariantCulture, out value) ? value : null;
+
+        return field.TypeName.Trim().TrimEnd('?') switch
+        {
+            "string" => Order(text => text, StringComparer.OrdinalIgnoreCase),
+            "bool" => Order(Value<bool>),
+            "int" => Order(Number<int>),
+            "long" => Order(Number<long>),
+            "short" => Order(Number<short>),
+            "double" => Order(Number<double>),
+            "float" => Order(Number<float>),
+            "decimal" => Order(Number<decimal>),
+            "DateTime" => Order(Value<DateTime>),
+            "DateTimeOffset" => Order(Value<DateTimeOffset>),
+            _ => rows
+        };
+    }
 
     private bool HasVisibleGridColumns(DesignerControlFileModel grid, BindingSourceFileModel? source) =>
         (_gridColumnsByControl.GetValueOrDefault(grid.Id) ?? source?.Fields)?.Any(f => f.IsVisible && !string.IsNullOrWhiteSpace(f.Path)) == true;
@@ -188,39 +276,59 @@ public partial class PreviewWindow
 
     private void WireAxamlDataGridView(DataGrid grid, DesignerControlFileModel control, BindingSourceFileModel source, ObservableCollection<Dictionary<string, string>> rows)
     {
-        var names = _exportedAxamlPreview?.DataGridFieldPaths.GetValueOrDefault(source.Id);
-        var fields = GetGridColumns(control).Where(f => f.IsVisible).Select(f => new BindingFieldFileModel
+        var names = ExportedGridFieldPaths(source);
+        var visible = GetGridColumns(control).Where(f => f.IsVisible).ToList();
+        var fields = visible.Select(f => new BindingFieldFileModel
         {
             Path = names is not null && names.TryGetValue(f.Path, out var name) ? name : f.Path,
             Header = f.Header, TypeName = f.TypeName, AllowFilter = f.AllowFilter
         }).ToList();
         for (var index = 0; index < Math.Min(fields.Count, grid.Columns.Count); index++)
             grid.Columns[index].CustomSortComparer = new PreviewDictionaryDataGridSortComparer(fields[index]);
-        if (!control.ShowFilterRow || grid.Parent is not Control host) return;
+        var shared = _sharedGridFilters.GetValueOrDefault(source.Id);
+        if (shared == null && !control.ShowFilterRow) return;
+        var independent = UsesIndependentGridView(source);
         var generation = _previewBuildGeneration;
         var original = rows.ToList();
-        var filters = new Dictionary<string, string>(StringComparer.Ordinal);
+        var filters = shared?.Values ?? new Dictionary<string, string>(StringComparer.Ordinal);
+        void Refresh()
+        {
+            var filtered = shared == null
+                ? ApplyPreviewWindowFilter(original, fields, filters, control.FilterMode)
+                : ApplyPreviewWindowFilter(original, _gridFieldsBySource[source.Id], filters, shared.Mode, names);
+            if (independent)
+                UpdateFilteredRows(grid, rows, filtered);
+            else
+            {
+                rows.Clear();
+                foreach (var row in filtered) rows.Add(row);
+            }
+            TraceDataGrid("DATAGRID_ITEMSSOURCE_ASSIGNED", control, original.Count, grid, "filter-changed");
+        }
+        if (shared != null)
+        {
+            shared.Refresh += Refresh;
+            if (filters.Count > 0) Refresh();
+        }
+        if (!control.ShowFilterRow || grid.Parent is not Control host) return;
         foreach (var textBox in host.GetLogicalDescendants().OfType<TextBox>().Where(t => t.Watermark?.StartsWith("Фильтр: ", StringComparison.Ordinal) == true))
         {
             if (textBox.Parent is not Border border) continue;
-            if (source.IndependentGridFilters && (border.Parent is not Grid filterRow ||
+            if (independent && (border.Parent is not Grid filterRow ||
                 !ReferenceEquals(filterRow.Parent, host) || Grid.GetRow(filterRow) != Grid.GetRow(grid) - 1)) continue;
             var index = Grid.GetColumn(border);
             if (index >= fields.Count) continue;
+            if (shared != null)
+            {
+                WireSharedGridFilter(shared, textBox, visible[index].Path);
+                continue;
+            }
             var field = fields[index];
             textBox.TextChanged += (_, _) =>
             {
                 if (_databasePreviewClosed || generation != _previewBuildGeneration) return;
                 filters[field.Path] = textBox.Text ?? "";
-                var filtered = ApplyPreviewWindowFilter(original, fields, filters, control.FilterMode);
-                if (source.IndependentGridFilters)
-                    UpdateFilteredRows(grid, rows, filtered);
-                else
-                {
-                    rows.Clear();
-                    foreach (var row in filtered) rows.Add(row);
-                }
-                TraceDataGrid("DATAGRID_ITEMSSOURCE_ASSIGNED", control, original.Count, grid, "filter-changed");
+                Refresh();
             };
         }
     }

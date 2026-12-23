@@ -1,4 +1,5 @@
 using FormDesigner.Models;
+using FormDesigner.DesignerSystem.Binding;
 using System;
 using System.Collections.Generic;
 using System.ComponentModel;
@@ -23,7 +24,7 @@ public partial class MainWindowViewModel
             return owner.Length != 0 && owner == grid.Id;
         var peers = GridsForSource(grid.BindingSourceId);
         return peers.FirstOrDefault()?.Id == grid.Id ||
-            (source?.IndependentGridFilters != true && !peers.Any(c => c.DataGridColumns != null));
+            (source?.IndependentGridFilters != true && !peers.Any(c => c.DataGridColumns != null || c.InitialSort != null));
     }
 
     internal IEnumerable<DesignControlModel> GridsForSource(string sourceId) =>
@@ -72,10 +73,20 @@ public partial class MainWindowViewModel
         }
         foreach (var source in BindingSources.Where(s => s.CrudOwnerGridId != null))
             ValidateOwner(source.Name, source.CrudOwnerGridId, GridsForSource(source.Id).Select(g => g.Id));
+        foreach (var grid in Controls.Where(c => c.Type == DesignerControlTypes.DataGrid && c.InitialSort != null))
+        {
+            var source = GetBindingSource(grid.BindingSourceId);
+            ValidateInitialSort(grid.Name, grid.InitialSort!, source?.Fields, grid.DataGridColumns, source?.SourceKind);
+        }
         foreach (var grid in Controls.Where(c => c.Type == DesignerControlTypes.DataGrid && c.DataGridColumns != null))
             DataGridColumnLayout.ValidateExport(grid.Name, grid.DataGridColumns!, GetBindingSource(grid.BindingSourceId)?.Fields);
         foreach (var form in CurrentProject.Forms.Where(f => f.Id != ActiveDocumentId))
         {
+            foreach (var grid in form.Document.Controls.Where(c => c.Type == DesignerControlTypes.DataGrid && c.InitialSort != null))
+            {
+                var source = form.Document.BindingSources.FirstOrDefault(s => s.Id == grid.BindingSourceId);
+                ValidateInitialSort(grid.Name, grid.InitialSort!, source?.Fields, grid.DataGridColumns, source?.SourceKind);
+            }
             foreach (var source in form.Document.BindingSources.Where(s => s.CrudOwnerGridId != null))
                 ValidateOwner(source.Name, source.CrudOwnerGridId, form.Document.Controls
                     .Where(c => c.Type == DesignerControlTypes.DataGrid && c.BindingSourceId == source.Id).Select(c => c.Id));
@@ -85,11 +96,38 @@ public partial class MainWindowViewModel
         }
     }
 
-    internal void CommitLocalGridColumns(DesignControlModel grid, List<BindingFieldModel> columns) =>
-        CommitGridConfiguration(grid, columns, false, GetBindingSource(grid.BindingSourceId)?.CrudOwnerGridId);
+    internal static void ValidateInitialSort<T>(string name, DataGridInitialSort sort, IEnumerable<T>? fields,
+        IEnumerable<T>? columns, string? sourceKind) where T : IGridFieldSchema
+    {
+        if (!sort.IsAvailable(fields, columns) ||
+            (!DataSourceIdentity.IsPostgreSql(sourceKind) && fields!.Count(f =>
+                string.Equals(SanitizeIdentifier(f.Path, "Field"), SanitizeIdentifier(sort.Path, "Field"),
+                    StringComparison.OrdinalIgnoreCase)) != 1))
+            throw new InvalidOperationException(sort.Error(name));
+    }
+
+    internal void CommitLocalGridColumns(DesignControlModel grid, List<BindingFieldModel> columns)
+    {
+        var source = GetBindingSource(grid.BindingSourceId);
+        if (grid.InitialSort is { } sort && !sort.IsAvailable(source?.Fields, columns))
+        {
+            StatusText = sort.Error(grid.Name);
+            OnPropertyChanged(nameof(SelectedGridColumnsForControl));
+            return;
+        }
+        CommitGridConfiguration(grid, columns, false, source?.CrudOwnerGridId, grid.InitialSort);
+    }
+
+    internal void CommitInitialSort(DesignControlModel grid, DataGridInitialSort? sort)
+    {
+        if (grid.InitialSort == sort) return;
+        BeginGridEditorUndoBatch();
+        try { grid.InitialSort = sort; }
+        finally { CommitGridEditorUndoBatch(); }
+    }
 
     internal void CommitGridConfiguration(DesignControlModel grid, List<BindingFieldModel>? columns,
-        bool reset, string? ownerId, bool? independentFilters = null)
+        bool reset, string? ownerId, DataGridInitialSort? initialSort, bool? independentFilters = null)
     {
         if (!Controls.Contains(grid) || !UsesLocalGridColumns(grid) || GetBindingSource(grid.BindingSourceId) is not { } source ||
             columns != null && (!columns.Any(c => c.IsVisible) || !DataGridColumnLayout.MatchesSchema(columns, source)))
@@ -97,7 +135,9 @@ public partial class MainWindowViewModel
         if (ownerId != source.CrudOwnerGridId && ownerId != null &&
             (ownerId.Length == 0 || GridsForSource(source.Id).Count(g => g.Id == ownerId) != 1))
             throw new InvalidOperationException("Основная таблица изменилась. Выберите её заново.");
-        if (columns == null && (!reset || grid.DataGridColumns == null) && source.CrudOwnerGridId == ownerId &&
+        if (initialSort != null)
+            ValidateInitialSort(grid.Name, initialSort, source.Fields, reset ? null : columns ?? grid.DataGridColumns, source.SourceKind);
+        if (grid.InitialSort == initialSort && columns == null && (!reset || grid.DataGridColumns == null) && source.CrudOwnerGridId == ownerId &&
             (independentFilters == null || independentFilters == source.IndependentGridFilters)) return;
 
         BeginGridEditorUndoBatch();
@@ -109,6 +149,7 @@ public partial class MainWindowViewModel
                 grid.DataGridColumns = columns;
                 grid.AutoGenerateColumns = false;
             }
+            grid.InitialSort = initialSort;
             source.CrudOwnerGridId = ownerId;
             if (independentFilters.HasValue) source.IndependentGridFilters = independentFilters.Value;
         }

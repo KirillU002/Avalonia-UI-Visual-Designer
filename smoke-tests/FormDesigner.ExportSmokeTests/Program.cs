@@ -65,6 +65,7 @@ internal static partial class Program
         if (args is ["--phase8c15-checks", var sharedGridOutput]) return RunSharedJsonGridChecks(sharedGridOutput);
         if (args is ["--phase8c16-checks", var ownerOutput]) return RunSharedJsonGridChecks(ownerOutput, testOwners: true);
         if (args is ["--phase8c17-checks", var filterOutput]) return RunSharedJsonGridChecks(filterOutput, testFilters: true);
+        if (args is ["--phase8c18-checks", var sortOutput]) return RunSharedJsonGridChecks(sortOutput, testSort: true);
         if (args is ["--phase8b-generated", var dataGridOutput]) return ExportPhase8BFixtures(dataGridOutput);
         if (args is ["--phase8b-column-profile", var columnsProfile]) return ProfilePhase8BColumns(columnsProfile);
         if (args is ["--phase8a-resize-profile", var controlCount, var resizeOutput])

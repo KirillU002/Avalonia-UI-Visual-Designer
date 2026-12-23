@@ -135,15 +135,21 @@
                      Foreground="#1D4ED8"
                      FontSize="12"
                      TextWrapping="Wrap"/>
-          <WrapPanel IsVisible="{Binding IsLocalLayout}">
-            <StackPanel Margin="0,0,14,0" Spacing="3">
+          <WrapPanel>
+            <StackPanel IsVisible="{Binding CanEditInitialSort}" Margin="0,0,14,0" Spacing="3">
+              <TextBlock Classes="field-label" Text="Начальная сортировка таблицы"/>
+              <ComboBox x:Name="InitialSortPicker" Width="282" HorizontalAlignment="Left"
+                        ItemsSource="{Binding InitialSortChoices}" SelectedItem="{Binding SelectedInitialSort, Mode=TwoWay}"
+                        ToolTip.Tip="Порядок строк при открытии этой таблицы в Preview и нативном приложении. При одинаковых значениях сохраняется порядок источника."/>
+            </StackPanel>
+            <StackPanel IsVisible="{Binding IsLocalLayout}" Margin="0,0,14,0" Spacing="3">
               <TextBlock Classes="field-label" Text="Основная таблица для изменения и удаления"/>
               <ComboBox x:Name="CrudOwnerPicker" Width="305" HorizontalAlignment="Left"
                         ItemsSource="{Binding CrudOwners}" SelectedItem="{Binding SelectedCrudOwner, Mode=TwoWay}"
                         PlaceholderText="Выберите таблицу заново"
-                        ToolTip.Tip="В автоматическом режиме выбор общий. При индивидуальных колонках или раздельных фильтрах команды используют первую таблицу."/>
+                        ToolTip.Tip="В автоматическом режиме выбор общий. При индивидуальных колонках, начальной сортировке или раздельных фильтрах команды используют первую таблицу."/>
             </StackPanel>
-            <StackPanel>
+            <StackPanel IsVisible="{Binding IsLocalLayout}">
               <CheckBox x:Name="IndependentFiltersToggle" IsChecked="{Binding IndependentGridFilters, Mode=TwoWay}"
                       Content="Раздельные фильтры таблиц"
                       ToolTip.Tip="У каждой таблицы этого источника своя строка фильтров. Включите AllowFilter у нужных таблиц. Общий поиск работает для всех."/>
@@ -638,7 +644,7 @@
                         <TextBlock Classes="section-title"
                                    Text="Сортировка, группировка и итоги"/>
                         <TextBlock Classes="section-note"
-                                   Text="Enterprise-настройки колонки: порядок сортировки, группировки и footer-итоги."/>
+                                   Text="Здесь задаются параметры поля источника. Для порядка строк при открытии используйте «Начальная сортировка таблицы»."/>
                       </StackPanel>
 
                       <Grid ColumnDefinitions="*,*,*">

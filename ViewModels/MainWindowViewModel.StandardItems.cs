@@ -155,7 +155,7 @@ public partial class MainWindowViewModel
             var itemsSource = string.IsNullOrWhiteSpace(binding) ? "" : $" ItemsSource=\"{EscapeXml(binding.StartsWith('{') ? binding : "{Binding " + binding + "}")}\"";
             var selected = StandardItemsProperties.Read(control, "SelectedItem", "");
             if (string.IsNullOrEmpty(selected) && context is not null && source?.CrudOwnerGridId == null &&
-                source?.IndependentGridFilters != true)
+                context.GridViews.Count == 0)
                 selected = "{Binding " + context.SelectedItemPropertyName + ", Mode=TwoWay}";
             var selection = string.IsNullOrEmpty(selected) ? "" : " SelectedItem=\"" + EscapeXml(selected) + "\"";
             sb.AppendLine($"{Indent(indent)}<ListBox x:Name=\"{name}\" {appearance}{itemsSource}{selection} SelectedIndex=\"{StandardItemsProperties.Read(control, "SelectedIndex", -1)}\" SelectionMode=\"{EscapeXml(StandardItemsProperties.Read(control, "SelectionMode", "Single"))}\" ScrollViewer.HorizontalScrollBarVisibility=\"{EscapeXml(StandardItemsProperties.Read(control, "ScrollViewer.HorizontalScrollBarVisibility", "Disabled"))}\" ScrollViewer.VerticalScrollBarVisibility=\"{EscapeXml(StandardItemsProperties.Read(control, "ScrollViewer.VerticalScrollBarVisibility", "Auto"))}\">");

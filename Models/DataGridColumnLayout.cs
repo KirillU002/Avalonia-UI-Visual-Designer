@@ -26,6 +26,31 @@ internal interface IGridFieldSchema
     int GroupOrder { get; set; }
 }
 
+// Optional, per control. A field path is independent of column order, caption
+// and the C# identifier assigned by the export pipeline.
+public sealed record DataGridInitialSort(string Path, string Direction)
+{
+    internal bool IsAvailable<T>(IEnumerable<T>? schema, IEnumerable<T>? layout) where T : IGridFieldSchema
+    {
+        if (schema == null || string.IsNullOrWhiteSpace(Path) ||
+            Direction is not (BindingFieldModel.SortDirectionAscending or BindingFieldModel.SortDirectionDescending))
+            return false;
+        var matches = schema.Where(f => f.Path == Path).Take(2).ToList();
+        if (matches.Count != 1 || !CanSort(matches[0])) return false;
+        if (layout == null) return matches[0].IsVisible;
+        var columns = layout.Where(c => c.Path == Path).Take(2).ToList();
+        return columns.Count == 1 && columns[0].IsVisible;
+    }
+
+    internal static bool CanSort(IGridFieldSchema field) =>
+        field.CanRead && field.AllowSort && field.IsSortable &&
+        field.TypeName?.Trim().TrimEnd('?') is "string" or "bool" or "int" or "long" or "short" or
+            "double" or "float" or "decimal" or "DateTime" or "DateTimeOffset";
+
+    internal string Error(string name) =>
+        $"Таблица «{name}». Поле «{Path}» недоступно для начальной сортировки. Выберите другое поле или отключите сортировку.";
+}
+
 internal static class DataGridColumnLayout
 {
     internal static BindingFieldModel Copy(BindingFieldModel field)

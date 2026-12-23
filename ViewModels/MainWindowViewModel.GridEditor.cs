@@ -56,7 +56,7 @@ public partial class MainWindowViewModel
         _nativeContainerDropKeys = new Dictionary<string, string>(); _nativeGeometryFingerprint = "";
     }
 
-    private void BeginGridEditorUndoBatch()
+    internal void BeginGridEditorUndoBatch()
     {
         using var profileStage=FormDesigner.Services.LayoutDropProfile.Stage("CreateUndoTransaction");
         // Explicit structure/definition commands must not coalesce with earlier typing.
@@ -64,7 +64,7 @@ public partial class MainWindowViewModel
         _lastHistoryMutationUtc = DateTime.MinValue;
         BeginUndoBatch();
     }
-    private void CommitGridEditorUndoBatch()
+    internal void CommitGridEditorUndoBatch()
     {
         CommitUndoBatch();
         if (_undoBatchDepth == 0) _lastHistoryMutationUtc = DateTime.MinValue;
