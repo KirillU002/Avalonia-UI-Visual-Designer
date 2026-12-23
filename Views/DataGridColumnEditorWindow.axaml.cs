@@ -53,6 +53,64 @@ public partial class DataGridColumnEditorWindow : Window
         string? pendingDelete = null;
         var list = new StackPanel { Spacing = 16 };
         AxamlRowCollection? collection = null;
+        var choicesPanel = new StackPanel { Spacing = 6 };
+        var sidebar = new ScrollViewer { Width = 284, Margin = new Thickness(14, 0, 0, 0), Content = choicesPanel, IsVisible = false };
+        DockPanel.SetDock(sidebar, Dock.Right);
+        var suggestions = new List<(AxamlColumnSuggestion Column, CheckBox Pick, TextBlock Status)>();
+        var generationNote = new TextBlock { TextWrapping = Avalonia.Media.TextWrapping.Wrap };
+
+        void ShowFields()
+        {
+            // A collection change invalidates all prior choices, even if the
+            // new row type has properties with the same names.
+            suggestions.Clear();
+            choicesPanel.Children.Clear();
+            sidebar.IsVisible = false;
+            if (columns is not { CanAppend: true, CanAddBinding: true }) return;
+            var schema = collection?.Schema ?? columns.RowSchema;
+            if (schema.Fields.Count == 0) return;
+            sidebar.IsVisible = true;
+            choicesPanel.Children.Add(new TextBlock { Text = "Добавить колонки из полей", FontWeight = Avalonia.Media.FontWeight.SemiBold });
+            choicesPanel.Children.Add(generationNote);
+            foreach (var column in AxamlColumnSuggestion.From(schema, columns.ReadOnlyGrid))
+            {
+                var name = column.Field.Name;
+                var status = new TextBlock { FontSize = 12 };
+                var label = new TextBlock { Text = name + " · " + column.Field.TypeName["System.".Length..],
+                    TextTrimming = Avalonia.Media.TextTrimming.CharacterEllipsis };
+                var pick = new CheckBox { Content = new StackPanel { Children = { label, status } } };
+                AutomationProperties.SetAutomationId(pick, "DataGrid.Generate." + name);
+                AutomationProperties.SetName(pick, name);
+                ToolTip.SetTip(pick, column.Binding);
+                pick.IsCheckedChanged += (_, _) => { RefreshFields(); RefreshApply(); };
+                suggestions.Add((column, pick, status));
+                choicesPanel.Children.Add(pick);
+            }
+            if (suggestions.Count < schema.Fields.Count)
+                choicesPanel.Children.Add(new TextBlock { Text = "Поля неподдерживаемых типов пропущены.", TextWrapping = Avalonia.Media.TextWrapping.Wrap });
+        }
+
+        HashSet<string>? BoundPaths() => AxamlColumnSuggestion.BoundPaths(columns!, order,
+            edits.Where(e => e.Field.Property == "Binding").ToDictionary(e => e.ColumnId,
+                e => unbound.Contains(e.Field.Id) ? "" : e.Input.Text ?? "", StringComparer.Ordinal));
+
+        void RefreshFields()
+        {
+            if (!sidebar.IsVisible) return;
+            var paths = BoundPaths();
+            generationNote.Text = suggestions.Count == 0 ? "Для этой коллекции нет подходящих полей."
+                : paths == null ? "Не удалось проверить все привязки колонок. Проверьте Binding."
+                : "Отмеченные поля будут добавлены в конец при нажатии «Применить».";
+            foreach (var (column, pick, status) in suggestions)
+            {
+                var used = paths?.Contains(column.Field.Name) == true;
+                // Keep a conflicting selection visible and removable. Applying
+                // it must fail as a whole, not drop one choice silently.
+                pick.IsEnabled = pick.IsChecked == true || paths != null && !used;
+                status.Text = used ? "Уже привязано" : (column.CheckBox ? "Флажок" : "Текст") +
+                    (column.Writable ? " · TwoWay" : " · OneWay · только чтение");
+            }
+        }
 
         void AddBlock(string id, string type, IEnumerable<StyleSourceValue> properties, bool draft = false)
         {
@@ -91,6 +149,8 @@ public partial class DataGridColumnEditorWindow : Window
                         _ => "Не задано · текст заголовка"
                     };
                 edits.Add((id, field, input));
+                if (field.Property == "Binding")
+                    input.PropertyChanged += (_, e) => { if (e.Property == TextBox.TextProperty) RefreshFields(); };
                 var label = new TextBlock { Text = field.Property, Width = 165, VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center };
                 DockPanel.SetDock(label, Dock.Left);
                 var row = new DockPanel { Children = { label } };
@@ -139,6 +199,7 @@ public partial class DataGridColumnEditorWindow : Window
                         input.IsEnabled = !unbound.Contains(field.Id);
                         toggle.Content = input.IsEnabled ? "Убрать привязку" : "Вернуть привязку";
                         label.Text = input.IsEnabled ? "Binding" : "Binding · убрать";
+                        RefreshFields();
                     };
                     DockPanel.SetDock(toggle, Dock.Right);
                     row.Children.Add(toggle);
@@ -184,6 +245,7 @@ public partial class DataGridColumnEditorWindow : Window
                     collection = picker.SelectedIndex < offset ? null : source.Choices[picker.SelectedIndex - offset];
                     if (collection?.Name == source.Path) collection = null;
                     error.Text = "";
+                    ShowFields();
                     RefreshOrder();
                 };
                 top.Children.Add(label);
@@ -212,20 +274,33 @@ public partial class DataGridColumnEditorWindow : Window
             var id = order[index];
             AddBlock(id, columns!.Elements[index].Name, fieldsByColumn[$"column/{columns.Origins.Owner}/{id}/"]);
         }
+        ShowFields();
         RefreshOrder();
-        Content = new DockPanel { Margin = new Thickness(20), Children = { top, footer, new ScrollViewer { Content = list } } };
+        Content = new DockPanel { Margin = new Thickness(20), Children = { top, footer, sidebar, new ScrollViewer { Content = list } } };
         addText.Click += (_, _) => Append(false);
         addCheck.Click += (_, _) => Append(true);
         cancel.Click += (_, _) => Close();
         apply.Click += (_, _) =>
         {
-            if (pendingDelete != null) return;
+            if (pendingDelete != null || columns == null) return;
             try
             {
                 var changes = edits.Where(e => !unbound.Contains(e.Field.Id) && e.Field.Value != (e.Input.Text ?? ""))
-                    .Select(e => (e.Field, e.Input.Text ?? "")).ToArray();
+                    .Select(e => (e.Field, e.Input.Text ?? "")).ToList();
                 var removeBindings = edits.Where(e => unbound.Contains(e.Field.Id)).Select(e => e.Field).ToArray();
-                owner.SaveSourceDataGridColumnDraft(document, dataGrid, columns, order, changes, removeBindings, collection);
+                var requested = order.ToList();
+                var selected = suggestions.Where(s => s.Pick.IsChecked == true).Select(s => s.Column).ToArray();
+                if (selected.Length != 0)
+                {
+                    var paths = BoundPaths() ?? throw new InvalidOperationException("Проверьте привязки существующих колонок.");
+                    foreach (var column in selected)
+                    {
+                        if (!paths.Add(column.Field.Name))
+                            throw new InvalidOperationException($"Поле {column.Field.Name} уже привязано. Снимите отметку или измените привязку.");
+                        column.Append(columns, requested, changes);
+                    }
+                }
+                owner.SaveSourceDataGridColumnDraft(document, dataGrid, columns, requested, changes, removeBindings, collection);
                 Close();
             }
             catch (InvalidOperationException failure) { error.Text = failure.Message; }
@@ -258,7 +333,7 @@ public partial class DataGridColumnEditorWindow : Window
         {
             if (pendingDelete != null || !groups.TryGetValue(id, out var group) || !group.Delete.IsEnabled) return;
             pendingDelete = id;
-            list.IsEnabled = top.IsEnabled = apply.IsEnabled = false;
+            list.IsEnabled = top.IsEnabled = sidebar.IsEnabled = apply.IsEnabled = false;
             var confirm = new Button { Content = "Подтвердить" };
             var keep = new Button { Content = "Отмена удаления" };
             AutomationProperties.SetAutomationId(confirm, prefix + "ConfirmDelete");
@@ -284,7 +359,7 @@ public partial class DataGridColumnEditorWindow : Window
             pendingDelete = null;
             confirmation.IsVisible = false;
             confirmation.Children.Clear();
-            list.IsEnabled = top.IsEnabled = true;
+            list.IsEnabled = top.IsEnabled = sidebar.IsEnabled = true;
             if (remove)
             {
                 var index = order.IndexOf(id);
@@ -307,7 +382,14 @@ public partial class DataGridColumnEditorWindow : Window
                 group.Up.IsEnabled = columns!.CanMove(i, i - 1, order);
                 group.Down.IsEnabled = columns.CanMove(i, i + 1, order);
             }
-            apply.IsEnabled = columns != null && (collection != null || edits.Count > 0 || !order.SequenceEqual(columns.Origins.Ids)
+            RefreshFields();
+            RefreshApply();
+        }
+
+        void RefreshApply()
+        {
+            apply.IsEnabled = pendingDelete == null && columns != null && (collection != null || edits.Count > 0 ||
+                suggestions.Any(s => s.Pick.IsChecked == true) || !order.SequenceEqual(columns.Origins.Ids)
                 || groups.Values.Any(g => g.Up.IsEnabled || g.Down.IsEnabled || g.Delete.IsEnabled));
         }
     }

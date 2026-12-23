@@ -52,6 +52,7 @@ internal sealed class AxamlColumnOrder
     internal bool CanAppend => AppendBlockReason == null;
     internal ColumnBindingScope BindingScope { get; }
     internal bool CanAddBinding => BindingScope != ColumnBindingScope.Blocked;
+    internal bool ReadOnlyGrid { get; }
 
     internal void ValidateRowBinding(StyleSourceValue field, string value, AxamlDataGridRowSchema? selected = null)
     {
@@ -111,6 +112,8 @@ internal sealed class AxamlColumnOrder
         string owner, AxamlColumnOrigins? origins, AxamlTypeRecognition? recognition)
     {
         _container = slot ?? grid;
+        ReadOnlyGrid = AxamlControlMetadata.HasSourceValue(grid, "IsReadOnly") &&
+            !string.Equals(grid.GetAttributeValue("IsReadOnly"), "False", StringComparison.OrdinalIgnoreCase);
         _itemsSource = new(() => AxamlGridItemsSource.Inspect(grid, recognition));
         _rowSchema = new(() => recognition?.DataGridRowSchema(grid) ??
             AxamlDataGridRowSchema.Unknown("Метаданные проекта недоступны."));

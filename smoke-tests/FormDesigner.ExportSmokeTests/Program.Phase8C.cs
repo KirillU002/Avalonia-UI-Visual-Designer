@@ -103,9 +103,9 @@ internal static partial class Program
         var readOnlySource = rowSource.Replace("Binding Title,", "Binding Caption,")
             .Replace("Path=Approved,", "Path=Active,").Replace("Mode=TwoWay", "Mode=OneWay");
 
-        static string RowFolder()
+        static string RowFolder(string phase = "universal-phase8c10")
         {
-            var folder = Path.Combine(FindRepositoryRoot(), "artifacts", "universal-phase8c10", Guid.NewGuid().ToString("N"));
+            var folder = Path.Combine(FindRepositoryRoot(), "artifacts", phase, Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(folder);
             return folder;
         }
@@ -132,18 +132,23 @@ internal static partial class Program
                     public class NestedModel { public NestedRow[] Rows { get; } }
                 }
                 """);
-            var build = RunProcess("dotnet", "build Phase8C10.csproj -c Release -m:1", folder);
-            RequireCapability(build.ExitCode == 0, build.Output);
-            var target = Path.Combine(folder, "bin", "Release", "net8.0", "Phase8C10.dll");
-            var catalog = ProjectAssemblyDiscovery.Discover(new ProjectAssemblyContext(
-                Path.Combine(folder, "Phase8C10.csproj"), target, "", "Phase8C10", "net8.0", "obj/project.assets.json"));
-            RequireCapability(catalog.Resolve("using:Phase8C10", "ScreenModel") != null, string.Join(" ", catalog.Diagnostics));
-            return (folder, catalog);
+            return BuildRowProject(folder, "Phase8C10");
         });
 
-        void OpenRowGrid(PointerFixture f, string text, string file = path)
+        static (string Folder, AxamlTypeRecognition Catalog) BuildRowProject(string folder, string phase)
         {
-            var result = new AxamlImportService().Import(text, file, recognition: rowProject.Value.Catalog);
+            var build = RunProcess("dotnet", $"build {phase}.csproj -c Release -m:1", folder);
+            RequireCapability(build.ExitCode == 0, build.Output);
+            var target = Path.Combine(folder, "bin", "Release", "net8.0", phase + ".dll");
+            var catalog = ProjectAssemblyDiscovery.Discover(new ProjectAssemblyContext(
+                Path.Combine(folder, phase + ".csproj"), target, "", phase, "net8.0", "obj/project.assets.json"));
+            RequireCapability(catalog.Resolve("using:" + phase, "ScreenModel") != null, string.Join(" ", catalog.Diagnostics));
+            return (folder, catalog);
+        }
+
+        void OpenRowGrid(PointerFixture f, string text, string file = path, AxamlTypeRecognition? catalog = null)
+        {
+            var result = new AxamlImportService().Import(text, file, recognition: catalog ?? rowProject.Value.Catalog);
             result.RoundTripDocument.SetTextEncoding(new UTF8Encoding(true));
             f.Vm.LoadAxamlImportedDocument(result, file);
             f.Vm.SelectSingleControl(Named4C(f.Vm, "DataGrid1"));
@@ -222,6 +227,270 @@ internal static partial class Program
         var noColumns = noCollection[..noCollection.IndexOf("<DataGrid.Columns>", StringComparison.Ordinal)] +
             noCollection[(noCollection.IndexOf("</DataGrid.Columns>", StringComparison.Ordinal) + "</DataGrid.Columns>".Length)..];
         var blank = rowSource[..rowSource.IndexOf("<Grid>", StringComparison.Ordinal)] + "<!-- KEEP -->\r\n  <Grid x:Name=\"Host\" />\r\n</Window>";
+
+        var generationProject = new Lazy<(string Folder, AxamlTypeRecognition Catalog)>(() =>
+        {
+            var folder = RowFolder("universal-phase8c12");
+            PrepareColumnBindingRuntime(folder, true, "Phase8C12");
+            File.WriteAllText(Path.Combine(folder, "MainWindow.axaml"), noColumns.Replace("Phase8C10", "Phase8C12"));
+            return BuildRowProject(folder, "Phase8C12");
+        });
+
+        static void SaveGeneration(string layout, byte[] bytes)
+        {
+            var folder = RowFolder("universal-phase8c12");
+            File.WriteAllBytes(Path.Combine(folder, "MainWindow.axaml"), bytes);
+            PrepareColumnBindingRuntime(folder, layout == "GRID", "Phase8C12");
+            Console.WriteLine("PHASE8C12_" + layout + " " + Path.GetFileName(folder));
+        }
+
+        static CheckBox? Suggestion(DataGridColumnEditorWindow editor, string name) =>
+            editor.GetVisualDescendants().OfType<CheckBox>().SingleOrDefault(c =>
+                AutomationProperties.GetAutomationId(c) == "DataGrid.Generate." + name);
+
+        static void Pick(DataGridColumnEditorWindow editor, params string[] names)
+        {
+            foreach (var name in names)
+            {
+                var field = Suggestion(editor, name) ?? throw new Exception("Missing field " + name);
+                field.BringIntoView();
+                editor.UpdateLayout();
+                RequireCapability(field.IsEffectivelyEnabled && field.IsEffectivelyVisible && field.Bounds.Width > 0 &&
+                    field.Bounds.Height > 0 && field.IsChecked != true, "Unavailable field " + name);
+                field.IsChecked = true;
+            }
+        }
+
+        static void GenerateFour(DataGridColumnEditorWindow editor)
+        {
+            RequireCapability(Suggestion(editor, "Title") == null, "Advertised a row without an ItemsSource.");
+            ChooseCollection(editor);
+            RequireCapability(Suggestion(editor, "Unsupported") == null && Suggestion(editor, "NullableFlag") == null &&
+                Suggestion(editor, "Additional") is { IsChecked: false }, "Unselected or unsupported member.");
+            Pick(editor, "Title", "Approved", "Caption", "Active");
+            ApplyBinding(editor);
+        }
+
+        void ReopenGenerated(PointerFixture f, string file)
+        {
+            OpenRowGrid(f, File.ReadAllText(file), file, generationProject.Value.Catalog);
+            var editor = OpenColumns(f);
+            foreach (var field in new[] { "Title", "Approved", "Caption", "Active" })
+                RequireCapability(Suggestion(editor, field) is { IsEnabled: false }, "Repeated generation of " + field);
+            RequireCapability(Suggestion(editor, "Additional") is { IsEnabled: true, IsChecked: false } &&
+                !AppDomain.CurrentDomain.GetAssemblies().Any(a => a.GetName().Name == "Phase8C12"),
+                "Picker lost unbound members or loaded user code.");
+            ApplyBinding(editor);
+            RequireCapability(!f.Vm.HasUnsavedChanges, "Empty reapply dirtied the document.");
+        }
+
+        Check("GenerateToolboxGrid", f =>
+        {
+            var text = blank.Replace("Phase8C10", "Phase8C12");
+            var file = Path.Combine(RowFolder("universal-phase8c12"), "MainWindow.axaml");
+            File.WriteAllText(file, text, new UTF8Encoding(true));
+            var original = File.ReadAllBytes(file);
+            var vm = f.Vm;
+            vm.LoadAxamlImportedDocument(new AxamlImportService().Import(text, file, recognition: generationProject.Value.Catalog), file);
+            vm.ActiveAxamlSourceDocument!.SetTextEncoding(new UTF8Encoding(true));
+            var grid = DropGrid(vm, Named4C(vm, "Host").Id);
+            var bare = Text4C(vm);
+            GenerateFour(OpenColumns(f));
+            var complete = Text4C(vm);
+            RequireCapability(complete.Contains("<!-- KEEP -->") && complete.Contains("Binding Path=Rows") &&
+                !complete.Contains("Additional") && vm.SelectedControl?.Id == grid.Id, "Incorrect generated grid.");
+            GridEditorUndo(vm);
+            CheckBuffer(vm, text, bare);
+            GridEditorUndo(vm, redo: true);
+            CheckBuffer(vm, text, complete);
+            RequireCapability(Save(f.Window, file), vm.StatusText);
+            var bytes = File.ReadAllBytes(file);
+            SaveGeneration("GRID", bytes);
+            GridEditorUndo(vm);
+            GridEditorUndo(vm);
+            RequireCapability(Save(f.Window, file) && File.ReadAllBytes(file).SequenceEqual(original), "Owner undo changed BOM/CRLF.");
+            GridEditorUndo(vm, redo: true);
+            GridEditorUndo(vm, redo: true);
+            RequireCapability(Save(f.Window, file) && File.ReadAllBytes(file).SequenceEqual(bytes) && Named4C(vm, "DataGrid1").Id == grid.Id,
+                "Generation redo changed saved XML or owner identity.");
+            ReopenGenerated(f, file);
+        });
+
+        string? generatedCanvas = null;
+        try
+        {
+            AssertGridItemsSourceIpc(generationProject.Value.Folder,
+                (window, vm) => GenerateFour(OpenVsColumns(window, vm, "DataGrid1")), text => generatedCanvas = text, generate: true);
+            SaveGeneration("CANVAS", Encoding.UTF8.GetBytes(generatedCanvas!));
+            Console.WriteLine("PASS Phase8C_GenerateVsHostIpc");
+            passed++;
+        }
+        catch (Exception ex) { Console.WriteLine("FAIL Phase8C_GenerateVsHostIpc: " + ex); failed++; }
+
+        Check("GenerateCanvasReopen", f =>
+        {
+            var file = Path.Combine(RowFolder("universal-phase8c12"), "MainWindow.axaml");
+            File.WriteAllText(file, generatedCanvas ?? throw new Exception("Missing acknowledged Canvas."));
+            ReopenGenerated(f, file);
+        });
+
+        Check("GeneratePreserveManualAndTemplate", f =>
+        {
+            var before = rowSource.Replace("Header='Row'", "Header='Caption' local:Info='A &amp; B'")
+                .Replace("{Binding Title, Mode=TwoWay}", "{Binding Title, Converter={StaticResource map}}")
+                .Replace("<!-- KEEP -->", """
+                    <!-- KEEP -->
+                    <DataGridTextColumn Header='Caption' x:CompileBindings='True' Binding='{Binding Title}' />
+                    <local:ManualColumn Header='Caption' />
+                    <DataGridTemplateColumn Header='Caption'><DataGridTemplateColumn.CellTemplate>
+                      <DataTemplate><TextBlock Text="{Binding Caption}"/></DataTemplate>
+                    </DataGridTemplateColumn.CellTemplate></DataGridTemplateColumn>
+                    """.ReplaceLineEndings("\r\n"));
+            OpenRowGrid(f, before);
+            var editor = OpenColumns(f);
+            RequireCapability(Suggestion(editor, "Title") is { IsEnabled: false } &&
+                Suggestion(editor, "Approved") is { IsEnabled: false }, "Existing binding offered twice.");
+            Pick(editor, "Caption", "Inherited");
+            ApplyBinding(editor);
+            var after = Text4C(f.Vm);
+            var end = before.IndexOf("</DataGrid.Columns>", StringComparison.Ordinal);
+            RequireCapability(after.StartsWith(before[..end].TrimEnd(), StringComparison.Ordinal) &&
+                after.EndsWith(before[end..], StringComparison.Ordinal) &&
+                after.Contains("Path=Caption, Mode=OneWay") && after.Contains("Path=Inherited, Mode=TwoWay") &&
+                XElement.Parse(after).Descendants().Single(e => e.Name.LocalName == "DataGrid.Columns").Elements().Count() == 7,
+                "Generation changed authored columns or inferred a binding from a header/template.");
+            f.Vm.MarkAxamlRoundTripSaved(path, after);
+            GridEditorUndo(f.Vm);
+            CheckBuffer(f.Vm, after, before);
+            GridEditorUndo(f.Vm, redo: true);
+            CheckBuffer(f.Vm, after, after);
+        });
+
+        Check("GenerateDraftCollision", f =>
+        {
+            OpenRowGrid(f, noColumns);
+            var snapshot = f.Vm.ActiveSession.CurrentSnapshot;
+            var editor = OpenColumns(f);
+            ChooseCollection(editor);
+            Pick(editor, "Active", "Title");
+            var manual = AddDraft(editor, "AddText", "DataGrid1");
+            var input = Field(editor, manual, "Binding", "DataGrid1");
+            input.Text = "{Binding Title}";
+            ClickAction(editor, "Применить");
+            RequireCapability(editor.IsVisible && f.Vm.ActiveSession.CurrentSnapshot == snapshot && Text4C(f.Vm) == noColumns,
+                "Draft duplicate committed part of the batch.");
+            input.Text = "{Binding Inherited}";
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            RequireCapability(Suggestion(editor, "Inherited") is { IsEnabled: false }, "Stale draft binding.");
+            ApplyBinding(editor);
+            var after = Text4C(f.Vm);
+            RequireCapability(after.Contains("{Binding Inherited}") && after.Contains("Path=Title, Mode=TwoWay") &&
+                after.Contains("Path=Active, Mode=OneWay") && XElement.Parse(after).Descendants().Count(e =>
+                    e.Name.LocalName is "DataGridTextColumn" or "DataGridCheckBoxColumn") == 3, "Duplicate or missing column.");
+            GridEditorUndo(f.Vm);
+            CheckBuffer(f.Vm, noColumns, noColumns);
+        });
+
+        Check("GenerateUnbindAndReplace", f =>
+        {
+            OpenRowGrid(f, rowSource);
+            var editor = OpenColumns(f);
+            Unbind(editor, 0, "DataGrid1");
+            Pick(editor, "Title");
+            ApplyBinding(editor);
+            var after = Text4C(f.Vm);
+            var bindings = XElement.Parse(after).Descendants().Where(c => c.Name.LocalName == "DataGridTextColumn")
+                .Select(c => (string?)c.Attribute("Binding")).ToArray();
+            RequireCapability(bindings is [null, "{Binding Path=Title, Mode=TwoWay}"], "Unbound column still reserved its path.");
+            GridEditorUndo(f.Vm);
+            CheckBuffer(f.Vm, rowSource, rowSource);
+        });
+
+        Check("GenerateCancelOrChangeSchema", f =>
+        {
+            OpenRowGrid(f, noColumns);
+            var editor = OpenColumns(f);
+            ChooseCollection(editor);
+            Pick(editor, "Title");
+            ChooseCollection(editor, "Alternate");
+            RequireCapability(Suggestion(editor, "Title") is { IsChecked: false }, "Selection leaked into a different source.");
+            ChooseCollection(editor, "Values");
+            RequireCapability(Suggestion(editor, "Title") == null, "Old row schema still active.");
+            Pick(editor, "CopyFlag");
+            ClickAction(editor, "Отмена");
+            RequireCapability(Text4C(f.Vm) == noColumns && !f.Vm.HasUnsavedChanges, "Cancel changed the document.");
+        });
+
+        Check("GenerateExternalBindingAndStaleDraft", f =>
+        {
+            var before = rowSource.Replace("<Window ", "<Window x:Name='HostWindow' ")
+                .Replace(titleBinding, "{Binding Path=Title, ElementName=HostWindow}")
+                .Replace("<!-- KEEP -->", "<DataGridTextColumn Binding='{Binding Caption, RelativeSource={RelativeSource Self}}'/>");
+            OpenRowGrid(f, before);
+            var stale = OpenColumns(f);
+            Pick(stale, "Title", "Active");
+            var editor = OpenColumns(f);
+            Pick(editor, "Title", "Caption");
+            ApplyBinding(editor);
+            var after = Text4C(f.Vm);
+            RequireCapability(after.Contains("{Binding Path=Title, ElementName=HostWindow}") &&
+                after.Contains("{Binding Caption, RelativeSource={RelativeSource Self}}") &&
+                after.Contains("{Binding Path=Title, Mode=TwoWay}") && after.Contains("{Binding Path=Caption, Mode=OneWay}"),
+                "External binding mistaken for a row property or changed.");
+            f.Vm.MarkAxamlRoundTripSaved(path, after);
+            ClickAction(stale, "Применить");
+            RequireCapability(stale.IsVisible && !f.Vm.HasUnsavedChanges && Text4C(f.Vm) == after,
+                "A stale picker wrote into the acknowledged grid.");
+            ClickAction(stale, "Отмена");
+            GridEditorUndo(f.Vm);
+            CheckBuffer(f.Vm, after, before);
+        });
+
+        Check("GenerateNumericDisplay", f =>
+        {
+            var before = noColumns.Replace("Phase8C10", "Phase8C12")
+                .Replace("AutoGenerateColumns=", "ItemsSource='{Binding Rows}' AutoGenerateColumns=");
+            OpenRowGrid(f, before, catalog: generationProject.Value.Catalog);
+            var editor = OpenColumns(f);
+            Pick(editor, "Count");
+            ApplyBinding(editor);
+            var column = XElement.Parse(Text4C(f.Vm)).Descendants().Single(c => c.Name.LocalName == "DataGridTextColumn");
+            RequireCapability((string?)column.Attribute("IsReadOnly") == "True" &&
+                (string?)column.Attribute("Binding") == "{Binding Path=Count, Mode=OneWay}",
+                "An integer setter should not enable writes from the generated text editor.");
+            GridEditorUndo(f.Vm);
+            CheckBuffer(f.Vm, before, before);
+        });
+
+        Check("GenerateReadOnly", f =>
+        {
+            var before = noColumns.Replace("Phase8C10", "Phase8C12").Replace("AutoGenerateColumns=", "IsReadOnly='True' AutoGenerateColumns=");
+            OpenRowGrid(f, before, catalog: generationProject.Value.Catalog);
+            var editor = OpenColumns(f);
+            ChooseCollection(editor);
+            Pick(editor, "Count", "Title", "Approved");
+            ApplyBinding(editor);
+            var generated = XElement.Parse(Text4C(f.Vm)).Descendants().Single(c => c.Name.LocalName == "DataGrid.Columns").Elements().ToArray();
+            RequireCapability(generated.Length == 3 && generated.All(c => (string?)c.Attribute("IsReadOnly") == "True" &&
+                (string?)c.Attribute("Binding") == $"{{Binding Path={c.Attribute("Header")!.Value}, Mode=OneWay}}"),
+                "Offered writable binding in a read-only grid.");
+        });
+
+        Check("GenerateUnknownAndOpaque", f =>
+        {
+            foreach (var before in new[] { rowSource.Replace("local:ScreenModel", "local:Missing"),
+                rowSource.Replace("{Binding Rows}", "{Binding Rows, Converter={StaticResource map}}"),
+                rowSource.Replace("AutoGenerateColumns=\"False\"", "AutoGenerateColumns=\"True\""),
+                rowSource.Replace(titleBinding, "{StaticResource custom}"),
+                rowSource.Replace("<!-- KEEP -->", "<DataGridTextColumn><DataGridTextColumn.Binding><Binding Path='Caption'/></DataGridTextColumn.Binding></DataGridTextColumn>") })
+            {
+                OpenRowGrid(f, before);
+                var editor = OpenColumns(f);
+                RequireCapability(Suggestion(editor, "Caption")?.IsEnabled != true, "Offered unsafe generation in " + before);
+                ClickAction(editor, "Отмена");
+                CheckBuffer(f.Vm, before, before);
+            }
+        });
 
         Check("ItemsSourceChoicesAndCancel", f =>
         {
@@ -3326,7 +3595,7 @@ internal static partial class Program
         }
         catch (Exception ex) { Console.WriteLine("FAIL Phase8C_VsHostRemoveBindingIpc: " + ex); failed++; }
 
-        Console.WriteLine($"Phase 8C.11 checks: {passed}/{passed + failed}");
+        Console.WriteLine($"Phase 8C.12 checks: {passed}/{passed + failed}");
         return failed == 0 ? 0 : 1;
 
         static string MoveDocument(string a, string b, string c) => $"""

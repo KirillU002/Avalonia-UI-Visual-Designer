@@ -1,0 +1,238 @@
+// Use the saved AXAML from the four-field picker, unchanged. No argument is required.
+#nullable enable
+using System;
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Reflection;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Data;
+using Avalonia.Markup.Xaml.Styling;
+using Avalonia.Themes.Fluent;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
+
+namespace Phase8C12;
+
+public class App : Application
+{
+    public override void Initialize()
+    {
+        Styles.Add(new FluentTheme());
+        Styles.Add(new StyleInclude(new Uri("avares://Phase8C12/"))
+        {
+            Source = new Uri("avares://Avalonia.Controls.DataGrid/Themes/Fluent.xaml")
+        });
+    }
+}
+
+public partial class MainWindow : Window
+{
+    public MainWindow()
+    {
+        InitializeComponent();
+        DataContext = new ScreenModel();
+    }
+
+    public DataGrid Grid => DataGrid1;
+}
+
+public sealed class ScreenModel
+{
+    static ScreenModel() => Program.RequireFixtureProcess();
+
+    public ObservableCollection<Row> Rows { get; } = new() { new("Alice", true), new("Bob", false) };
+}
+
+public sealed class Row(string title, bool approved) : INotifyPropertyChanged
+{
+    static Row() => Program.RequireFixtureProcess();
+
+    private bool _active = !approved;
+    private bool _approved = approved;
+    private string _caption = "Caption " + title;
+    private string _title = title;
+    public bool Active => _active;
+    public bool Approved
+    {
+        get => _approved;
+        set { _approved = value; PropertyChanged?.Invoke(this, new(nameof(Approved))); }
+    }
+    public string Caption => _caption;
+    public string Title
+    {
+        get => _title;
+        set { _title = value; PropertyChanged?.Invoke(this, new(nameof(Title))); }
+    }
+
+    public int Count { get; set; } = 42;
+    public string Additional { get; set; } = "Extra";
+    public object Unsupported => throw new InvalidOperationException("The picker must not invoke getters.");
+    public bool? NullableFlag { get; set; }
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    public void Refresh(string caption, bool active)
+    {
+        _caption = caption;
+        _active = active;
+        PropertyChanged?.Invoke(this, new(nameof(Caption)));
+        PropertyChanged?.Invoke(this, new(nameof(Active)));
+    }
+}
+
+public static class Program
+{
+    internal static void RequireFixtureProcess()
+    {
+        if (Assembly.GetEntryAssembly() != typeof(Program).Assembly)
+            throw new InvalidOperationException("The designer must never activate the fixture model.");
+    }
+
+    [STAThread]
+    public static int Main()
+    {
+        AppBuilder.Configure<App>().UsePlatformDetect().SetupWithoutStarting();
+        var window = new MainWindow { ShowInTaskbar = false, ShowActivated = false, Position = new PixelPoint(-3000, -3000) };
+        try
+        {
+            var grid = window.Grid;
+            var rows = ((ScreenModel)window.DataContext!).Rows;
+            var alice = rows[0];
+            var bob = rows[1];
+            window.Show();
+            Layout();
+
+            if (!ReferenceEquals(grid.ItemsSource, rows) || grid.IsReadOnly || grid.AutoGenerateColumns || grid.Columns.Count != 4)
+                throw new InvalidOperationException("Expected four explicit columns on editable Rows.");
+            var active = Column<DataGridCheckBoxColumn>(0, nameof(Row.Active), true);
+            var approved = Column<DataGridCheckBoxColumn>(1, nameof(Row.Approved), false);
+            var caption = Column<DataGridTextColumn>(2, nameof(Row.Caption), true);
+            var title = Column<DataGridTextColumn>(3, nameof(Row.Title), false);
+
+            Verify(alice, false, true, "Caption Alice", "Alice");
+            Verify(bob, true, false, "Caption Bob", "Bob");
+            alice.Refresh("First", true);
+            alice.Title = "Updated";
+            alice.Approved = false;
+            bob.Refresh("Second", false);
+            bob.Title = "Other";
+            bob.Approved = true;
+            Layout();
+            Verify(alice, true, false, "First", "Updated");
+            Verify(bob, false, true, "Second", "Other");
+            Console.WriteLine("PASS Rows INPC -> eight realized cells");
+
+            // Catch writes to a different object even if the value was already equal.
+            var writes = 0;
+            var unexpected = 0;
+            Row? target = null;
+            string? member = null;
+            alice.PropertyChanged += Observe;
+            bob.PropertyChanged += Observe;
+            foreach (var row in rows)
+            {
+                Select(row, active);
+                if (grid.BeginEdit()) throw new InvalidOperationException("Opened a read-only checkbox.");
+                Select(row, caption);
+                if (grid.BeginEdit()) throw new InvalidOperationException("Opened a read-only text editor.");
+            }
+            if (unexpected != 0) throw new InvalidOperationException("Read-only edit wrote to a row.");
+            Console.WriteLine("PASS Active and Caption reject BeginEdit");
+
+            Select(alice, title);
+            target = alice;
+            member = nameof(Row.Title);
+            if (!grid.BeginEdit()) throw new InvalidOperationException("Could not edit Alice.Title.");
+            Layout();
+            var text = Cell<TextBox>(alice, title);
+            if (text.Text != "Updated") throw new InvalidOperationException("Unexpected text before editing.");
+            text.SetCurrentValue(TextBox.TextProperty, "Edited");
+            Commit();
+            Verify(alice, true, false, "First", "Edited");
+            Verify(bob, false, true, "Second", "Other");
+            Console.WriteLine("PASS TextBox -> Alice.Title only");
+
+            Select(bob, approved);
+            target = bob;
+            member = nameof(Row.Approved);
+            if (!grid.BeginEdit()) throw new InvalidOperationException("Could not edit Bob.Approved.");
+            Layout();
+            var check = Cell<CheckBox>(bob, approved);
+            if (check.IsChecked != true) throw new InvalidOperationException("Unexpected checkbox before editing.");
+            check.SetCurrentValue(CheckBox.IsCheckedProperty, (bool?)false);
+            Commit();
+            Verify(alice, true, false, "First", "Edited");
+            Verify(bob, false, false, "Second", "Other");
+            Console.WriteLine("PASS CheckBox -> Bob.Approved only");
+            return 0;
+
+            T Column<T>(int index, string path, bool readOnly) where T : DataGridBoundColumn
+            {
+                if (grid.Columns[index] is not T column || column.DisplayIndex != index || !Equals(column.Header, path) ||
+                    column.IsReadOnly != readOnly || column.Binding is not Binding binding || binding.Path != path ||
+                    binding.Mode != (readOnly ? BindingMode.OneWay : BindingMode.TwoWay))
+                    throw new InvalidOperationException($"Unexpected column at {index}, expected {path}.");
+                return column;
+            }
+
+            void Layout()
+            {
+                window.UpdateLayout();
+                Dispatcher.UIThread.RunJobs();
+                window.UpdateLayout();
+            }
+
+            T Cell<T>(Row row, DataGridColumn column) where T : Control
+            {
+                // Both text columns and both checkboxes share a row context.
+                // Match by the real column and row rather than by control type.
+                if (column.GetCellContent(row) is not T cell || !ReferenceEquals(cell.DataContext, row) ||
+                    cell.FindAncestorOfType<DataGridCell>() == null || !cell.IsEffectivelyVisible ||
+                    cell.Bounds.Width <= 0 || cell.Bounds.Height <= 0)
+                    throw new InvalidOperationException($"Missing realized {typeof(T).Name} for {row.Title}.{column.Header}.");
+                return cell;
+            }
+
+            void Verify(Row row, bool expectedActive, bool expectedApproved, string expectedCaption, string expectedTitle)
+            {
+                if (rows.Count != 2 || !ReferenceEquals(rows[0], alice) || !ReferenceEquals(rows[1], bob) ||
+                    row.Active != expectedActive || row.Approved != expectedApproved || row.Caption != expectedCaption ||
+                    row.Title != expectedTitle || row.Count != 42 || row.Additional != "Extra" || row.NullableFlag != null)
+                    throw new InvalidOperationException($"Unexpected object state for {expectedTitle}.");
+                grid.ScrollIntoView(row, active);
+                Layout();
+                if (Cell<CheckBox>(row, active).IsChecked != expectedActive || Cell<CheckBox>(row, approved).IsChecked != expectedApproved ||
+                    Cell<TextBlock>(row, caption).Text != expectedCaption || Cell<TextBlock>(row, title).Text != expectedTitle)
+                    throw new InvalidOperationException($"Unexpected cell values for {expectedTitle}.");
+            }
+
+            void Select(Row row, DataGridColumn column)
+            {
+                grid.ScrollIntoView(row, column);
+                grid.SelectedItem = row;
+                grid.CurrentColumn = column;
+                Layout();
+                if (!ReferenceEquals(grid.SelectedItem, row) || !ReferenceEquals(grid.CurrentColumn, column))
+                    throw new InvalidOperationException($"Could not select {row.Title}.{column.Header}.");
+            }
+
+            void Observe(object? sender, PropertyChangedEventArgs args)
+            {
+                if (ReferenceEquals(sender, target) && args.PropertyName == member) writes++;
+                else unexpected++;
+            }
+
+            void Commit()
+            {
+                if (!grid.CommitEdit()) throw new InvalidOperationException($"Could not commit {member}.");
+                Layout();
+                if (writes == 0 || unexpected != 0) throw new InvalidOperationException($"Incorrect write target for {member}.");
+                writes = 0;
+                target = null;
+                member = null;
+            }
+        }
+        catch (Exception ex) { Console.WriteLine("FAIL " + ex); return 1; }
+        finally { window.Close(); }
+    }
+}

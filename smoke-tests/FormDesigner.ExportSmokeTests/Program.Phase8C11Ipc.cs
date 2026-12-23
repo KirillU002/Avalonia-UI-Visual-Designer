@@ -12,13 +12,15 @@ namespace FormDesigner.ExportSmokeTests;
 internal static partial class Program
 {
     private static void AssertGridItemsSourceIpc(string projectFolder, Action<VsHostWindow, MainWindowViewModel> configure,
-        Action<string> save)
+        Action<string> save, bool generate = false)
     {
         const string document = "insert-grid-and-bind";
         const string sourceAttribute = " ItemsSource=\"{Binding Path=Rows}\"";
-        var original = """
+        var projectName = generate ? "Phase8C12" : "Phase8C10";
+        var paths = generate ? new[] { "Active", "Approved", "Caption", "Title" } : new[] { "Title", "Approved" };
+        var original = $"""
             <Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-                    xmlns:local="using:Phase8C10" x:Class="Phase8C10.MainWindow" x:DataType="local:ScreenModel"
+                    xmlns:local="using:{projectName}" x:Class="{projectName}.MainWindow" x:DataType="local:ScreenModel"
                     Width="640" Height="360">
               <Canvas Name="Host"><!-- KEEP --></Canvas>
             </Window>
@@ -26,13 +28,13 @@ internal static partial class Program
         var project = Path.GetFullPath(projectFolder);
         var buffer = CreateVsHostOpenDocumentPayload(original, 1);
         buffer.FilePath = Path.Combine(project, "MainWindow.axaml");
-        buffer.ProjectPath = Path.Combine(project, "Phase8C10.csproj");
-        buffer.ProjectName = "Phase8C10";
+        buffer.ProjectPath = Path.Combine(project, projectName + ".csproj");
+        buffer.ProjectName = projectName;
         buffer.TargetFramework = "net8.0";
         buffer.ProjectContext = new ProjectContextPayload
         {
             AssemblyName = buffer.ProjectName, Configuration = "Release",
-            TargetPath = Path.Combine(project, "bin", "Release", buffer.TargetFramework, "Phase8C10.dll"),
+            TargetPath = Path.Combine(project, "bin", "Release", buffer.TargetFramework, projectName + ".dll"),
             AssetsFile = "obj/project.assets.json"
         };
         var vm = GridFirstVm();
@@ -81,13 +83,30 @@ internal static partial class Program
                 var source = vm.ActiveAxamlSourceDocument!;
                 var grid = source.SourceMap.ByControlId[id].Element;
                 var fields = source.StyleCatalog.Fields.Where(f => f.DataGridOwner == "DataGrid1" && f.Property == "Binding").ToArray();
+                var columns = grid.Children.Single(c => c.LocalName == "DataGrid.Columns" && c.NamespaceUri == grid.NamespaceUri).Children;
                 RequireCapability(vm.SelectedControl?.Id == id && grid.GetAttributeValue("ItemsSource") == "{Binding Path=Rows}" &&
-                    text.Contains(sourceAttribute) && fields.Length == 2 &&
-                    fields[0].Id.StartsWith("column/DataGrid1/T", StringComparison.Ordinal) &&
-                    fields[1].Id.StartsWith("column/DataGrid1/C", StringComparison.Ordinal) &&
-                    PropertyExpressions.TryParseBinding(fields[0].Value, out var title) && title is { Path: "Title", Mode: "TwoWay" } &&
-                    PropertyExpressions.TryParseBinding(fields[1].Value, out var flag) && flag is { Path: "Approved", Mode: "TwoWay" },
-                    "The Toolbox grid did not get Rows, Title and Approved in one edit.");
+                    text.Contains(sourceAttribute) && columns.Count == paths.Length && fields.Length == paths.Length &&
+                    fields.Select(f => f.Id).Distinct().Count() == paths.Length,
+                    "The Toolbox grid did not get Rows and distinct column bindings in one edit.");
+                for (var i = 0; i < paths.Length; i++)
+                {
+                    var path = paths[i];
+                    var column = columns[i];
+                    var checkBox = path is "Active" or "Approved";
+                    var readOnly = path is "Active" or "Caption";
+                    RequireCapability(column.NamespaceUri == grid.NamespaceUri &&
+                        column.LocalName == (checkBox ? "DataGridCheckBoxColumn" : "DataGridTextColumn") &&
+                        fields[i].Id.StartsWith("column/DataGrid1/" + (checkBox ? "C" : "T"), StringComparison.Ordinal) &&
+                        column.GetAttributeValue("Binding") == fields[i].Value &&
+                        PropertyExpressions.TryParseBinding(fields[i].Value, out var binding) &&
+                        binding.Path == path && binding.Mode == (readOnly ? "OneWay" : "TwoWay"),
+                        $"Incorrect column type, ID or binding at index {i} for {path}.");
+                    if (generate)
+                        RequireCapability(column.GetAttributeValue("Header") == path &&
+                            column.GetAttributeValue("IsReadOnly") == (readOnly ? "True" : null) &&
+                            PropertyExpressionProjection.XamlAttribute(column, "CompileBindings") == "False",
+                            $"Incorrect generated header, write access or binding scope for {path}.");
+                }
                 RequireCapability(id == droppedId, "Adding the collection replaced the grid.");
                 return (id, fields.Select(f => f.Id).ToArray(), text, bare);
             });
