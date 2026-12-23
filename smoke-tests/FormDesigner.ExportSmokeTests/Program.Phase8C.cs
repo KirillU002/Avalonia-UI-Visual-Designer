@@ -38,6 +38,9 @@ internal static partial class Program
         const string titleBinding = "{Binding Title, Mode=TwoWay}";
         const string flagBinding = "{Binding Approved, Mode=TwoWay}";
         const string bindingNs = "http://schemas.microsoft.com/winfx/2006/xaml";
+        var gridProject = new Lazy<AxamlTypeRecognition>(() => ProjectAssemblyDiscovery.Discover(new ProjectAssemblyContext(
+            Path.Combine(FindRepositoryRoot(), "FormDesigner.csproj"), typeof(MainWindow).Assembly.Location,
+            "", "FormDesigner", "net8.0", "obj/project.assets.json")));
 
         static bool OffersBinding(DataGridColumnEditorWindow editor, int id) =>
             editor.GetVisualDescendants().OfType<TextBox>().Any(b => AutomationProperties.GetAutomationId(b) == $"column/Customers/{id}/Binding");
@@ -47,6 +50,302 @@ internal static partial class Program
             ClickAction(editor, "Применить");
             if (editor.IsVisible) throw new Exception(string.Join(" ", editor.GetVisualDescendants().OfType<TextBlock>().Select(t => t.Text)));
         }
+
+        static PropertyExpressionEditorWindow OpenBinding(DataGridColumnEditorWindow editor, object index, string owner = "Customers")
+        {
+            Click(ColumnAction(editor, index, "EditBinding", owner));
+            var dialog = editor.OwnedWindows.OfType<PropertyExpressionEditorWindow>().Single(w => w.IsVisible);
+            dialog.UpdateLayout();
+            RequireCapability(dialog.PathEditor.IsEffectivelyVisible && dialog.BindingModeEditor.IsEffectivelyVisible,
+                "The column binding dialog has no visible path or mode.");
+            return dialog;
+        }
+
+        static Button BindingAction(PropertyExpressionEditorWindow dialog, string caption) =>
+            dialog.GetVisualDescendants().OfType<Button>().Single(b => Equals(b.Content, caption));
+
+        static void SetBinding(DataGridColumnEditorWindow editor, object index, string newPath, string mode, string owner = "Customers")
+        {
+            var dialog = OpenBinding(editor, index, owner);
+            dialog.PathEditor.Text = newPath;
+            dialog.BindingModeEditor.SelectedItem = mode;
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            var preview = dialog.ExpressionPreview.Text;
+            RequireCapability(preview?.Contains(newPath) == true && (mode == "Default" || preview.Contains(mode)),
+                "Missing live binding preview: " + dialog.ErrorText.Text);
+            Click(BindingAction(dialog, "Применить"));
+            RequireCapability(!dialog.IsVisible && Field(editor, index, "Binding", owner).Text == preview,
+                "The nested editor did not return the expression to the draft.");
+        }
+
+        static void SetBoth(DataGridColumnEditorWindow editor, string mode)
+        {
+            SetBinding(editor, 0, "DisplayTitle", mode, "DataGrid1");
+            SetBinding(editor, 1, "Confirmed", mode, "DataGrid1");
+            ApplyBinding(editor);
+        }
+
+        Check("VisualBindingDraftAndCancel", f =>
+        {
+            var vm = f.Vm;
+            var snapshot = vm.ActiveSession.CurrentSnapshot;
+            var count = PropertyExpressionEditorWindow.CreationCount;
+            var editor = OpenColumns(f);
+            RequireCapability(count == PropertyExpressionEditorWindow.CreationCount, "Eager Binding editor creation.");
+            var dialog = OpenBinding(editor, 0);
+            RequireCapability(dialog.PathEditor.Text == "Name" && Equals(dialog.BindingModeEditor.SelectedItem, "Default"),
+                "Path or implicit mode was lost.");
+            dialog.PathEditor.Text = "Customer.Name";
+            Click(BindingAction(dialog, "Отмена"));
+            RequireCapability(Field(editor, 0, "Binding").Text == "{Binding Name}", "Cancelling changed the draft.");
+            SetBinding(editor, 0, "Rows[2].Title", "OneWay");
+            RequireCapability(Field(editor, 0, "Binding").Text == "{Binding Rows[2].Title, Mode=OneWay}" &&
+                vm.ActiveSession.CurrentSnapshot == snapshot && Text4C(vm) == source, "Nested Apply modified the document.");
+            Unbind(editor, 0);
+            RequireCapability(!ColumnAction(editor, 0, "EditBinding").IsEnabled, "fx enabled during removal.");
+            Click(ColumnAction(editor, 0, "RemoveBinding"));
+            RequireCapability(ColumnAction(editor, 0, "EditBinding").IsEnabled, "fx not restored.");
+            ClickAction(editor, "Отмена");
+            RequireCapability(vm.ActiveSession.CurrentSnapshot == snapshot && !vm.HasUnsavedChanges && Text4C(vm) == source,
+                "Cancelling Columns left a dirty projection.");
+        });
+
+        Check("VisualBindingValidation", f =>
+        {
+            var editor = OpenColumns(f);
+            var dialog = OpenBinding(editor, 0);
+            foreach (var invalid in new[] { "", ".", " ", "Customer..Title", "Index[-1]", "A[١]", "Bad, Mode=TwoWay",
+                "Bad{Binding}", " Bad", "Bad ", "A.B\n", new string('A', 513) })
+            {
+                dialog.PathEditor.Text = invalid;
+                Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+                RequireCapability(!dialog.Apply() && !BindingAction(dialog, "Применить").IsEnabled &&
+                    !string.IsNullOrEmpty(dialog.ErrorText.Text) && Text4C(f.Vm) == source, "Accepted invalid path " + invalid);
+            }
+            dialog.PathEditor.Text = "Valid";
+            dialog.BindingModeEditor.SelectedIndex = -1;
+            RequireCapability(!dialog.Apply() && !dialog.BindingModeEditor.Items.Cast<string>().Contains("OneWayToSource"),
+                "Invalid mode silently defaulted.");
+            var invalidModes = new[] { "3", "TwoWay ", "oneway", "OneWayToSource", "Unknown" };
+            dialog.BindingModeEditor.ItemsSource = invalidModes;
+            foreach (var mode in invalidModes)
+            {
+                dialog.BindingModeEditor.SelectedItem = mode;
+                RequireCapability(Equals(dialog.BindingModeEditor.SelectedItem, mode) && !dialog.Apply(), "Accepted " + mode);
+            }
+            Click(BindingAction(dialog, "Отмена"));
+            Field(editor, 0, "Binding").Text = "{Binding Title, FallbackValue=Keep}";
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            RequireCapability(!ColumnAction(editor, 0, "EditBinding").IsEnabled, "fx erased a complex draft.");
+            ClickAction(editor, "Отмена");
+        });
+
+        Check("VisualBindingExactTokens", f =>
+        {
+            const string first = "{Binding Mode = OneWay , Path = Mode }";
+            const string second = "{Binding OneWay, Mode=OneWay}";
+            var original = MoveDocument("<DataGridTextColumn Header='A' Binding = '" + first + "' custom:Keep='A &amp; B'/>",
+                "<DataGridCheckBoxColumn Binding=\"" + second + "\" Header='A'/>",
+                "<DataGridTemplateColumn><DataGridTemplateColumn.CellTemplate><DataTemplate>" +
+                "<TextBlock Text='{Binding Mode}'/></DataTemplate></DataGridTemplateColumn.CellTemplate></DataGridTemplateColumn>");
+            Load(f, original);
+            var vm = f.Vm;
+            var editor = OpenColumns(f);
+            SetBinding(editor, 0, "Mode", "OneWay");
+            ApplyBinding(editor);
+            RequireCapability(!vm.HasUnsavedChanges && Text4C(vm) == original, "No-op normalized a binding.");
+            editor = OpenColumns(f);
+            SetBinding(editor, 0, "Profile.Title", "TwoWay");
+            SetBinding(editor, 1, "OneWay", "Default");
+            ApplyBinding(editor);
+            var expected = original.Replace(first, "{Binding Mode = TwoWay , Path = Profile.Title }")
+                .Replace(second, "{Binding OneWay, Mode=Default}");
+            CheckBuffer(vm, original, expected);
+            vm.MarkAxamlRoundTripSaved(path, expected);
+            GridEditorUndo(vm);
+            CheckBuffer(vm, expected, original);
+            vm.MarkAxamlRoundTripSaved(path, original);
+            GridEditorUndo(vm, redo: true);
+            CheckBuffer(vm, original, expected);
+        });
+
+        Check("VisualBindingProtectedSource", f =>
+        {
+            var protectedColumns = string.Concat(new[]
+            {
+                "<DataGridTextColumn Binding='{Binding Title, FallbackValue=Keep}'/>",
+                "<DataGridTextColumn Binding='{Binding Title, TargetNullValue=None}'/>",
+                "<DataGridTextColumn Binding='{Binding Title, StringFormat=abc}'/>",
+                "<DataGridTextColumn Binding='{Binding Title, Converter={StaticResource Key}}'/>",
+                "<DataGridTextColumn Binding='{Binding Title, ElementName=Other}'/>",
+                "<DataGridTextColumn Binding='{Binding Title, Mode=3}'/>",
+                "<DataGridTextColumn Binding='{CompiledBinding Path=Title}'/>",
+                "<DataGridTextColumn Binding='{custom:Opaque Options}'/>",
+                "<DataGridTextColumn custom:Binding='A' Binding='{Binding Title}'/>",
+                "<DataGridTextColumn><DataGridBoundColumn.Binding><Binding Path='Title'/></DataGridBoundColumn.Binding></DataGridTextColumn>",
+                "<custom:DataGridTextColumn Binding='{Binding Name}'/>",
+                "<DataGridTemplateColumn Header='Protected'/>"
+            });
+            var original = MoveDocument(protectedColumns, "<DataGridTextColumn Binding='{Binding Title}'/>",
+                "<DataGridCheckBoxColumn q:CompileBindings='False' Binding='{Binding Approved}'/>")
+                .Replace("<Window ", "<Window xmlns:q='" + bindingNs + "' ");
+            Load(f, original);
+            var editor = OpenColumns(f);
+            IEnumerable<Button> Actions() => editor.GetVisualDescendants().OfType<Button>().Where(b =>
+                AutomationProperties.GetAutomationId(b)?.EndsWith("/EditBinding") == true);
+            RequireCapability(Actions().Count() == 2, "Unsafe visual action offered for an opaque expression.");
+            ClickAction(editor, "Отмена");
+            var compiled = original.Replace("<Window ", "<Window q:CompileBindings='True' ");
+            Load(f, compiled);
+            editor = OpenColumns(f);
+            var id = AutomationProperties.GetAutomationId(Actions().Single())!.Split('/')[2];
+            SetBinding(editor, id, "Confirmed", "OneTime");
+            ApplyBinding(editor);
+            CheckBuffer(f.Vm, compiled, compiled.Replace("{Binding Approved}", "{Binding Confirmed, Mode=OneTime}"));
+        });
+
+        Check("VisualBindingAddedAndMoved", f =>
+        {
+            var original = MoveDocument("<DataGridTextColumn Header='Same'/>", "", "");
+            Load(f, original);
+            var vm = f.Vm;
+            var editor = OpenColumns(f);
+            var flag = AddDraft(editor, "AddCheckBox");
+            Field(editor, flag, "Header").Text = "Same";
+            SetBinding(editor, flag, "Approved", "OneWay");
+            SetBinding(editor, 0, "Title", "Default");
+            ApplyBinding(editor);
+            var bound = Text4C(vm);
+            RequireCapability(bound.Contains("Binding='{Binding Path=Title}'") &&
+                bound.Contains("Binding=\"{Binding Path=Approved, Mode=OneWay}\"") &&
+                bound.Split("xmlns:x=").Length == 2, "New binding or namespace is missing.");
+            vm.MarkAxamlRoundTripSaved(path, bound);
+            var stale = OpenColumns(f);
+            SetBinding(stale, flag, "Other", "OneTime");
+            editor = OpenColumns(f);
+            SetBinding(editor, flag, "Confirmed", "TwoWay");
+            Field(editor, flag, "Width").Text = "2*";
+            Click(MoveButton(editor, flag, true));
+            ApplyBinding(editor);
+            var moved = Text4C(vm);
+            RequireCapability(moved.IndexOf("Confirmed", StringComparison.Ordinal) < moved.IndexOf("Title", StringComparison.Ordinal)
+                && moved.Contains("{Binding Path=Confirmed, Mode=TwoWay}") && moved.Contains("Width=\"2*\""),
+                "Move and binding changes split or targeted the wrong column.");
+            vm.MarkAxamlRoundTripSaved(path, moved);
+            ClickAction(stale, "Применить");
+            RequireCapability(stale.IsVisible && Text4C(vm) == moved, "Stale editor overwrote another column.");
+            ClickAction(stale, "Отмена");
+            editor = OpenColumns(f);
+            RequireCapability(VisibleColumnId(editor, "Customers", 0) == flag, "Added column ID changed.");
+            ClickAction(editor, "Отмена");
+            GridEditorUndo(vm);
+            CheckBuffer(vm, moved, bound);
+            vm.MarkAxamlRoundTripSaved(path, bound);
+            GridEditorUndo(vm);
+            CheckBuffer(vm, bound, original);
+            GridEditorUndo(vm, redo: true);
+            GridEditorUndo(vm, redo: true);
+            CheckBuffer(vm, bound, moved);
+        });
+
+        Check("VisualBindingBatchValidation", f =>
+        {
+            var editor = OpenColumns(f);
+            SetBinding(editor, 0, "Title", "OneWay");
+            Field(editor, 1, "Width").Text = "-2";
+            ClickAction(editor, "Применить");
+            RequireCapability(editor.IsVisible && Text4C(f.Vm) == source && !f.Vm.HasUnsavedChanges, "Partial failed batch.");
+            Field(editor, 1, "Width").Text = "";
+            ApplyBinding(editor);
+            CheckBuffer(f.Vm, source, source.Replace("{Binding Name}", "{Binding Title, Mode=OneWay}"));
+            GridEditorUndo(f.Vm);
+            CheckBuffer(f.Vm, source, source);
+        });
+
+        static string VisualFixtureFolder()
+        {
+            var folder = Path.Combine(FindRepositoryRoot(), "artifacts", "universal-phase8c9", Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            return folder;
+        }
+
+        static void SaveVisualFixture(string label, string folder)
+        {
+            PrepareColumnBindingRuntime(folder, compiledByDefault: label.StartsWith("GRID_", StringComparison.Ordinal));
+            Console.WriteLine("PHASE8C9_" + label + " " + Path.GetFileName(folder));
+        }
+
+        Check("VisualBindingGridSaveReopen", f =>
+        {
+            var original = """
+                <Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                        x:Class="Phase8C7.MainWindow" Width="560" Height="300">
+                  <Grid>
+                    <DataGrid x:Name="DataGrid1" AutoGenerateColumns="False">
+                      <DataGrid.Columns>
+                        <DataGridTextColumn Header='Title' x:CompileBindings="False" Binding='{Binding Title, Mode=TwoWay}'   />
+                        <!-- KEEP -->
+                        <DataGridCheckBoxColumn x:CompileBindings='False' Binding = "{Binding Path=Approved, Mode=TwoWay}" Header="Approved" />
+                      </DataGrid.Columns>
+                    </DataGrid>
+                  </Grid>
+                </Window>
+                """.ReplaceLineEndings("\r\n");
+            var twoWay = original.Replace("Binding Title,", "Binding DisplayTitle,").Replace("Path=Approved,", "Path=Confirmed,");
+            var oneWay = twoWay.Replace("Mode=TwoWay", "Mode=OneWay");
+            var file = Path.Combine(VisualFixtureFolder(), "MainWindow.axaml");
+            var encoding = new UTF8Encoding(true);
+            File.WriteAllText(file, original, encoding);
+            var vm = f.Vm;
+            OpenGridProject(f, original, file);
+            vm.SelectSingleControl(Named4C(vm, "DataGrid1"));
+            var id = vm.SelectedControl!.Id;
+            void Persist(string expected, string? state)
+            {
+                RequireCapability(vm.SelectedControl?.Id == id && Save(f.Window, file) &&
+                    File.ReadAllBytes(file).SequenceEqual(encoding.GetPreamble().Concat(encoding.GetBytes(expected))),
+                    "Columns, BOM or CRLF changed on Save: " + vm.StatusText);
+                if (state == null) return;
+                var folder = VisualFixtureFolder();
+                File.Copy(file, Path.Combine(folder, "MainWindow.axaml"));
+                SaveVisualFixture("GRID_" + state, folder);
+            }
+            SetBoth(OpenColumns(f), "OneWay");
+            Persist(oneWay, "ONEWAY");
+            SetBoth(OpenColumns(f), "TwoWay");
+            Persist(twoWay, "TWOWAY");
+            GridEditorUndo(vm);
+            Persist(oneWay, null);
+            GridEditorUndo(vm);
+            Persist(original, "RESTORED");
+            GridEditorUndo(vm, redo: true);
+            Persist(oneWay, null);
+            OpenGridProject(f, File.ReadAllText(file), file);
+            vm.SelectSingleControl(Named4C(vm, "DataGrid1"));
+            var editor = OpenColumns(f);
+            foreach (var (index, expected) in new[] { (0, "DisplayTitle"), (1, "Confirmed") })
+            {
+                var dialog = OpenBinding(editor, index, "DataGrid1");
+                RequireCapability(dialog.PathEditor.Text == expected && Equals(dialog.BindingModeEditor.SelectedItem, "OneWay") &&
+                    !vm.HasUnsavedChanges, "Reopen did not recover the saved path and mode.");
+                Click(BindingAction(dialog, "Отмена"));
+            }
+            ClickAction(editor, "Отмена");
+        });
+
+        try
+        {
+            AssertVisualBindingIpc((window, vm, mode) => SetBoth(OpenVsColumns(window, vm, "DataGrid1"), mode),
+                (label, text) =>
+                {
+                    var folder = VisualFixtureFolder();
+                    File.WriteAllText(Path.Combine(folder, "MainWindow.axaml"), text);
+                    SaveVisualFixture(label, folder);
+                });
+            Console.WriteLine("PASS Phase8C_VsHostVisualBindingIpc");
+            passed++;
+        }
+        catch (Exception ex) { Console.WriteLine("FAIL Phase8C_VsHostVisualBindingIpc: " + ex); failed++; }
 
         Check("BindingSharedRootDeclaration", f =>
         {
@@ -656,9 +955,6 @@ internal static partial class Program
                     "Cancelling changed the inserted owner or its history.");
             }
         });
-        var gridProject = new Lazy<AxamlTypeRecognition>(() => ProjectAssemblyDiscovery.Discover(new ProjectAssemblyContext(
-            Path.Combine(FindRepositoryRoot(), "FormDesigner.csproj"), typeof(MainWindow).Assembly.Location,
-            "", "FormDesigner", "net8.0", "obj/project.assets.json")));
         const string emptyCanvas = "<Window xmlns='https://github.com/avaloniaui'><Canvas Name='Host'><!--keep--></Canvas></Window>";
         void OpenGridProject(PointerFixture f, string text, string file = path)
         {
@@ -2469,7 +2765,7 @@ internal static partial class Program
         }
         catch (Exception ex) { Console.WriteLine("FAIL Phase8C_VsHostRemoveBindingIpc: " + ex); failed++; }
 
-        Console.WriteLine($"Phase 8C.8 checks: {passed}/{passed + failed}");
+        Console.WriteLine($"Phase 8C.9 checks: {passed}/{passed + failed}");
         return failed == 0 ? 0 : 1;
 
         static string MoveDocument(string a, string b, string c) => $"""

@@ -245,6 +245,58 @@ public sealed partial class AxamlStyleValues
         FallbackValue: null, TargetNullValue: null, StringFormat: null, UpdateSourceTrigger: "Default"
     };
 
+    internal static bool TrySimpleColumnBinding(string text, out BindingEditorValue binding)
+    {
+        binding = new();
+        if (!TryReadDataGridColumnValue("Binding", text, out var value) ||
+            value is not BindingEditorValue parsed || !IsSimpleBinding(parsed)) return false;
+        binding = parsed;
+        return true;
+    }
+
+    // Work on a validated draft only. Neither Path nor Mode can contain a
+    // comma in this grammar. Preserve positional paths, argument order,
+    // explicit Default and separators instead of serializing the attribute.
+    internal static bool TryEditColumnBinding(string original, string path, string? mode, out string text)
+    {
+        text = original;
+        if (mode == null || path != path.Trim() || path.Any(c => !char.IsAscii(c))) return false;
+        var target = new BindingEditorValue(path, mode);
+        if (!IsSimpleBinding(target) || !PropertyExpressions.TryBinding(target, out var formatted, out _)) return false;
+        if (original.Length == 0) text = formatted;
+        else
+        {
+            if (!TrySimpleColumnBinding(original, out var initial)) return false;
+            if (initial == target) return true;
+            var edits = new List<AxamlTextEdit>();
+            var hasMode = false;
+            var start = "{Binding".Length;
+            var end = original.Length - 1;
+            while (start < end)
+            {
+                var comma = original.IndexOf(',', start, end - start);
+                var stop = comma < 0 ? end : comma;
+                var equal = original.IndexOf('=', start, stop - start);
+                var key = equal < 0 ? "Path" : original[start..equal].Trim();
+                if (key == "Mode") hasMode = true;
+                if (key is "Path" or "Mode")
+                {
+                    var valueStart = equal < 0 ? start : equal + 1;
+                    var token = original.AsSpan(valueStart, stop - valueStart).TrimEnd();
+                    var literal = token.TrimStart();
+                    var next = key == "Path" ? path : mode;
+                    if (!literal.SequenceEqual(next))
+                        edits.Add(new(valueStart + token.Length - literal.Length, literal.Length, next));
+                }
+                start = stop + 1;
+            }
+            if (!hasMode && mode != "Default")
+                edits.Add(new(original.AsSpan(0, end).TrimEnd().Length, 0, ", Mode=" + mode));
+            text = AxamlPatchWriter.ApplyEdits(original, edits);
+        }
+        return TrySimpleColumnBinding(text, out var check) && check == target;
+    }
+
     internal static void ValidateColumnLiteral(StyleSourceValue field, string value, bool fromEditor = false)
     {
         if (!TryReadDataGridColumnValue(field.Property!, value, out var parsed))

@@ -5,6 +5,7 @@ using Avalonia.Interactivity;
 using CommunityToolkit.Mvvm.ComponentModel;
 using FormDesigner.DesignerSystem.Binding;
 using FormDesigner.DesignerSystem.AxamlRoundTrip;
+using FormDesigner.DesignerSystem.Metadata;
 using FormDesigner.Models;
 using FormDesigner.ViewModels;
 using System;
@@ -92,6 +93,39 @@ public partial class DataGridColumnEditorWindow : Window
                 var label = new TextBlock { Text = field.Property, Width = 165, VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center };
                 DockPanel.SetDock(label, Dock.Left);
                 var row = new DockPanel { Children = { label } };
+                if (field.Property == "Binding" && (field.CanRemoveBinding || field.ColumnAttributeSpan == null))
+                {
+                    var edit = new Button { Content = "fx", Margin = new Thickness(6, 0, 0, 0) };
+                    AutomationProperties.SetAutomationId(edit, prefix + "EditBinding");
+                    AutomationProperties.SetName(edit, "Изменить путь и режим привязки");
+                    bool ReadDraft(out BindingEditorValue binding)
+                    {
+                        binding = new();
+                        if (!input.IsEnabled) return false;
+                        if (string.IsNullOrEmpty(input.Text)) return field.ColumnAttributeSpan == null;
+                        return AxamlStyleValues.TrySimpleColumnBinding(input.Text, out binding);
+                    }
+                    void RefreshButton()
+                    {
+                        edit.IsEnabled = ReadDraft(out _);
+                        ToolTip.SetTip(edit, edit.IsEnabled ? "Изменить путь и режим привязки"
+                            : "Редактор доступен для простой привязки с путём и режимом.");
+                    }
+                    input.TextChanged += (_, _) => RefreshButton();
+                    input.PropertyChanged += (_, e) => { if (e.Property == IsEnabledProperty) RefreshButton(); };
+                    edit.Click += async (_, _) =>
+                    {
+                        if (!ReadDraft(out var binding)) return;
+                        var original = input.Text ?? "";
+                        var dialog = new PropertyExpressionEditorWindow(original, binding);
+                        var result = await dialog.ShowDialog<string?>(this);
+                        if (result != null && IsVisible && (input.Text ?? "") == original && input.IsEnabled)
+                            input.Text = result;
+                    };
+                    RefreshButton();
+                    DockPanel.SetDock(edit, Dock.Right);
+                    row.Children.Add(edit);
+                }
                 if (field.CanRemoveBinding)
                 {
                     var toggle = new Button { Content = "Убрать привязку", Margin = new Thickness(6, 0, 0, 0) };

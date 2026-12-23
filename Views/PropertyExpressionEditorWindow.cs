@@ -1,8 +1,10 @@
 using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Data;
 using Avalonia.Layout;
 using Avalonia.Media;
+using FormDesigner.DesignerSystem.AxamlRoundTrip;
 using FormDesigner.DesignerSystem.Metadata;
 using FormDesigner.ViewModels;
 using System;
@@ -31,15 +33,70 @@ public sealed class PropertyExpressionEditorWindow : Window
     public CheckBox HasFormat { get; } = new() { Content = "StringFormat" };
     public TextBlock ErrorText { get; } = new() { Foreground = Brushes.IndianRed, TextWrapping = TextWrapping.Wrap };
     public TextBox ExpressionPreview { get; } = new() { IsReadOnly = true, AcceptsReturn = true, MinHeight = 55, TextWrapping = TextWrapping.Wrap };
-    private readonly PropertyExpressionEditorContext _context;
-    private readonly MainWindowViewModel _owner;
+    private readonly Func<bool> _apply;
+
+    private static void Field(Panel parent, string label, Control editor)
+    {
+        parent.Children.Add(new TextBlock { Text = label });
+        parent.Children.Add(editor);
+    }
+
+    // Columns use the same editors and binding codec, but their transaction
+    // belongs to the parent dialog. Never commit the selected DataGrid row.
+    internal PropertyExpressionEditorWindow(string original, BindingEditorValue initial)
+    {
+        CreationCount++;
+        Title = "Привязка колонки DataGrid";
+        Width = 540;
+        Height = 410;
+        MinWidth = 390;
+        MinHeight = 340;
+        WindowStartupLocation = WindowStartupLocation.CenterOwner;
+        var body = new StackPanel { Spacing = 8, Margin = new Thickness(18) };
+        PathEditor.Watermark = "Например, Customer.Name";
+        PathEditor.Text = initial.Path;
+        BindingModeEditor.ItemsSource = new[] { "Default", "OneWay", "TwoWay", "OneTime" };
+        BindingModeEditor.SelectedItem = initial.Mode;
+        BindingModeEditor.HorizontalAlignment = HorizontalAlignment.Stretch;
+        Field(body, "Путь к свойству строки (Path)", PathEditor);
+        Field(body, "Режим привязки (Mode)", BindingModeEditor);
+        Field(body, "Предпросмотр AXAML", ExpressionPreview);
+        AutomationProperties.SetName(PathEditor, "Путь к свойству строки");
+        AutomationProperties.SetName(BindingModeEditor, "Режим привязки");
+        body.Children.Add(ErrorText);
+        body.Children.Add(new TextBlock
+        {
+            Text = "Проверяется синтаксис пути. Изменения попадут в документ после применения настроек колонок.",
+            TextWrapping = TextWrapping.Wrap, FontSize = 12
+        });
+        var apply = new Button { Content = "Применить" };
+        var cancel = new Button { Content = "Отмена" };
+        body.Children.Add(new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Children = { apply, cancel } });
+        Content = new ScrollViewer { Content = body };
+        bool Refresh()
+        {
+            var valid = AxamlStyleValues.TryEditColumnBinding(original, PathEditor.Text ?? "",
+                BindingModeEditor.SelectedItem as string, out var expression);
+            ErrorText.Text = valid ? "" : "Укажите путь к свойству строки и выберите режим привязки.";
+            ExpressionPreview.Text = valid ? expression : "";
+            apply.IsEnabled = valid;
+            return valid;
+        }
+        _apply = Refresh;
+        PathEditor.TextChanged += (_, _) => Refresh();
+        BindingModeEditor.SelectionChanged += (_, _) => Refresh();
+        apply.Click += (_, _) => { if (Apply()) Close(ExpressionPreview.Text); };
+        cancel.Click += (_, _) => Close();
+        Refresh();
+        Closed += (_, _) => { Content = null; DataContext = null; };
+    }
+
     public PropertyExpressionEditorWindow(MainWindowViewModel owner, PropertyExpressionEditorContext context)
     {
-        CreationCount++; _owner=owner;_context=context;
+        CreationCount++; _apply = () => ApplyProperty(owner, context);
         Title="Значение: "+context.Row.Label;Width=620;Height=720;MinWidth=500;MinHeight=430;
         WindowStartupLocation=WindowStartupLocation.CenterOwner;
         var body=new StackPanel{Spacing=7,Margin=new Thickness(18)};
-        void Field(Panel parent,string label,Control editor){parent.Children.Add(new TextBlock{Text=label});parent.Children.Add(editor);}
         Field(body,"Режим значения (изменяется только после Применить)",ValueMode);
         var binding=new StackPanel{Spacing=5};body.Children.Add(binding);
         Field(binding,"Path — свойство / вложенный путь / числовой индекс",PathEditor);
@@ -86,7 +143,7 @@ public sealed class PropertyExpressionEditorWindow : Window
         body.Children.Add(new TextBlock{Text=context.Notice,TextWrapping=TextWrapping.Wrap,FontSize=11});
         var actions=new StackPanel{Orientation=Orientation.Horizontal,Spacing=10};
         var apply=new Button{Content="Применить"};apply.Click+=(_,_)=>{if(Apply())Close();};actions.Children.Add(apply);
-        var reset=new Button{Content="Reset — удалить local value"};reset.Click+=(_,_)=>{if(_owner.ResetPropertyExpression(context.Row))Close();else ErrorText.Text="Строка устарела; откройте редактор заново.";};actions.Children.Add(reset);
+        var reset=new Button{Content="Reset — удалить local value"};reset.Click+=(_,_)=>{if(owner.ResetPropertyExpression(context.Row))Close();else ErrorText.Text="Строка устарела; откройте редактор заново.";};actions.Children.Add(reset);
         var cancel=new Button{Content="Отмена"};cancel.Click+=(_,_)=>Close();actions.Children.Add(cancel);body.Children.Add(actions);
         Content=new ScrollViewer{Content=body,HorizontalScrollBarVisibility=Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled};
         var initial=context.InitialValue;
@@ -103,7 +160,9 @@ public sealed class PropertyExpressionEditorWindow : Window
         ValueMode.SelectionChanged+=(_,_)=>RefreshMode();RefreshMode();ExpressionPreview.Text=initial.Text;
         Closed+=(_,_)=>{Content=null;DataContext=null;};
     }
-    public bool Apply()
+    public bool Apply() => _apply();
+
+    private bool ApplyProperty(MainWindowViewModel owner, PropertyExpressionEditorContext context)
     {
         PropertyExpressionValue value;
         switch(ValueMode.SelectedItem as string)
@@ -119,7 +178,7 @@ public sealed class PropertyExpressionEditorWindow : Window
             default:value=new(PropertyValueKind.Literal,LiteralEditor.Text??"");break;
         }
         ExpressionPreview.Text=value.Text;
-        if(!_owner.CommitPropertyExpression(_context.Row,value,out var message)){ErrorText.Text=message;return false;}
+        if(!owner.CommitPropertyExpression(context.Row,value,out var message)){ErrorText.Text=message;return false;}
         return true;
     }
 }

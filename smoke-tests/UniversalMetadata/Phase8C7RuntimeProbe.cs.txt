@@ -1,5 +1,6 @@
 // Run the controlled Grid and Canvas projects emitted by --phase8c-checks.
 // Only their own MainWindow.axaml supplies the column bindings being tested.
+// No argument checks Title/Approved. --oneway and --twoway target DisplayTitle/Confirmed.
 using System;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
@@ -7,6 +8,7 @@ using System.Linq;
 using Avalonia;
 using Avalonia.Collections;
 using Avalonia.Controls;
+using Avalonia.Data;
 using Avalonia.Markup.Xaml.Styling;
 using Avalonia.Themes.Fluent;
 using Avalonia.Threading;
@@ -36,6 +38,8 @@ public sealed class Row(string title, bool approved) : INotifyPropertyChanged
 {
     private string _title = title;
     private bool _approved = approved;
+    private string _displayTitle = "Old " + title;
+    private bool _confirmed = !approved;
     public string Title
     {
         get => _title;
@@ -46,6 +50,16 @@ public sealed class Row(string title, bool approved) : INotifyPropertyChanged
         get => _approved;
         set { _approved = value; PropertyChanged?.Invoke(this, new(nameof(Approved))); }
     }
+    public string DisplayTitle
+    {
+        get => _displayTitle;
+        set { _displayTitle = value; PropertyChanged?.Invoke(this, new(nameof(DisplayTitle))); }
+    }
+    public bool Confirmed
+    {
+        get => _confirmed;
+        set { _confirmed = value; PropertyChanged?.Invoke(this, new(nameof(Confirmed))); }
+    }
     public event PropertyChangedEventHandler PropertyChanged;
 }
 
@@ -55,7 +69,14 @@ public static class Program
     public static int Main(string[] args)
     {
         var unbound = args is ["--unbound"];
-        if (args.Length != 0 && !unbound) throw new ArgumentException("Expected no arguments or --unbound.");
+        var oneWay = args is ["--oneway"];
+        var changedPath = oneWay || args is ["--twoway"];
+        if (args.Length != 0 && !unbound && !changedPath)
+            throw new ArgumentException("Expected no arguments, --unbound, --oneway or --twoway.");
+        var textPath = changedPath ? nameof(Row.DisplayTitle) : nameof(Row.Title);
+        var flagPath = changedPath ? nameof(Row.Confirmed) : nameof(Row.Approved);
+        var mode = oneWay ? BindingMode.OneWay : BindingMode.TwoWay;
+        var canWrite = !unbound && !oneWay;
         AppBuilder.Configure<App>().UsePlatformDetect().SetupWithoutStarting();
         var window = new MainWindow { ShowInTaskbar = false, ShowActivated = false, Position = new PixelPoint(-3000, -3000) };
         try
@@ -72,12 +93,41 @@ public static class Program
             if ((text.Binding is null) != unbound || (flag.Binding is null) != unbound)
                 throw new InvalidOperationException("The loaded column bindings differ from the requested state.");
 
-            var writes = 0;
-            alice.PropertyChanged += (_, _) => writes++;
-            bob.PropertyChanged += (_, _) => writes++;
-
+            var unexpectedWrites = 0;
+            if (!unbound)
+            {
+                if (text.Binding is not Binding t || flag.Binding is not Binding b ||
+                    t.Path != textPath || b.Path != flagPath || t.Mode != mode || b.Mode != mode)
+                    throw new InvalidOperationException($"Expected {textPath}/{flagPath} with {mode} on the loaded columns.");
+                // Change existing row objects without resetting ItemsSource or recreating the window.
+                Verify(alice, changedPath ? "Old Alice" : "Alice", !changedPath);
+                Verify(bob, changedPath ? "Old Bob" : "Bob", changedPath);
+                if (changedPath)
+                {
+                    alice.DisplayTitle = "Alice";
+                    alice.Confirmed = true;
+                    bob.DisplayTitle = "Bob";
+                    bob.Confirmed = false;
+                }
+                else
+                {
+                    alice.Title = "Updated Alice";
+                    bob.Approved = true;
+                    Layout();
+                    Verify(alice, "Updated Alice", true);
+                    Verify(bob, "Bob", true);
+                    alice.Title = "Alice";
+                    bob.Approved = false;
+                }
+                Layout();
+            }
             Verify(alice, "Alice", true);
             Verify(bob, "Bob", false);
+            if (!unbound) Console.WriteLine($"PASS {mode} INPC {textPath}/{flagPath} -> realized cells");
+
+            // Detect even temporary writes that leave the original values unchanged.
+            alice.PropertyChanged += (_, e) => { if (!canWrite || e.PropertyName != textPath) unexpectedWrites++; };
+            bob.PropertyChanged += (_, e) => { if (!canWrite || e.PropertyName != flagPath) unexpectedWrites++; };
 
             var input = Begin<TextBox>(alice, text);
             if (unbound ? !string.IsNullOrEmpty(input.Text) : input.Text != "Alice")
@@ -85,10 +135,11 @@ public static class Program
             input.SetCurrentValue(TextBox.TextProperty, "Alice edited");
             if (input.Text != "Alice edited") throw new InvalidOperationException("Text editor rejected the edit.");
             Commit();
-            var titleAfterEdit = unbound ? "Alice" : "Alice edited";
+            var titleAfterEdit = canWrite ? "Alice edited" : "Alice";
             Verify(alice, titleAfterEdit, true);
             Verify(bob, "Bob", false);
-            Console.WriteLine(unbound ? "PASS unbound TextBox left rows unchanged" : "PASS TextBox -> Alice.Title");
+            Console.WriteLine(canWrite ? $"PASS TextBox -> Alice.{textPath}" :
+                $"PASS {(unbound ? "unbound" : "OneWay")} TextBox left rows unchanged");
 
             var check = Begin<CheckBox>(bob, flag);
             if (check.IsChecked != false) throw new InvalidOperationException("Incorrect checkbox editor value.");
@@ -96,8 +147,9 @@ public static class Program
             if (check.IsChecked != true) throw new InvalidOperationException("Checkbox editor rejected the edit.");
             Commit();
             Verify(alice, titleAfterEdit, true);
-            Verify(bob, "Bob", !unbound);
-            Console.WriteLine(unbound ? "PASS unbound CheckBox left rows unchanged" : "PASS CheckBox -> Bob.Approved");
+            Verify(bob, "Bob", canWrite);
+            Console.WriteLine(canWrite ? $"PASS CheckBox -> Bob.{flagPath}" :
+                $"PASS {(unbound ? "unbound" : "OneWay")} CheckBox left rows unchanged");
             return 0;
 
             void Layout()
@@ -118,14 +170,18 @@ public static class Program
 
             void Verify(Row row, string expectedTitle, bool expectedApproved)
             {
-                if (row.Title != expectedTitle || row.Approved != expectedApproved)
-                    throw new InvalidOperationException($"Object is {row.Title}/{row.Approved}, expected {expectedTitle}/{expectedApproved}.");
+                var actualTitle = changedPath ? row.DisplayTitle : row.Title;
+                var actualApproved = changedPath ? row.Confirmed : row.Approved;
+                if (actualTitle != expectedTitle || actualApproved != expectedApproved)
+                    throw new InvalidOperationException($"Object is {actualTitle}/{actualApproved}, expected {expectedTitle}/{expectedApproved}.");
+                if (unexpectedWrites != 0)
+                    throw new InvalidOperationException($"Unexpected writes to row objects: {unexpectedWrites}.");
                 var title = Cell<TextBlock>(row).Text;
                 var approved = Cell<CheckBox>(row).IsChecked;
                 if (unbound)
                 {
-                    if (writes != 0 || !string.IsNullOrEmpty(title) || approved != false)
-                        throw new InvalidOperationException($"Unexpected unbound state: {writes} writes, UI {title}/{approved}.");
+                    if (!string.IsNullOrEmpty(title) || approved != false)
+                        throw new InvalidOperationException($"Unexpected unbound UI {title}/{approved}.");
                     Console.WriteLine($"PASS unbound row {row.Title} {row.Approved}, blank cells, no writes");
                     return;
                 }
