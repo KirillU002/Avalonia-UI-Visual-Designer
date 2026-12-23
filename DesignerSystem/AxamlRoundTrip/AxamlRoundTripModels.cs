@@ -209,7 +209,10 @@ public sealed class AxamlRoundTripDocument
             if (columns == null) continue;
             var original = columns.Origins.Owner;
             var order = model.StyleSourceValues?.GetValueOrDefault(AxamlColumnOrder.HistoryKey(current.ControlId));
-            if (order is null && original == AxamlStyleValues.DataGridName(current.Element)) continue;
+            // Even before the first deletion a scalar ACK can change the
+            // spelling of an original tag. Keep the session's initial slots.
+            if (order is null && columns.Origins.OriginalCount == 0 &&
+                original == AxamlStyleValues.DataGridName(current.Element)) continue;
             (_columnOrigins ??= new()).Add(current.Element, columns.ReadOrder(order));
             _styleCatalog = null;
         }

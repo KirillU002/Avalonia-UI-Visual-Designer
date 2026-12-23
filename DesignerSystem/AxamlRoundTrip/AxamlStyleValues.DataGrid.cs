@@ -65,7 +65,9 @@ public sealed partial class AxamlStyleValues
                         span = new(span.Start - scope.Length, span.Length + scope.Length);
                     Fields.Add(new(prefix + attribute.Name, label + attribute.Name,
                         value, attribute.ValueSpan, attribute.Quote, null, null, attribute.Name, DataGridOwner: owner.Key)
-                        { ColumnAttributeSpan = span, IsAddedColumnProperty = added });
+                        { ColumnAttributeSpan = span, IsAddedColumnProperty = added ||
+                            order.Original(idInSource) is { Tag: not null } original &&
+                            !original.Attributes.Any(a => a.Name == attribute.Name) });
                 }
                 if (type == typeof(DataGridTemplateColumn)) continue;
                 var last = column.Attributes.LastOrDefault();
@@ -82,6 +84,28 @@ public sealed partial class AxamlStyleValues
                 }
             }
         }
+    }
+
+    internal static string? ColumnDeletionReason(AxamlSyntaxDocument syntax, AxamlElementSyntax column)
+    {
+        if (!column.IsSelfClosing && !syntax.Text.AsSpan(column.ContentStart, column.EndTagSpan.Start - column.ContentStart).IsWhiteSpace())
+            return "Внутри колонки есть содержимое. Удалите её вручную в AXAML.";
+        foreach (var attribute in column.Attributes)
+        {
+            // The append editor declares the XAML prefix locally when the
+            // parent does not provide one. It must still be removable on reopen.
+            if (attribute.Name.StartsWith("xmlns:", StringComparison.Ordinal) && attribute.Value == XamlNs &&
+                column.GetAttributeValue(attribute.Name[6..] + ":CompileBindings") == "False") continue;
+            if (attribute.Name.EndsWith(":CompileBindings", StringComparison.Ordinal) &&
+                PropertyExpressionProjection.XamlAttribute(column, "CompileBindings") == attribute.Value &&
+                string.Equals(attribute.Value, "False", StringComparison.OrdinalIgnoreCase) &&
+                AxamlStructuralPolicy.Namespaces(column).GetValueOrDefault("xmlns:" + attribute.Name.Split(':')[0]) == XamlNs) continue;
+            if (attribute.Name == "Binding" && CompileBindings(column) == true ||
+                !TryReadReversibleScalar(attribute.Value, attribute.Quote, out var value) ||
+                !TryReadDataGridColumnValue(attribute.Name, value, out _))
+                return $"Свойство {attribute.Name} требует проверки в AXAML перед удалением.";
+        }
+        return null;
     }
 
     private void ApplyColumnOrders(AxamlRoundTripDocument source, Dictionary<string, string> values,
@@ -113,6 +137,8 @@ public sealed partial class AxamlStyleValues
     private static string CreateColumn(AxamlColumnOrder columns, string id,
         Dictionary<string, string> values, HashSet<string> unknown)
     {
+        if (!AxamlColumnOrder.IsAdded(id))
+            return RestoreOriginalColumn(columns, id, values, unknown);
         var tag = new StringBuilder("<").Append(columns.QualifiedName(id));
         var fields = DraftFields(columns, id).ToDictionary(f => f.Id);
         // Use the snapshot's insertion order, including properties supplied
@@ -124,6 +150,41 @@ public sealed partial class AxamlStyleValues
             AppendColumnAttribute(tag, field, value);
         }
         return tag.Append(" />").ToString();
+    }
+
+    // After an ACK the live syntax has no node for a deleted column. Restore
+    // its original lexemes with just the scalar changes from the requested
+    // snapshot (which can predate an earlier property edit).
+    private static string RestoreOriginalColumn(AxamlColumnOrder columns, string id,
+        Dictionary<string, string> values, HashSet<string> unknown)
+    {
+        if (columns.Original(id) is not { Tag: { } tag } slot)
+            throw new InvalidOperationException("Не удалось восстановить исходную колонку DataGrid.");
+        var prefix = $"column/{columns.Origins.Owner}/{id}/";
+        var changes = new List<AxamlTextEdit>();
+        var appended = new StringBuilder();
+        foreach (var (key, value) in values)
+        {
+            if (!key.StartsWith(prefix, StringComparison.Ordinal)) continue;
+            var property = key[prefix.Length..];
+            var attr = slot.Attributes.SingleOrDefault(a => a.Name == property);
+            if (!unknown.Remove(key) || attr == null && !OptionalColumnProperties.Contains(property))
+                throw new InvalidOperationException("Неоднозначное свойство восстанавливаемой колонки.");
+            var quote = attr?.Quote ?? slot.Attributes.LastOrDefault()?.Quote ?? '"';
+            var field = new StyleSourceValue(key, property, "", default, quote, null, null, property);
+            if (attr == null) AppendColumnAttribute(appended, field, value);
+            else
+            {
+                ValidateColumnLiteral(field, value);
+                var encoded = Encode(value, quote);
+                if (!TryReadReversibleScalar(encoded, quote, out var decoded) || decoded != value)
+                    throw new InvalidOperationException("Значение колонки не допускает точного восстановления.");
+                if (attr.Value != encoded)
+                    changes.Add(new(attr.ValueSpan.Start - slot.Start, attr.ValueSpan.Length, encoded));
+            }
+        }
+        if (appended.Length > 0) changes.Add(new(slot.AttributeEnd - slot.Start, 0, appended.ToString()));
+        return AxamlPatchWriter.ApplyEdits(tag, changes);
     }
 
     private static void ValidateColumnLiteral(StyleSourceValue field, string value)

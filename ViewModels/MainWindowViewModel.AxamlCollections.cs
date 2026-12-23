@@ -61,7 +61,7 @@ public partial class MainWindowViewModel
         {
             var documentId = ActiveDocumentId;
             yield return CreateActionRow(PropertyGridCategoryData, SourceDataGridColumnsKey, "Columns", "",
-                "Добавление, порядок и свойства колонок исходного AXAML.", "Изменить колонки…", PropertyGridEditorKind.ColumnCollection);
+                "Добавление, удаление, порядок и свойства колонок исходного AXAML.", "Изменить колонки…", PropertyGridEditorKind.ColumnCollection);
             foreach (var field in StyleFields.Where(field => field.DataGridOwner == control.Name))
                 yield return CreateTextRow(PropertyGridCategoryData, field.Id, field.Label, field.Value,
                     "Точечное изменение поддерживаемого свойства колонки AXAML.", value => SaveSourceStyleValue(documentId, field, value));
@@ -102,10 +102,14 @@ public partial class MainWindowViewModel
             throw new InvalidOperationException("Исходный DataGrid изменился. Откройте редактор колонок заново.");
         var current = SourceDataGridColumnFields(grid).ToHashSet(ReferenceEqualityComparer.Instance);
         var draft = new HashSet<string>(StringComparer.Ordinal);
+        var removed = new HashSet<string>(StringComparer.Ordinal);
         if (order != null)
         {
-            if (original.Origins.Ids.Except(order).Any())
-                throw new InvalidOperationException("Удаление колонок через редактор не поддерживается.");
+            foreach (var id in original.Origins.Ids.Except(order))
+            {
+                if (original.DeleteBlockReason(id) is { } reason) throw new InvalidOperationException(reason);
+                removed.Add($"column/{original.Origins.Owner}/{id}/");
+            }
             foreach (var id in order.Except(original.Origins.Ids))
             {
                 if (!original.CanAppend || !AxamlColumnOrder.IsAdded(id))
@@ -113,12 +117,15 @@ public partial class MainWindowViewModel
                 foreach (var field in AxamlStyleValues.DraftFields(original, id)) draft.Add(field.Id);
             }
         }
-        if (changes.Any(change => !current.Contains(change.Field) && !draft.Contains(change.Field.Id)))
+        bool IsRemoved(string key) => removed.Count > 0 && removed.Contains(key[..(key.LastIndexOf('/') + 1)]);
+        if (changes.Any(change => IsRemoved(change.Field.Id) || !current.Contains(change.Field) && !draft.Contains(change.Field.Id)))
             throw new InvalidOperationException("Исходный DataGrid изменился. Откройте редактор колонок заново.");
         var orderChanged = order != null && !original.Origins.Ids.SequenceEqual(order);
         if (!orderChanged && changes.Count == 0) return;
         var candidate = CreateDocumentFileModel();
         candidate.StyleSourceValues = new(candidate.StyleSourceValues ?? new());
+        foreach (var key in candidate.StyleSourceValues.Keys.Where(IsRemoved).ToArray())
+            candidate.StyleSourceValues.Remove(key);
         foreach (var (field, value) in changes) candidate.StyleSourceValues[field.Id] = value;
         if (orderChanged)
         {

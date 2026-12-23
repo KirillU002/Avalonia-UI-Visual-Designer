@@ -502,6 +502,293 @@ internal static partial class Program
             ClickAction(editor, "Применить");
             RequireCapability(Text4C(vm) == full.Replace("Approved\"", "Revised\""), "Column identity changed after owner Redo.");
         });
+
+        static Button ColumnAction(DataGridColumnEditorWindow editor, object id, string action, string owner = "Customers") =>
+            editor.GetVisualDescendants().OfType<Button>().Single(b =>
+                AutomationProperties.GetAutomationId(b) == $"column/{owner}/{id}/{action}");
+
+        static string VisibleColumnId(DataGridColumnEditorWindow editor, string owner, int index) =>
+            editor.GetVisualDescendants().OfType<Button>().Select(AutomationProperties.GetAutomationId).OfType<string>()
+                .Where(id => id.StartsWith($"column/{owner}/") && id.EndsWith("/Delete")).ElementAt(index).Split('/')[2];
+
+        static void Delete(DataGridColumnEditorWindow editor, object id, string owner = "Customers")
+        {
+            Click(ColumnAction(editor, id, "Delete", owner));
+            RequireCapability(!editor.GetVisualDescendants().OfType<Button>().Single(b => Equals(b.Content, "Применить")).IsEnabled &&
+                editor.GetVisualDescendants().OfType<TextBlock>().Any(t => t.Text?.Contains("привязкой") == true),
+                "Deletion did not require explicit confirmation.");
+            Click(ColumnAction(editor, id, "ConfirmDelete", owner));
+        }
+
+        static void ApplyDelete(DataGridColumnEditorWindow editor)
+        {
+            ClickAction(editor, "Применить");
+            if (editor.IsVisible) throw new Exception(string.Join(" ", editor.GetVisualDescendants().OfType<TextBlock>().Select(t => t.Text)));
+        }
+
+        Check("DeleteCancelAndStale", f =>
+        {
+            var vm = f.Vm;
+            var before = vm.ActiveSession.CurrentSnapshot;
+            var editor = OpenColumns(f);
+            Field(editor, 1, "Width").Text = "bad";
+            Click(ColumnAction(editor, 1, "Delete"));
+            Click(ColumnAction(editor, 1, "CancelDelete"));
+            RequireCapability(Field(editor, 1, "Width").Text == "bad", "Cancelling deletion lost the draft.");
+            Delete(editor, 1);
+            ClickAction(editor, "Отмена");
+            RequireCapability(Text4C(vm) == source && vm.ActiveSession.CurrentSnapshot == before, "Cancel changed the document.");
+            editor = OpenColumns(f);
+            Delete(editor, 1);
+            var revised = source.Replace("Enabled", "Selected");
+            Load(f, revised);
+            ClickAction(editor, "Применить");
+            RequireCapability(editor.IsVisible && Text4C(vm) == revised, "A stale deletion changed a reloaded column.");
+            ClickAction(editor, "Отмена");
+        });
+
+        Check("DeleteKeepsOpaqueNeighbours", f =>
+        {
+            var vm = f.Vm;
+            var editor = OpenColumns(f);
+            RequireCapability(!ColumnAction(editor, 0, "Delete").IsEnabled && !ColumnAction(editor, 2, "Delete").IsEnabled,
+                "Foreign attribute or template became removable.");
+            Field(editor, 1, "Width").Text = "bad";
+            Delete(editor, 1);
+            ApplyDelete(editor);
+            var expected = source.Replace("<DataGridCheckBoxColumn Binding=\"{Binding Enabled}\"></DataGridCheckBoxColumn>", "");
+            var patch = vm.CreateActiveAxamlPatch(source);
+            RequireCapability(Text4C(vm) == expected && patch.Edits.Single().NewText == "", "Deletion changed unrelated source.");
+            var conflict = vm.CreateActiveAxamlPatch(source.Replace("Enabled", "External"));
+            RequireCapability(!conflict.CanApply && conflict.ExternalChangeDetected && conflict.Edits.Count == 0,
+                "A conflicting source was overwritten.");
+            vm.MarkAxamlRoundTripSaved(path, expected);
+            GridEditorUndo(vm);
+            RequireCapability(Text4C(vm) == source, "Undo lost a binding, paired tag, template or unknown attribute.");
+            vm.MarkAxamlRoundTripSaved(path, source);
+            GridEditorUndo(vm, redo: true);
+            RequireCapability(Text4C(vm) == expected, "Redo touched the neighbouring template.");
+        });
+
+        Check("DeleteGuardedSyntax", f =>
+        {
+            var xml = MoveDocument("<DataGridTextColumn Name='Referenced'/>",
+                "<DataGridCheckBoxColumn Header='{DynamicResource Header}'/>",
+                "<DataGridTextColumn><!-- keep --></DataGridTextColumn><custom:DataGridTextColumn/>");
+            Load(f, xml);
+            var editor = OpenColumns(f);
+            RequireCapability(Enumerable.Range(0, 4).All(i => !ColumnAction(editor, i, "Delete").IsEnabled),
+                "Named, expression, nested or foreign column became deletable.");
+            ClickAction(editor, "Отмена");
+            foreach (var guard in new[] { "AutoGenerateColumns='True'", "FrozenColumnCount='1'" })
+            {
+                Load(f, MoveDocument("<DataGridTextColumn/>", "", "").Replace("AutoGenerateColumns=\"False\"", guard));
+                editor = OpenColumns(f);
+                RequireCapability(!ColumnAction(editor, 0, "Delete").IsEnabled, "Deletion allowed for " + guard);
+                ClickAction(editor, "Отмена");
+            }
+        });
+
+        Check("DeleteLastAfterScalarAck", f =>
+        {
+            const string tag = "<DataGridTextColumn  Header='A &amp; B'  />";
+            var original = MoveDocument(tag, "", "<!-- tail -->");
+            Load(f, original);
+            var vm = f.Vm;
+            var editor = OpenColumns(f);
+            Field(editor, 0, "Header").Text = "B & C";
+            Field(editor, 0, "Width").Text = "2*";
+            ApplyDelete(editor);
+            var changed = Text4C(vm);
+            vm.MarkAxamlRoundTripSaved(path, changed);
+            editor = OpenColumns(f);
+            Delete(editor, 0);
+            ApplyDelete(editor);
+            var empty = original.Replace(tag, "");
+            RequireCapability(Text4C(vm) == empty, "Deleting the last column removed comments, indentation or the user block.");
+            vm.MarkAxamlRoundTripSaved(path, empty);
+            GridEditorUndo(vm);
+            RequireCapability(Text4C(vm) == changed, "Undo lost earlier changes.");
+            vm.MarkAxamlRoundTripSaved(path, changed);
+            GridEditorUndo(vm);
+            RequireCapability(Text4C(vm) == original, "Undo retained a generated Width or lost original XML.");
+            GridEditorUndo(vm, redo: true);
+            GridEditorUndo(vm, redo: true);
+            RequireCapability(Text4C(vm) == empty, "Redo failed to remove the last column.");
+            vm.MarkAxamlRoundTripSaved(path, empty);
+            GridEditorUndo(vm);
+            GridEditorUndo(vm);
+            RequireCapability(Text4C(vm) == original, "Two undos before ACK used a stale property snapshot.");
+        });
+
+        foreach (var firstDeleted in new[] { 0, 1 })
+        Check("DeleteAdjacentAndBranch" + firstDeleted, f =>
+        {
+            const string tag = "<DataGridTextColumn Header='dup'/>";
+            var original = MoveDocument(tag + tag, "<DataGridCheckBoxColumn/>", "");
+            Load(f, original);
+            var vm = f.Vm;
+            var editor = OpenColumns(f);
+            Delete(editor, firstDeleted);
+            ApplyDelete(editor);
+            var sent = Text4C(vm);
+            var snapshot = vm.ActiveSession.CurrentSnapshot;
+            GridEditorUndo(vm);
+            editor = OpenColumns(f);
+            Delete(editor, 1 - firstDeleted);
+            ApplyDelete(editor);
+            vm.MarkAxamlRoundTripSaved(path, sent, snapshot);
+            RequireCapability(!vm.HasUnsavedChanges && !vm.CreateActiveAxamlPatch().HasChanges, "An equivalent deletion ACK left phantom edits.");
+            editor = OpenColumns(f);
+            Field(editor, firstDeleted, "Header").Text = "survivor";
+            ApplyDelete(editor);
+            RequireCapability(Text4C(vm) == sent.Replace("dup", "survivor"), "Late ACK rebound the wrong twin.");
+            GridEditorUndo(vm);
+            GridEditorUndo(vm);
+            vm.MarkAxamlRoundTripSaved(path, original);
+            editor = OpenColumns(f);
+            Delete(editor, 0);
+            Delete(editor, 1);
+            ApplyDelete(editor);
+            var empty = original.Replace(tag, "");
+            RequireCapability(Text4C(vm) == empty, "Adjacent deletions rewrote a sibling.");
+            vm.MarkAxamlRoundTripSaved(path, empty);
+            GridEditorUndo(vm);
+            RequireCapability(Text4C(vm) == original && vm.CreateActiveAxamlPatch().Edits.Single().NewText == tag + tag,
+                "Adjacent restores must use one VS edit at a shared offset.");
+        });
+
+        Check("DeleteReopenedScopedBinding", f =>
+        {
+            var original = MoveDocument("", "", "");
+            Load(f, original);
+            var editor = OpenColumns(f);
+            var id = AddDraft(editor, "AddText");
+            Field(editor, id, "Binding").Text = "{Binding Title}";
+            ApplyDelete(editor);
+            var vm = f.Vm;
+            var saved = Text4C(vm);
+            RequireCapability(saved.Contains("xmlns:x="), "Missing local XAML binding scope.");
+            Load(f, saved);
+            editor = OpenColumns(f);
+            Delete(editor, 0);
+            ApplyDelete(editor);
+            var empty = Text4C(vm);
+            RequireCapability(!empty.Contains("DataGridTextColumn") && empty.Contains("<!-- KEEP -->"), "Deletion lost surrounding XML.");
+            vm.MarkAxamlRoundTripSaved(path, empty);
+            GridEditorUndo(vm);
+            RequireCapability(Text4C(vm) == saved, "A reopened column lost its local binding scope.");
+        });
+
+        Check("DeleteMovedDraftResetsOrder", f =>
+        {
+            var original = MoveDocument("<DataGridTextColumn Header='A'/>", "", "<!-- end -->");
+            Load(f, original);
+            var vm = f.Vm;
+            var editor = OpenColumns(f);
+            var id = AddDraft(editor, "AddCheckBox");
+            Click(MoveButton(editor, id, true));
+            ApplyDelete(editor);
+            var moved = Text4C(vm);
+            vm.MarkAxamlRoundTripSaved(path, moved);
+            editor = OpenColumns(f);
+            Delete(editor, id);
+            ApplyDelete(editor);
+            RequireCapability(Text4C(vm) == original, "Deleting a moved addition left an empty slot and shifted the original into the suffix.");
+            vm.MarkAxamlRoundTripSaved(path, original);
+            GridEditorUndo(vm);
+            RequireCapability(Text4C(vm) == moved, "Undo lost a moved addition.");
+        });
+
+        Check("DeleteMoveAppendAcrossTemplate", f =>
+        {
+            const string a = "<DataGridTextColumn Header='A'/>";
+            const string b = "<DataGridTextColumn Header='B'/>";
+            const string c = "<DataGridCheckBoxColumn Header='C'/>";
+            const string barrier = "<DataGridTemplateColumn Header='Template'/>";
+            var original = MoveDocument(a, b + barrier, c);
+            Load(f, original);
+            var vm = f.Vm;
+            var editor = OpenColumns(f);
+            Delete(editor, 0);
+            RequireCapability(!MoveButton(editor, 1, false).IsEnabled && !MoveButton(editor, 3, true).IsEnabled,
+                "Deletion allowed movement through a template.");
+            var added = AddDraft(editor, "AddText");
+            Field(editor, added, "Header").Text = "D";
+            Click(MoveButton(editor, added, true));
+            Field(editor, 3, "Width").Text = "oops";
+            ClickAction(editor, "Применить");
+            RequireCapability(editor.IsVisible && Text4C(vm) == original, "Invalid batch partially deleted a column.");
+            Field(editor, 3, "Width").Text = "100";
+            ApplyDelete(editor);
+            var final = Text4C(vm);
+            var headers = XElement.Parse(final).Descendants().Where(e => e.Attribute("Header") != null).Select(e => (string?)e.Attribute("Header"));
+            RequireCapability(headers.SequenceEqual(new[] { "B", "Template", "D", "C" }) && final.Contains(b + barrier) &&
+                final.Contains("<!-- KEEP -->") && final.Contains("Width='100'"), "A mixed operation changed the wrong slot.");
+            vm.MarkAxamlRoundTripSaved(path, final);
+            GridEditorUndo(vm);
+            RequireCapability(Text4C(vm) == original, "Mixed operation was not one exact Undo.");
+            vm.MarkAxamlRoundTripSaved(path, original);
+            GridEditorUndo(vm, redo: true);
+            RequireCapability(Text4C(vm) == final, "Mixed operation Redo changed source.");
+        });
+
+        Check("DeleteToolboxColumnsAndSave", f =>
+        {
+            var original = """
+                <Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                        x:Class="Phase8C6.MainWindow" Width="560" Height="300">
+                  <!-- KEEP -->
+                  <Grid x:Name="Host" />
+                </Window>
+                """.ReplaceLineEndings("\r\n");
+            var folder = Path.Combine(FindRepositoryRoot(), "artifacts", "universal-phase8c6", Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            var file = Path.Combine(folder, "MainWindow.axaml");
+            File.WriteAllText(file, original, new UTF8Encoding(true));
+            var bytes = File.ReadAllBytes(file);
+            OpenGridProject(f, original, file);
+            var vm = f.Vm;
+            var grid = DropGrid(vm, vm.Controls.Single(c => c.Name == "Host").Id);
+            var empty = Text4C(vm);
+            var editor = OpenColumns(f);
+            var extra = AddDraft(editor, "AddCheckBox", grid.Name);
+            Field(editor, extra, "Header", grid.Name).Text = "Remove";
+            var flag = AddBoundColumns(editor, grid.Name);
+            var full = Text4C(vm);
+            editor = OpenColumns(f);
+            Delete(editor, extra, grid.Name);
+            ApplyDelete(editor);
+            var final = Text4C(vm);
+            RequireCapability(!final.Contains("Remove") && final.Contains("{Binding Approved}") && Save(f.Window, file), vm.StatusText);
+            var finalBytes = File.ReadAllBytes(file);
+            editor = OpenColumns(f);
+            var text = VisibleColumnId(editor, grid.Name, 0);
+            Delete(editor, flag, grid.Name);
+            Delete(editor, text, grid.Name);
+            ApplyDelete(editor);
+            RequireCapability(Text4C(vm) == empty && Save(f.Window, file), "The generated block should collapse to the exact original tag.");
+            foreach (var expected in new[] { final, full, empty, original })
+            {
+                GridEditorUndo(vm);
+                RequireCapability(Text4C(vm) == expected && Save(f.Window, file), "Toolbox Undo failed. " + vm.StatusText);
+            }
+            RequireCapability(File.ReadAllBytes(file).SequenceEqual(bytes), "Owner Undo lost BOM or CRLF.");
+            foreach (var expected in new[] { empty, full, final })
+            {
+                GridEditorUndo(vm, redo: true);
+                RequireCapability(Text4C(vm) == expected && Save(f.Window, file), "Toolbox Redo failed. " + vm.StatusText);
+            }
+            RequireCapability(File.ReadAllBytes(file).SequenceEqual(finalBytes), "Saved bytes differ on Redo.");
+            OpenGridProject(f, File.ReadAllText(file), file);
+            var reopened = vm.Controls.Single(c => c.Name == grid.Name);
+            var live = (DataGrid)AxamlPhase4Projection.Create(vm.ActiveAxamlSourceDocument!.SourceMap.ByControlId[reopened.Id],
+                reopened, isDesignMode: true)!;
+            RequireCapability(!vm.HasUnsavedChanges && live.Columns.Count == 2 && live.Columns[0] is DataGridTextColumn &&
+                live.Columns[1] is DataGridCheckBoxColumn, "Reopen did not recover the two surviving native columns.");
+            Console.WriteLine("PHASE8C6_FIXTURE " + Path.GetFileName(folder));
+        });
+
         Check("ToolboxColumnsGridSaveAndRuntime", f =>
         {
             var original = """
@@ -1439,7 +1726,21 @@ internal static partial class Program
         }
         catch (Exception ex) { Console.WriteLine("FAIL Phase8C_VsHostToolboxColumnsIpc: " + ex); failed++; }
 
-        Console.WriteLine($"Phase 8C.5 checks: {passed}/{passed + failed}");
+        try
+        {
+            AssertDeleteGridColumnsIpc((window, vm, index) =>
+            {
+                var name = vm.SelectedControl!.Name;
+                var editor = OpenVsColumns(window, vm, name);
+                Delete(editor, VisibleColumnId(editor, name, index), name);
+                ApplyDelete(editor);
+            });
+            Console.WriteLine("PASS Phase8C_VsHostDeleteIpc");
+            passed++;
+        }
+        catch (Exception ex) { Console.WriteLine("FAIL Phase8C_VsHostDeleteIpc: " + ex); failed++; }
+
+        Console.WriteLine($"Phase 8C.6 checks: {passed}/{passed + failed}");
         return failed == 0 ? 0 : 1;
 
         static string MoveDocument(string a, string b, string c) => $"""

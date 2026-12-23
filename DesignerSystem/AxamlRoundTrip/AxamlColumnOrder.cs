@@ -11,13 +11,23 @@ namespace FormDesigner.DesignerSystem.AxamlRoundTrip;
 // column needs a fresh identity even after Undo branches at the same ordinal.
 // A non-null BlockPrefix records that the entire property element was created
 // by this session, including precisely the whitespace introduced before it.
-internal sealed record AxamlColumnOrigins(string Owner, string[] Ids, int OriginalCount, bool WasSelfClosing, string? BlockPrefix);
+// Physical slots keep comments and whitespace at their original offsets relative
+// to adjacent slots. A deleted tag leaves a hole, not a renumbered sibling.
+internal sealed record AxamlColumnSlot(int Gap, int Segment, string? ProtectedReason,
+    string? Tag, int Start, int AttributeEnd, AxamlAttributeSyntax[] Attributes);
+
+internal sealed record AxamlColumnOrigins(string Owner, string[] Slots, AxamlColumnSlot[] Originals,
+    int LastSegment, string Separator, bool WasSelfClosing, string? BlockPrefix)
+{
+    internal int OriginalCount => Originals.Length;
+    internal string[] Ids { get; } = Slots.Where(id => id != AxamlColumnOrder.Hole).ToArray();
+}
 
 internal sealed class AxamlColumnOrder
 {
-    private readonly int[] _segments;
+    internal const string Hole = "-";
     private readonly AxamlElementSyntax _container;
-    private readonly int _lastSegment;
+    private readonly string? _deleteGuard;
     internal AxamlColumnOrigins Origins { get; }
     internal IReadOnlyList<AxamlElementSyntax> Elements { get; }
     internal bool NeedsBlock => _container.LocalName == "DataGrid";
@@ -40,9 +50,7 @@ internal sealed class AxamlColumnOrder
         // Keep the entire spelling untouched instead of silently moving namespaces.
         var opaqueSlot = slot is { Attributes.Count: > 0 };
         Elements = slot == null || opaqueSlot ? Array.Empty<AxamlElementSyntax>() : slot.Children;
-        Origins = origins ?? new(owner, OriginalIds(Elements.Count), Elements.Count, _container.IsSelfClosing,
-            slot == null ? BlockPrefix(syntax, grid) : null);
-        if (Origins.Ids.Length != Elements.Count) throw new InvalidOperationException("Состав колонок DataGrid изменился.");
+        if (origins != null && origins.Ids.Length != Elements.Count) throw new InvalidOperationException("Состав колонок DataGrid изменился.");
         var hasDisplayIndex = Elements.Any(c => AxamlControlMetadata.HasSourceValue(c, "DisplayIndex"));
         var uri = _container.NamespaceUri;
         if (opaqueSlot)
@@ -56,23 +64,34 @@ internal sealed class AxamlColumnOrder
             recognition.Resolve(uri, nameof(DataGridCheckBoxColumn))?.FrameworkType != typeof(DataGridCheckBoxColumn))
             AppendBlockReason = "Не удалось однозначно определить типы колонок DataGrid в этом пространстве имён.";
         BindingScope = AxamlStyleValues.NewColumnBindingScope(_container);
-        _segments = new int[Elements.Count];
+        _deleteGuard = AppendBlockReason;
+        if (AxamlControlMetadata.HasSourceValue(grid, "FrozenColumnCount") && grid.GetAttributeValue("FrozenColumnCount") != "0")
+            _deleteGuard = "Сначала проверьте число закреплённых колонок в AXAML.";
+        var originals = origins?.Originals ?? new AxamlColumnSlot[Elements.Count];
+        var cursor = _container.ContentStart;
         var segment = 0;
         for (var i = 0; i < Elements.Count; i++)
         {
             var column = Elements[i];
             var type = AxamlTypeRecognition.FrameworkType(column.NamespaceUri, column.LocalName);
-            if (IsAdded(Origins.Ids[i]) && (column.LocalName != TypeName(Origins.Ids[i]) || column.NamespaceUri != uri))
+            if (origins != null && IsAdded(origins.Ids[i]) && (column.LocalName != TypeName(origins.Ids[i]) || column.NamespaceUri != uri))
                 throw new InvalidOperationException("Тип добавленной колонки не соответствует подтверждённому AXAML.");
-            if (hasDisplayIndex || column.NamespaceUri.Length == 0 && !column.LegacyUnqualified ||
-                type != typeof(DataGridTextColumn) && type != typeof(DataGridCheckBoxColumn))
-            {
-                _segments[i] = -1;
-                segment++;
-            }
-            else _segments[i] = segment;
+            if (origins != null) continue;
+            var barrier = hasDisplayIndex || column.NamespaceUri.Length == 0 && !column.LegacyUnqualified ||
+                type != typeof(DataGridTextColumn) && type != typeof(DataGridCheckBoxColumn);
+            var reason = barrier ? "Шаблон, неизвестный тип или заданный DisplayIndex. Редактируйте в AXAML."
+                : AxamlStyleValues.ColumnDeletionReason(syntax, column);
+            var span = column.ElementSpan;
+            originals[i] = new(span.Start - cursor, barrier ? -1 : segment, reason,
+                reason == null ? syntax.Text.Substring(span.Start, span.Length) : null, span.Start,
+                column.Attributes.LastOrDefault()?.FullSpan.End ?? span.Start + 1 + column.Name.Length,
+                reason == null ? column.Attributes.ToArray() : Array.Empty<AxamlAttributeSyntax>());
+            if (barrier) segment++;
+            cursor = span.End;
         }
-        _lastSegment = segment;
+        var prefix = slot == null ? BlockPrefix(syntax, grid) : null;
+        Origins = origins ?? new(owner, OriginalIds(Elements.Count), originals, segment,
+            Separator(syntax, prefix), _container.IsSelfClosing, prefix);
     }
 
     private static bool AllowsExplicitColumns(AxamlElementSyntax grid)
@@ -97,10 +116,21 @@ internal sealed class AxamlColumnOrder
             ? syntax.NewLine + AxamlSyntaxDocument.GetLineIndent(syntax.Text, grid.OpeningTagSpan.Start) + syntax.IndentUnit
             : "";
 
-    private int Segment(int position) => position < _segments.Length ? _segments[position] : _lastSegment;
+    internal AxamlColumnSlot? Original(string id) =>
+        int.TryParse(id, NumberStyles.None, CultureInfo.InvariantCulture, out var index) && index >= 0 &&
+        index < Origins.OriginalCount && index.ToString(CultureInfo.InvariantCulture) == id ? Origins.Originals[index] : null;
 
-    internal bool CanMove(int from, int to, int count) => from >= 0 && from < count && to >= 0 && to < count &&
-        Math.Abs(to - from) == 1 && Segment(from) >= 0 && Segment(from) == Segment(to);
+    internal string? DeleteBlockReason(string id)
+    {
+        if (_deleteGuard != null || IsAdded(id)) return _deleteGuard;
+        return Original(id) is { } original ? original.ProtectedReason : "Не удалось определить исходную колонку.";
+    }
+
+    private int Segment(string id) => IsAdded(id) ? Origins.LastSegment : Original(id)?.Segment ?? -1;
+
+    internal bool CanMove(int from, int to, IReadOnlyList<string> order) =>
+        from >= 0 && from < order.Count && to >= 0 && to < order.Count &&
+        Math.Abs(to - from) == 1 && Segment(order[from]) >= 0 && Segment(order[from]) == Segment(order[to]);
 
     // Like other imported AXAML values, this key belongs only to the session's
     // Undo snapshots. Neither the order nor the IDs are serialized into AXAML.
@@ -109,45 +139,70 @@ internal sealed class AxamlColumnOrder
     internal void WriteOrder(Dictionary<string, string> values, string controlId, IReadOnlyList<string> ids)
     {
         var key = HistoryKey(controlId);
-        if (ids.SequenceEqual(OriginalIds(Origins.OriginalCount))) values.Remove(key);
-        else values[key] = string.Join(",", ids);
+        // Deleting an addition that was moved ahead of an original can
+        // return the entire collection to its initial order and indentation.
+        if (ids.SequenceEqual(OriginalIds(Origins.OriginalCount)))
+        {
+            values.Remove(key);
+            return;
+        }
+        var retained = ids.ToHashSet(StringComparer.Ordinal);
+        var slots = new List<string>();
+        var next = 0;
+        foreach (var old in Origins.Slots.Take(Origins.OriginalCount))
+            slots.Add(retained.Contains(old) ? ids[next++] : Hole);
+        slots.AddRange(ids.Skip(next));
+        values[key] = string.Join(",", slots);
     }
 
     internal AxamlColumnOrigins ReadOrder(string? encoded)
     {
         var originals = OriginalIds(Origins.OriginalCount);
-        var ids = encoded?.Split(',') ?? originals;
-        var unique = ids.ToHashSet(StringComparer.Ordinal);
-        if (unique.Count != ids.Length || !unique.IsSupersetOf(originals) ||
-            ids.Count(IsAdded) != ids.Length - originals.Length || ids.Length > originals.Length && !CanAppend)
+        var slots = encoded?.Split(',') ?? originals;
+        var unique = slots.Where(id => id != Hole).ToHashSet(StringComparer.Ordinal);
+        if (slots.Length < originals.Length || slots.Skip(originals.Length).Contains(Hole) ||
+            unique.Count != slots.Count(id => id != Hole) ||
+            unique.Any(id => IsAdded(id) ? !CanAppend : Original(id) == null) ||
+            originals.Except(unique).Any(id => DeleteBlockReason(id) != null))
             throw new InvalidOperationException("Состав колонок DataGrid изменился. Откройте редактор повторно.");
-        var positions = new Dictionary<string, int>(StringComparer.Ordinal);
-        for (var i = 0; i < Origins.Ids.Length; i++) positions.Add(Origins.Ids[i], i);
-        for (var i = 0; i < ids.Length; i++)
+        for (var i = 0; i < slots.Length; i++)
         {
-            var from = positions.GetValueOrDefault(ids[i], -1);
-            if (from == i) continue;
-            var segment = Segment(i);
-            if (segment < 0 || segment != (from < 0 ? _lastSegment : _segments[from]))
+            if (i < originals.Length && slots[i] == originals[i]) continue;
+            var segment = i < originals.Length ? Origins.Originals[i].Segment : Origins.LastSegment;
+            if (segment < 0 || slots[i] != Hole && segment != Segment(slots[i]))
                 throw new InvalidOperationException("Нельзя перемещать колонки через защищённые элементы DataGrid.Columns.");
         }
-        return Origins with { Ids = ids };
+        return new(Origins.Owner, slots, Origins.Originals, Origins.LastSegment, Origins.Separator,
+            Origins.WasSelfClosing, Origins.BlockPrefix);
     }
 
     internal void ApplyOrder(AxamlSyntaxDocument syntax, string? encoded, List<AxamlTextEdit> edits,
         Func<string, string> createColumn)
     {
         var source = syntax.Text;
-        var target = ReadOrder(encoded).Ids;
-        if (target.SequenceEqual(Origins.Ids)) return;
+        var target = ReadOrder(encoded).Slots;
+        var current = Origins.Slots;
+        if (target.SequenceEqual(current)) return;
 
-        // Fold literal edits into the original column before moving it. Replacing
-        // just the element spans keeps comments, CRLF and indentation between slots.
+        // Walk physical positions, including previously deleted elements. Only
+        // tags participate in edits. Text between original tags belongs to the user.
+        var spans = new AxamlTextSpan[current.Length];
+        var cursor = _container.ContentStart;
+        var index = 0;
         var fragments = new Dictionary<string, string>(StringComparer.Ordinal);
-        for (var i = 0; i < Elements.Count; i++)
+        for (var i = 0; i < current.Length; i++)
         {
-            if (i < target.Length && target[i] == Origins.Ids[i]) continue;
-            var span = Elements[i].ElementSpan;
+            if (i < Origins.OriginalCount) cursor += Origins.Originals[i].Gap;
+            if (current[i] == Hole)
+            {
+                spans[i] = new(cursor, 0);
+                continue;
+            }
+            var span = spans[i] = Elements[index++].ElementSpan;
+            if (i < Origins.OriginalCount && span.Start != cursor)
+                throw new InvalidOperationException("Смещение исходной колонки DataGrid изменилось.");
+            cursor = span.End;
+            if (i < target.Length && target[i] == current[i]) continue;
             var local = new List<AxamlTextEdit>();
             for (var j = edits.Count - 1; j >= 0; j--)
             {
@@ -156,30 +211,31 @@ internal sealed class AxamlColumnOrder
                 local.Add(new(edit.Start - span.Start, edit.Length, edit.NewText));
                 edits.RemoveAt(j);
             }
-            fragments[Origins.Ids[i]] = AxamlPatchWriter.ApplyEdits(source.Substring(span.Start, span.Length), local);
-        }
-        var append = new StringBuilder();
-        var separator = Separator(syntax);
-        for (var i = 0; i < target.Length; i++)
-        {
-            if (i < Elements.Count && target[i] == Origins.Ids[i]) continue;
-            if (!fragments.TryGetValue(target[i], out var text))
-            {
-                if (!IsAdded(target[i])) throw new InvalidOperationException("Не найдена исходная колонка DataGrid.");
-                text = createColumn(target[i]);
-            }
-            if (i >= Elements.Count)
-            {
-                append.Append(separator).Append(text);
-                continue;
-            }
-            var span = Elements[i].ElementSpan;
-            if (source.AsSpan(span.Start, span.Length).SequenceEqual(text)) continue;
-            edits.Add(new(span.Start, span.Length, text));
+            fragments[current[i]] = AxamlPatchWriter.ApplyEdits(source.Substring(span.Start, span.Length), local);
         }
 
-        // The extra slots are always a suffix, even if a later move exchanged
-        // their contents with original columns. Never remove an original slot.
+        // Adjacent holes may reopen at the very same offset. VS accepts a
+        // single replacement there, in document order.
+        var pending = new List<AxamlTextEdit>();
+        void Replace(AxamlTextSpan span, string text)
+        {
+            if (source.AsSpan(span.Start, span.Length).SequenceEqual(text)) return;
+            if (pending.Count > 0 && pending[^1].Start == span.Start && pending[^1].Length == 0)
+                pending[^1] = new(span.Start, span.Length, pending[^1].NewText + text);
+            else pending.Add(new(span.Start, span.Length, text));
+        }
+        var append = new StringBuilder();
+        for (var i = 0; i < target.Length; i++)
+        {
+            if (i < current.Length && target[i] == current[i]) continue;
+            var text = target[i] == Hole ? "" : fragments.TryGetValue(target[i], out var fragment)
+                ? fragment : createColumn(target[i]);
+            if (i >= current.Length) append.Append(Origins.Separator).Append(text);
+            else Replace(spans[i], text);
+        }
+
+        // Only generated suffix slots own the preceding separator. Never
+        // trim original indentation, including whitespace next to an empty slot.
         if (append.Length > 0)
         {
             if (NeedsBlock)
@@ -188,25 +244,56 @@ internal sealed class AxamlColumnOrder
                 WrapBlock(append, _container.Name, prefix);
             }
             if (_container.IsSelfClosing)
-                edits.Add(new(_container.ContentStart - 2, 2, $">{append}</{_container.Name}>"));
+                pending.Add(new(_container.ContentStart - 2, 2, $">{append}</{_container.Name}>"));
             else
             {
                 var end = _container.EndTagSpan.Start;
-                var start = NeedsBlock && Origins.BlockPrefix == "" ? end : AfterContent(source, end);
-                edits.Add(new(start, 0, append.ToString()));
+                var start = NeedsBlock && Origins.BlockPrefix == "" ? end : Math.Max(cursor, AfterContent(source, end));
+                Replace(new(start, 0), append.ToString());
             }
         }
-        else if (target.Length < Elements.Count)
+        else if (target.Length < current.Length)
         {
             if (target.Length == 0 && Origins.BlockPrefix != null)
-                edits.Add(RemoveGeneratedBlock(source, Origins.BlockPrefix));
+                pending.Add(RemoveGeneratedBlock(source, Origins.BlockPrefix));
             else if (Origins.WasSelfClosing && target.Length == 0)
-                edits.Add(new(_container.ContentStart - 1, _container.ElementSpan.End - _container.ContentStart + 1, "/>"));
+                pending.Add(new(_container.ContentStart - 1, _container.ElementSpan.End - _container.ContentStart + 1, "/>"));
             else
             {
-                var start = AfterContent(source, Elements[target.Length].ElementSpan.Start);
-                edits.Add(new(start, Elements[^1].ElementSpan.End - start, ""));
+                var start = spans[target.Length].Start - Origins.Separator.Length;
+                var end = start;
+                for (var i = target.Length; i < spans.Length; i++)
+                {
+                    if (end < _container.ContentStart || spans[i].Start != end + Origins.Separator.Length ||
+                        !source.AsSpan(end, Origins.Separator.Length).SequenceEqual(Origins.Separator))
+                        throw new InvalidOperationException("Разделитель добавленных колонок DataGrid изменился.");
+                    end = spans[i].End;
+                }
+                Replace(new(start, end - start), "");
             }
+        }
+        // A late ACK may have deleted the other of two adjacent identical
+        // tags. Keep the new IDs in the projection without sending VS a
+        // replace-with-self or a delete/insert pair with no textual effect.
+        for (var i = 0; i < pending.Count;)
+        {
+            var first = i++;
+            while (i < pending.Count && pending[i].Start == pending[i - 1].End) i++;
+            var start = pending[first].Start;
+            var length = pending[i - 1].End - start;
+            var offset = 0;
+            for (var j = first; j < i; j++)
+            {
+                var part = pending[j].NewText;
+                if (offset + part.Length > length || !source.AsSpan(start + offset, part.Length).SequenceEqual(part))
+                {
+                    offset = -1;
+                    break;
+                }
+                offset += part.Length;
+            }
+            if (offset != length)
+                for (var j = first; j < i; j++) edits.Add(pending[j]);
         }
     }
 
@@ -275,11 +362,11 @@ internal sealed class AxamlColumnOrder
         return end;
     }
 
-    private string Separator(AxamlSyntaxDocument syntax)
+    private string Separator(AxamlSyntaxDocument syntax, string? blockPrefix)
     {
         var text = syntax.Text;
         if (NeedsBlock)
-            return Origins.BlockPrefix is { Length: > 0 } prefix ? prefix + syntax.IndentUnit : "";
+            return blockPrefix is { Length: > 0 } prefix ? prefix + syntax.IndentUnit : "";
         if (_container.IsSelfClosing || !text.AsSpan(_container.ContentStart, _container.EndTagSpan.Start - _container.ContentStart).Contains('\n'))
             return "";
         var indent = Elements.Count == 0

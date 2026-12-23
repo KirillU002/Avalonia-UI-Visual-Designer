@@ -319,8 +319,8 @@ public partial class MainWindowViewModel
         if(!patch.CanApply)throw new InvalidOperationException("Undo AXAML отклонён: "+string.Join("; ",patch.Diagnostics.Select(d=>d.Details)));
         _activeAxamlRoundTripDocument=ImportAxamlProjection(_axamlBufferSource,model,patch);
     }
-    // Undo followed by a fresh insertion can reproduce the acknowledged XML
-    // with a different draft ID. Only reconcile after verifying an empty patch
+    // Branching after an insert or deleting the other of two identical tags
+    // can reproduce acknowledged XML with different IDs. Require an empty patch
     // and identical non-source state. Never match columns by header or position.
     private static bool EquivalentColumnSnapshot(string? saved, DesignerDocumentFileModel current)
     {
@@ -330,7 +330,7 @@ public partial class MainWindowViewModel
         if (old?.StyleSourceValues is not { } previous || !values.Any(pair =>
             pair.Key.StartsWith("column-order/", StringComparison.Ordinal) &&
             previous.TryGetValue(pair.Key, out var order) && order != pair.Value &&
-            pair.Value.Split(',').Any(AxamlColumnOrder.IsAdded))) return false;
+            pair.Value.Split(',').Any(id => id == AxamlColumnOrder.Hole || AxamlColumnOrder.IsAdded(id)))) return false;
         old.StyleSourceValues = values;
         return JsonSerializer.Serialize(old, JsonOptions) == JsonSerializer.Serialize(current, JsonOptions);
     }

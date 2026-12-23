@@ -46,30 +46,34 @@ public partial class DataGridColumnEditorWindow : Window
         var document = owner.ActiveDocumentId;
         var columns = owner.SourceDataGridColumnOrder(dataGrid);
         var order = columns?.Origins.Ids.ToList() ?? new List<string>();
-        var groups = new Dictionary<string, (TextBlock Heading, string Type, Button Up, Button Down)>();
-        var edits = new List<(StyleSourceValue Field, TextBox Input)>();
+        var groups = new Dictionary<string, (TextBlock Heading, string Type, Button Up, Button Down, Button Delete)>();
+        var edits = new List<(string ColumnId, StyleSourceValue Field, TextBox Input)>();
+        string? pendingDelete = null;
         var list = new StackPanel { Spacing = 16 };
-        var fieldsByColumn = fields.ToLookup(f => f.Id[..(f.Id.LastIndexOf('/') + 1)]);
-        for (var index = 0; index < order.Count; index++)
-        {
-            var id = order[index];
-            AddBlock(id, columns!.Elements[index].Name, fieldsByColumn[$"column/{columns.Origins.Owner}/{id}/"]);
-        }
 
-        void AddBlock(string id, string type, IEnumerable<StyleSourceValue> properties)
+        void AddBlock(string id, string type, IEnumerable<StyleSourceValue> properties, bool draft = false)
         {
             var prefix = $"column/{columns!.Origins.Owner}/{id}/";
             var heading = new TextBlock { VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center, FontWeight = Avalonia.Media.FontWeight.SemiBold };
             var up = new Button { Content = "↑ Вверх" };
             var down = new Button { Content = "↓ Вниз" };
+            var reason = draft ? null : columns!.DeleteBlockReason(id);
+            var delete = new Button { Content = "Удалить", IsEnabled = reason == null };
             AutomationProperties.SetAutomationId(up, prefix + "MoveUp");
             AutomationProperties.SetAutomationId(down, prefix + "MoveDown");
+            AutomationProperties.SetAutomationId(delete, prefix + "Delete");
             up.Click += (_, _) => Move(id, -1);
             down.Click += (_, _) => Move(id, 1);
-            groups.Add(id, (heading, type, up, down));
-            var arrows = new StackPanel { Spacing = 6, Orientation = Avalonia.Layout.Orientation.Horizontal, Children = { up, down } };
-            DockPanel.SetDock(arrows, Dock.Right);
-            var block = new StackPanel { Spacing = 5, Children = { new DockPanel { Children = { arrows, heading } } } };
+            delete.Click += (_, _) => RequestDelete(id, prefix);
+            groups.Add(id, (heading, type, up, down, delete));
+            var buttons = new StackPanel { Spacing = 6, Orientation = Avalonia.Layout.Orientation.Horizontal, Children = { up, down, delete } };
+            DockPanel.SetDock(buttons, Dock.Right);
+            var block = new StackPanel { Spacing = 5, Children = { new DockPanel { Children = { buttons, heading } } } };
+            if (reason != null)
+            {
+                ToolTip.SetTip(delete, reason);
+                block.Children.Add(new TextBlock { Text = reason, TextWrapping = Avalonia.Media.TextWrapping.Wrap });
+            }
             foreach (var field in properties)
             {
                 var input = new TextBox { Text = field.Value };
@@ -83,23 +87,19 @@ public partial class DataGridColumnEditorWindow : Window
                         "IsReadOnly" or "IsVisible" => "Не задано · True или False",
                         _ => "Не задано · текст заголовка"
                     };
-                edits.Add((field, input));
+                edits.Add((id, field, input));
                 var label = new TextBlock { Text = field.Property, Width = 165, VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center };
                 DockPanel.SetDock(label, Dock.Left);
                 block.Children.Add(new DockPanel { Children = { label, input } });
             }
             list.Children.Add(block);
         }
-        RefreshOrder();
-        var canMove = groups.Values.Any(g => g.Up.IsEnabled || g.Down.IsEnabled);
-        var apply = new Button { Content = "Применить", IsEnabled = fields.Count > 0 || canMove };
+        var apply = new Button { Content = "Применить" };
         var cancel = new Button { Content = "Отмена" };
         var addText = new Button { Content = "+ Текст", IsEnabled = columns?.CanAppend == true };
         var addCheck = new Button { Content = "+ Флажок", IsEnabled = columns?.CanAppend == true };
         AutomationProperties.SetAutomationId(addText, $"column/{columns?.Origins.Owner}/AddText");
         AutomationProperties.SetAutomationId(addCheck, $"column/{columns?.Origins.Owner}/AddCheckBox");
-        addText.Click += (_, _) => Append(false);
-        addCheck.Click += (_, _) => Append(true);
         var toolbar = new StackPanel
         {
             Orientation = Avalonia.Layout.Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 0, 0, 12),
@@ -118,12 +118,23 @@ public partial class DataGridColumnEditorWindow : Window
                         : " Для этого контекста задайте Binding в AXAML."),
             TextWrapping = Avalonia.Media.TextWrapping.Wrap
         };
-        var footer = new StackPanel { Spacing = 6, Children = { help, error, actions } };
+        var confirmation = new StackPanel { Spacing = 6, IsVisible = false };
+        var footer = new StackPanel { Spacing = 6, Children = { help, error, confirmation, actions } };
         DockPanel.SetDock(footer, Dock.Bottom);
+        var fieldsByColumn = fields.ToLookup(f => f.Id[..(f.Id.LastIndexOf('/') + 1)]);
+        for (var index = 0; index < order.Count; index++)
+        {
+            var id = order[index];
+            AddBlock(id, columns!.Elements[index].Name, fieldsByColumn[$"column/{columns.Origins.Owner}/{id}/"]);
+        }
+        RefreshOrder();
         Content = new DockPanel { Margin = new Thickness(20), Children = { toolbar, footer, new ScrollViewer { Content = list } } };
+        addText.Click += (_, _) => Append(false);
+        addCheck.Click += (_, _) => Append(true);
         cancel.Click += (_, _) => Close();
         apply.Click += (_, _) =>
         {
+            if (pendingDelete != null) return;
             try
             {
                 var changes = edits.Where(e => e.Field.Value != (e.Input.Text ?? ""))
@@ -139,11 +150,10 @@ public partial class DataGridColumnEditorWindow : Window
 
         void Append(bool checkBox)
         {
-            if (columns?.CanAppend != true) return;
+            if (pendingDelete != null || columns?.CanAppend != true) return;
             var id = AxamlColumnOrder.NewId(checkBox);
             order.Add(id);
-            AddBlock(id, AxamlColumnOrder.TypeName(id), AxamlStyleValues.DraftFields(columns, id));
-            apply.IsEnabled = true;
+            AddBlock(id, AxamlColumnOrder.TypeName(id), AxamlStyleValues.DraftFields(columns, id), draft: true);
             RefreshOrder();
             list.UpdateLayout();
             list.Children[^1].BringIntoView();
@@ -153,12 +163,56 @@ public partial class DataGridColumnEditorWindow : Window
         {
             var from = order.IndexOf(id);
             var to = from + step;
-            if (columns?.CanMove(from, to, order.Count) != true) return;
+            if (pendingDelete != null || columns?.CanMove(from, to, order) != true) return;
             (order[from], order[to]) = (order[to], order[from]);
             list.Children.Move(from, to);
             RefreshOrder();
             list.UpdateLayout();
             groups[id].Heading.BringIntoView();
+        }
+
+        void RequestDelete(string id, string prefix)
+        {
+            if (pendingDelete != null || !groups.TryGetValue(id, out var group) || !group.Delete.IsEnabled) return;
+            pendingDelete = id;
+            list.IsEnabled = toolbar.IsEnabled = apply.IsEnabled = false;
+            var confirm = new Button { Content = "Подтвердить" };
+            var keep = new Button { Content = "Отмена удаления" };
+            AutomationProperties.SetAutomationId(confirm, prefix + "ConfirmDelete");
+            AutomationProperties.SetAutomationId(keep, prefix + "CancelDelete");
+            confirm.Click += (_, _) => FinishDelete(id, true);
+            keep.Click += (_, _) => FinishDelete(id, false);
+            confirmation.Children.Add(new TextBlock
+            {
+                Text = $"Удалить колонку «{group.Heading.Text}» вместе с её привязкой и настройками? AXAML изменится только после нажатия «Применить».",
+                TextWrapping = Avalonia.Media.TextWrapping.Wrap
+            });
+            confirmation.Children.Add(new StackPanel
+            {
+                Orientation = Avalonia.Layout.Orientation.Horizontal, Spacing = 8, Children = { confirm, keep }
+            });
+            confirmation.IsVisible = true;
+            keep.Focus();
+        }
+
+        void FinishDelete(string id, bool remove)
+        {
+            if (pendingDelete != id) return;
+            pendingDelete = null;
+            confirmation.IsVisible = false;
+            confirmation.Children.Clear();
+            list.IsEnabled = toolbar.IsEnabled = true;
+            if (remove)
+            {
+                var index = order.IndexOf(id);
+                order.RemoveAt(index);
+                list.Children.RemoveAt(index);
+                groups.Remove(id);
+                edits.RemoveAll(e => e.ColumnId == id);
+                error.Text = "";
+            }
+            else groups[id].Delete.Focus();
+            RefreshOrder();
         }
 
         void RefreshOrder()
@@ -167,9 +221,11 @@ public partial class DataGridColumnEditorWindow : Window
             {
                 var group = groups[order[i]];
                 group.Heading.Text = $"{i + 1}. {group.Type}";
-                group.Up.IsEnabled = columns!.CanMove(i, i - 1, order.Count);
-                group.Down.IsEnabled = columns.CanMove(i, i + 1, order.Count);
+                group.Up.IsEnabled = columns!.CanMove(i, i - 1, order);
+                group.Down.IsEnabled = columns.CanMove(i, i + 1, order);
             }
+            apply.IsEnabled = columns != null && (edits.Count > 0 || !order.SequenceEqual(columns.Origins.Ids)
+                || groups.Values.Any(g => g.Up.IsEnabled || g.Down.IsEnabled || g.Delete.IsEnabled));
         }
     }
 
