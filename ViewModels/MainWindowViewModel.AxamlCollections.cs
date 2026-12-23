@@ -61,7 +61,7 @@ public partial class MainWindowViewModel
         {
             var documentId = ActiveDocumentId;
             yield return CreateActionRow(PropertyGridCategoryData, SourceDataGridColumnsKey, "Columns", "",
-                "Проверяемые локальные значения колонок исходного AXAML.", "Изменить колонки…", PropertyGridEditorKind.ColumnCollection);
+                "Добавление, порядок и свойства колонок исходного AXAML.", "Изменить колонки…", PropertyGridEditorKind.ColumnCollection);
             foreach (var field in StyleFields.Where(field => field.DataGridOwner == control.Name))
                 yield return CreateTextRow(PropertyGridCategoryData, field.Id, field.Label, field.Value,
                     "Точечное изменение поддерживаемого свойства колонки AXAML.", value => SaveSourceStyleValue(documentId, field, value));
@@ -94,22 +94,35 @@ public partial class MainWindowViewModel
         => SaveSourceDataGridColumnDraft(documentId, grid, SourceDataGridColumnOrder(grid), null, changes);
 
     internal void SaveSourceDataGridColumnDraft(string documentId, DesignControlModel grid, AxamlColumnOrder? original,
-        IReadOnlyList<int>? order, IReadOnlyList<(StyleSourceValue Field, string Value)> changes)
+        IReadOnlyList<string>? order, IReadOnlyList<(StyleSourceValue Field, string Value)> changes)
     {
         // Validate the captured syntax revision even for a move without scalar edits.
-        var current = SourceDataGridColumnFields(grid).ToHashSet(ReferenceEqualityComparer.Instance);
         if (ActiveDocumentId != documentId || IsBusy || !Controls.Contains(grid) || original == null
-            || !ReferenceEquals(original, SourceDataGridColumnOrder(grid))
-            || changes.Any(change => !current.Contains(change.Field)))
+            || !ReferenceEquals(original, SourceDataGridColumnOrder(grid)))
             throw new InvalidOperationException("Исходный DataGrid изменился. Откройте редактор колонок заново.");
-        var moved = order != null && !original.Origins.Ids.SequenceEqual(order);
-        if (!moved && changes.Count == 0) return;
+        var current = SourceDataGridColumnFields(grid).ToHashSet(ReferenceEqualityComparer.Instance);
+        var draft = new HashSet<string>(StringComparer.Ordinal);
+        if (order != null)
+        {
+            if (original.Origins.Ids.Except(order).Any())
+                throw new InvalidOperationException("Удаление колонок через редактор не поддерживается.");
+            foreach (var id in order.Except(original.Origins.Ids))
+            {
+                if (!original.CanAppend || !AxamlColumnOrder.IsAdded(id))
+                    throw new InvalidOperationException("Нельзя добавить колонку в исходный DataGrid.");
+                foreach (var field in AxamlStyleValues.DraftFields(original, id)) draft.Add(field.Id);
+            }
+        }
+        if (changes.Any(change => !current.Contains(change.Field) && !draft.Contains(change.Field.Id)))
+            throw new InvalidOperationException("Исходный DataGrid изменился. Откройте редактор колонок заново.");
+        var orderChanged = order != null && !original.Origins.Ids.SequenceEqual(order);
+        if (!orderChanged && changes.Count == 0) return;
         var candidate = CreateDocumentFileModel();
         candidate.StyleSourceValues = new(candidate.StyleSourceValues ?? new());
         foreach (var (field, value) in changes) candidate.StyleSourceValues[field.Id] = value;
-        if (moved)
+        if (orderChanged)
         {
-            AxamlColumnOrder.WriteOrder(candidate.StyleSourceValues, grid.Id, order!);
+            original.WriteOrder(candidate.StyleSourceValues, grid.Id, order!);
             // Compare against the open projection, not the last ACK. A preceding
             // unsent edit may already have made the two columns byte-identical.
             if (AxamlStyleValues.Edits(_activeAxamlRoundTripDocument!, candidate).Count == 0)

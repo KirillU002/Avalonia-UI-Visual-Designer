@@ -8418,6 +8418,11 @@ public partial class MainWindowViewModel : ObservableObject
                 resetHistory: false,
                 refreshEditorSurfaces: false);
 
+            // AXAML import supplies DTO defaults such as "Normal". ApplyDocument
+            // normalizes them for the editor. Use the same representation as Save
+            // so reading the first patch cannot make an untouched import dirty.
+            if (IsAxamlRoundTripDocument && reason == "ApplyWorkspace" && !form.IsDirty)
+                form.CurrentSnapshot = form.SavedSnapshot = JsonSerializer.Serialize(CreateDocumentFileModel(), JsonOptions);
             var currentSnapshot = string.IsNullOrWhiteSpace(form.CurrentSnapshot)
                 ? JsonSerializer.Serialize(CreateDocumentFileModel(), JsonOptions)
                 : form.CurrentSnapshot;

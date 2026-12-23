@@ -202,11 +202,327 @@ internal static partial class Program
             RequireCapability(Text4C(f.Vm) == source, "One Undo did not reverse both columns.");
         });
 
+        Check("AppendTwoColumnsAndUndo", f =>
+        {
+            const string header = "А & Б \"итог\"";
+            var vm = f.Vm;
+            var before = vm.ActiveSession.CurrentSnapshot;
+            RequireCapability(Text4C(vm) == source && !vm.HasUnsavedChanges && vm.ActiveSession.CurrentSnapshot == before,
+                "Reading the initial AXAML patch changed the loaded snapshot.");
+            var owner = vm.SelectedControl!.Id;
+            var editor = OpenColumns(f);
+            var first = AddDraft(editor, "AddText");
+            Field(editor, first, "Header").Text = header;
+            Field(editor, first, "Binding").Text = "{Binding Title}";
+            Field(editor, first, "Width").Text = "2*";
+            Field(editor, first, "IsReadOnly").Text = "True";
+            var second = AddDraft(editor, "AddCheckBox");
+            Field(editor, second, "Header").Text = header;
+            Field(editor, second, "Binding").Text = "{Binding Approved}";
+            Field(editor, second, "Width").Text = "125";
+            Field(editor, second, "IsVisible").Text = "False";
+            RequireCapability(Text4C(vm) == source && !vm.HasUnsavedChanges && vm.ActiveSession.CurrentSnapshot == before,
+                "An append wrote through before Apply.");
+            ClickAction(editor, "Применить");
+            RequireCapability(!editor.IsVisible, "A valid pair of new columns was rejected.");
+            var changed = Text4C(vm);
+            var edit = vm.CreateActiveAxamlPatch(source).Edits.Single();
+            RequireCapability(edit.Length == 0 && changed.Remove(edit.Start, edit.NewText.Length) == source,
+                "The append changed existing XML, opaque templates, comments or whitespace.");
+            var columns = XElement.Parse(changed).Descendants().Single(e => e.Name.LocalName == "DataGrid.Columns").Elements().ToArray();
+            RequireCapability(columns.Length == 5 && columns[2].Name.LocalName == "DataGridTemplateColumn" &&
+                columns[3].Attribute("Binding")?.Value == "{Binding Title}" && columns[4].Attribute("Binding")?.Value == "{Binding Approved}",
+                "The appended bindings were lost or their order changed.");
+            vm.MarkAxamlRoundTripSaved(path, changed);
+            var native = (DataGrid)AxamlPhase4Projection.Create(vm.ActiveAxamlSourceDocument!.SourceMap.ByControlId[owner],
+                vm.SelectedControl!, isDesignMode: true)!;
+            RequireCapability(vm.SelectedControl?.Id == owner && native.Columns.Count == 5 && native.Columns[2] is DataGridTemplateColumn &&
+                native.Columns[3] is DataGridTextColumn { IsReadOnly: true, Width.IsStar: true, Width.Value: 2 } &&
+                native.Columns[4] is DataGridCheckBoxColumn { IsVisible: false, Width.IsAbsolute: true, Width.Value: 125 } &&
+                Equals(native.Columns[3].Header, header) && Equals(native.Columns[4].Header, header),
+                "The projected native columns do not match the applied batch.");
+            editor = OpenColumns(f);
+            RequireCapability(Field(editor, first, "Binding").Text == "{Binding Title}" && Field(editor, second, "Binding").Text == "{Binding Approved}",
+                "Reopening the Inspector after ACK confused the two same-header columns.");
+            ClickAction(editor, "Отмена");
+            GridEditorUndo(vm);
+            RequireCapability(Text4C(vm) == source, "One Undo did not restore the original AXAML after appending two columns.");
+            vm.MarkAxamlRoundTripSaved(path, source);
+            GridEditorUndo(vm, redo: true);
+            RequireCapability(Text4C(vm) == changed, "Redo after the Undo ACK did not restore the exact appended XML.");
+        });
+        Check("AppendInvalidBatch", f =>
+        {
+            var editor = OpenColumns(f);
+            Field(editor, 0, "Header").Text = "Имя";
+            var first = AddDraft(editor, "AddCheckBox");
+            Field(editor, first, "Width").Text = "-1";
+            ClickAction(editor, "Применить");
+            RequireCapability(editor.IsVisible && Text4C(f.Vm) == source, "Invalid width partially applied the append.");
+            Field(editor, first, "Width").Text = "90";
+            Field(editor, first, "Binding").Text = "{StaticResource Unsupported}";
+            ClickAction(editor, "Применить");
+            RequireCapability(editor.IsVisible && Text4C(f.Vm) == source, "An unsupported binding was written as source.");
+            Field(editor, first, "Binding").Text = "{Binding Active}";
+            ClickAction(editor, "Применить");
+            var changed = Text4C(f.Vm);
+            var columns = XElement.Parse(changed).Descendants().Single(e => e.Name.LocalName == "DataGrid.Columns").Elements().ToArray();
+            RequireCapability(!editor.IsVisible && columns.Length == 4 && columns[0].Attribute("Header")?.Value == "Имя" &&
+                columns[3].Attribute("Width")?.Value == "90" && columns[3].Attribute("Binding")?.Value == "{Binding Active}",
+                "Correcting the invalid draft lost an edit or added a duplicate column.");
+            f.Vm.MarkAxamlRoundTripSaved(path, changed);
+            GridEditorUndo(f.Vm);
+            RequireCapability(Text4C(f.Vm) == source, "Undo split the append and the existing column edit.");
+        });
+        Check("AppendCancel", f =>
+        {
+            var before = f.Vm.ActiveSession.CurrentSnapshot;
+            var editor = OpenColumns(f);
+            var first = AddDraft(editor, "AddText");
+            Field(editor, first, "Header").Text = "Черновик";
+            ClickAction(editor, "Отмена");
+            RequireCapability(!editor.IsVisible && f.Vm.ActiveSession.CurrentSnapshot == before && Text4C(f.Vm) == source &&
+                !f.Vm.HasUnsavedChanges, "Cancel committed the draft column.");
+        });
+        Check("AppendStaleEditor", f =>
+        {
+            var stale = OpenColumns(f);
+            var staleId = AddDraft(stale, "AddText");
+            Field(stale, staleId, "Header").Text = "Stale";
+            var other = OpenColumns(f);
+            var otherId = AddDraft(other, "AddCheckBox");
+            Field(other, otherId, "Header").Text = "Accepted";
+            ClickAction(other, "Применить");
+            var accepted = Text4C(f.Vm);
+            RequireCapability(!other.IsVisible && accepted.Contains("Accepted"), "The second editor did not append its column.");
+            f.Vm.MarkAxamlRoundTripSaved(path, accepted);
+            ClickAction(stale, "Применить");
+            RequireCapability(stale.IsVisible && Text4C(f.Vm) == accepted && !f.Vm.HasUnsavedChanges,
+                "An obsolete draft reused the new column ID or appended another column.");
+            ClickAction(stale, "Отмена");
+        });
+
         const string nameColumn = "<DataGridTextColumn Header='Item' Binding='{Binding Name}' Width='110'  custom:Unknown=\"KEEP\" />";
         const string flagColumn = "<DataGridCheckBoxColumn Header=\"Item\" Binding=\"{Binding Enabled}\"></DataGridCheckBoxColumn>";
         const string codeColumn = "<DataGridTextColumn Header='Item' Width='70' Binding='{Binding Code}'/>";
         var originalOrder = MoveDocument(nameColumn, flagColumn, codeColumn);
         var movedOrder = MoveDocument(flagColumn, codeColumn, nameColumn);
+
+        Check("AppendBeforeAckBranch", f =>
+        {
+            var vm = f.Vm;
+            var editor = OpenColumns(f);
+            var first = AddDraft(editor, "AddText");
+            Field(editor, first, "Binding").Text = "{Binding Title}";
+            ClickAction(editor, "Применить");
+            var sent = Text4C(vm);
+            var snapshot = vm.ActiveSession.CurrentSnapshot;
+            GridEditorUndo(vm);
+            RequireCapability(Text4C(vm) == source, "Undo before ACK did not discard the new column.");
+            editor = OpenColumns(f);
+            var second = AddDraft(editor, "AddCheckBox");
+            Field(editor, second, "Header").Text = "Active";
+            ClickAction(editor, "Применить");
+            var pending = Text4C(vm);
+            RequireCapability(first != second && pending.Contains("<DataGridCheckBoxColumn Header=\"Active\" />") &&
+                vm.CreateActiveAxamlPatch(source.Replace("Note", "Test")) is { ExternalChangeDetected: true, Edits.Count: 0 },
+                "The draft reused an obsolete column ID or ignored a changed file.");
+            var rejected = false;
+            try { vm.MarkAxamlRoundTripSaved(path, pending, snapshot); }
+            catch (InvalidOperationException) { rejected = true; }
+            RequireCapability(rejected && Text4C(vm) == pending, "Accepted an ACK for a different insertion.");
+            vm.MarkAxamlRoundTripSaved(path, sent, snapshot);
+            RequireCapability(Text4C(vm) == pending && vm.HasUnsavedChanges, "An old ACK changed the new column type or binding.");
+            vm.MarkAxamlRoundTripSaved(path, pending);
+            editor = OpenColumns(f);
+            RequireCapability(Field(editor, second, "Header").Text == "Active" && Field(editor, second, "Binding").Text == "",
+                "Reopening an appended column after a branched ACK restored the wrong draft.");
+            ClickAction(editor, "Отмена");
+            GridEditorUndo(vm);
+            RequireCapability(Text4C(vm) == source, "Undo after a branched ACK left an inserted tag.");
+        });
+        Check("AppendEquivalentAck", f =>
+        {
+            var vm = f.Vm;
+            var editor = OpenColumns(f);
+            var first = AddDraft(editor, "AddText");
+            ClickAction(editor, "Применить");
+            var sent = Text4C(vm);
+            var snapshot = vm.ActiveSession.CurrentSnapshot;
+            GridEditorUndo(vm);
+            editor = OpenColumns(f);
+            var second = AddDraft(editor, "AddText");
+            ClickAction(editor, "Применить");
+            vm.MarkAxamlRoundTripSaved(path, sent, snapshot);
+            RequireCapability(first != second && Text4C(vm) == sent && !vm.CreateActiveAxamlPatch().HasChanges && !vm.HasUnsavedChanges,
+                "A byte-identical ACK on a new branch left a phantom dirty document.");
+            editor = OpenColumns(f);
+            Field(editor, second, "Header").Text = "Live";
+            ClickAction(editor, "Применить");
+            RequireCapability(Text4C(vm).Contains("Header=\"Live\""), "The identical ACK orphaned the current editor ID.");
+            GridEditorUndo(vm);
+            RequireCapability(!vm.HasUnsavedChanges, "Undo failed to reach the acknowledged state.");
+            GridEditorUndo(vm);
+            editor = OpenColumns(f);
+            var third = AddDraft(editor, "AddText");
+            ClickAction(editor, "Применить");
+            RequireCapability(third != second && Text4C(vm) == sent && !vm.HasUnsavedChanges,
+                "Recreating the saved column after Undo left a phantom dirty document.");
+        });
+        Check("AppendReorderAndPendingFields", f =>
+        {
+            var vm = f.Vm;
+            const string original = "<Window xmlns='https://github.com/avaloniaui'><DataGrid Name='Customers'>" +
+                "<DataGrid.Columns><DataGridTextColumn Header='Left'/><!-- KEEP --></DataGrid.Columns></DataGrid></Window>";
+            Load(f, original);
+            var editor = OpenColumns(f);
+            var id = AddDraft(editor, "AddCheckBox");
+            Field(editor, id, "Width").Text = "80";
+            Click(MoveButton(editor, id, up: true));
+            ClickAction(editor, "Применить");
+            var sent = Text4C(vm);
+            var snapshot = vm.ActiveSession.CurrentSnapshot;
+            RequireCapability(sent == original.Replace("<DataGridTextColumn Header='Left'/><!-- KEEP -->",
+                "<DataGridCheckBoxColumn Width=\"80\" /><!-- KEEP --><DataGridTextColumn Header='Left'/>"),
+                "Moving a draft lost the original tag or comment.");
+            editor = OpenColumns(f);
+            Field(editor, id, "Header").Text = "Ready";
+            Field(editor, id, "Binding").Text = "{Binding Ready}";
+            ClickAction(editor, "Применить");
+            var pending = Text4C(vm);
+            vm.MarkAxamlRoundTripSaved(path, sent, snapshot);
+            RequireCapability(Text4C(vm) == pending && pending.Contains("Width=\"80\" Header=\"Ready\" xmlns:x=") &&
+                pending.Contains("x:CompileBindings=\"False\" Binding=\"{Binding Ready}\""),
+                "Pending fields changed order after ACK.");
+            vm.MarkAxamlRoundTripSaved(path, pending);
+            GridEditorUndo(vm);
+            RequireCapability(Text4C(vm) == sent, "Undo of late properties changed the inserted tag.");
+            GridEditorUndo(vm);
+            RequireCapability(Text4C(vm) == original, "Undo swallowed a comment or removed the wrong column.");
+            vm.MarkAxamlRoundTripSaved(path, original);
+            GridEditorUndo(vm, redo: true);
+            GridEditorUndo(vm, redo: true);
+            RequireCapability(Text4C(vm) == pending, "Redo after the ACK changed the pending column.");
+        });
+        Check("AppendEmptyAndNamespace", f =>
+        {
+            foreach (var slot in new[] { "<a:DataGrid.Columns  />", "<a:DataGrid.Columns>\r\n    <!-- Empty -->\r\n  </a:DataGrid.Columns>" })
+            {
+                var original = "<UserControl xmlns='https://github.com/avaloniaui' xmlns:a='https://github.com/avaloniaui'>" +
+                    "<DataGrid Name='Customers'>\r\n  " + slot + "\r\n</DataGrid></UserControl>";
+                Load(f, original);
+                var editor = OpenColumns(f);
+                var id = AddDraft(editor, "AddText");
+                Field(editor, id, "Binding").Text = "{Binding Title}";
+                ClickAction(editor, "Применить");
+                var changed = Text4C(f.Vm);
+                RequireCapability(!editor.IsVisible && changed.Contains("<a:DataGridTextColumn xmlns:x=\"http://schemas.microsoft.com/winfx/2006/xaml\" x:CompileBindings=\"False\" Binding=\"{Binding Title}\" />"),
+                    "The column did not inherit the collection prefix.");
+                f.Vm.MarkAxamlRoundTripSaved(path, changed);
+                GridEditorUndo(f.Vm);
+                RequireCapability(Text4C(f.Vm) == original, "Undo changed the original empty collection syntax.");
+                f.Vm.MarkAxamlRoundTripSaved(path, original);
+                GridEditorUndo(f.Vm, redo: true);
+                RequireCapability(Text4C(f.Vm) == changed, "Redo changed the prefixed collection.");
+            }
+        });
+        Check("AppendGuardedScopes", f =>
+        {
+            Load(f, source.Replace("Binding='{Binding Name}'", "DisplayIndex='0'"));
+            var editor = OpenColumns(f);
+            RequireCapability(!AddButton(editor, "AddText").IsEnabled && !AddButton(editor, "AddCheckBox").IsEnabled,
+                "Explicit DisplayIndex did not block insertion.");
+            ClickAction(editor, "Отмена");
+            var compiled = source.Replace("<Window ", "<Window xmlns:x='http://schemas.microsoft.com/winfx/2006/xaml' x:CompileBindings='True' ");
+            Load(f, compiled);
+            editor = OpenColumns(f);
+            var id = AddDraft(editor, "AddCheckBox");
+            RequireCapability(!editor.GetVisualDescendants().OfType<TextBox>().Any(b =>
+                AutomationProperties.GetAutomationId(b) == $"column/Customers/{id}/Binding"),
+                "A binding editor was offered in a compiled context.");
+            Field(editor, id, "Header").Text = "Safe";
+            ClickAction(editor, "Применить");
+            var edit = f.Vm.CreateActiveAxamlPatch(compiled).Edits.Single();
+            RequireCapability(edit.Length == 0 && edit.NewText.Trim() == "<DataGridCheckBoxColumn Header=\"Safe\" />",
+                "The append altered the typed binding context.");
+        });
+        Check("AppendOwnerIsolationAndPrefixConflict", f =>
+        {
+            const string original = """
+                <Window xmlns="https://github.com/avaloniaui" xmlns:x="urn:custom">
+                  <StackPanel>
+                    <DataGrid Name="Other"><DataGrid.Columns><DataGridTextColumn Header='Id'/></DataGrid.Columns></DataGrid>
+                    <DataGrid Name="Customers"><DataGrid.Columns><DataGridTextColumn Header='Id'/></DataGrid.Columns></DataGrid>
+                  </StackPanel>
+                </Window>
+                """;
+            Load(f, original);
+            var vm = f.Vm;
+            var editor = OpenColumns(f);
+            var id = AddDraft(editor, "AddText");
+            Field(editor, id, "Binding").Text = "{Binding Code}";
+            ClickAction(editor, "Применить");
+            var patch = vm.CreateActiveAxamlPatch(original);
+            var insert = patch.Edits.Single();
+            RequireCapability(insert.Length == 0 && insert.Start == original.LastIndexOf("</DataGrid.Columns>", StringComparison.Ordinal) &&
+                insert.NewText == "<DataGridTextColumn xmlns:x1=\"http://schemas.microsoft.com/winfx/2006/xaml\" x1:CompileBindings=\"False\" Binding=\"{Binding Code}\" />",
+                "The append changed the wrong grid or reused a foreign x prefix.");
+            var snapshot = vm.ActiveSession.CurrentSnapshot;
+            vm.SelectedControl!.Name = "Clients";
+            vm.MarkAxamlRoundTripSaved(path, patch.PatchedText, snapshot);
+            var renamed = patch.PatchedText.Replace("Customers", "Clients");
+            RequireCapability(Text4C(vm) == renamed, "The new column did not follow its renamed owner.");
+            vm.MarkAxamlRoundTripSaved(path, renamed);
+            editor = OpenColumns(f);
+            Field(editor, id, "Width").Text = "100";
+            ClickAction(editor, "Применить");
+            RequireCapability(Text4C(vm) == renamed.Replace("Code}\"", "Code}\" Width=\"100\""),
+                "The added column lost its identity across the owner rename.");
+            GridEditorUndo(vm);
+            GridEditorUndo(vm);
+            GridEditorUndo(vm);
+            RequireCapability(Text4C(vm) == original, "Undo affected the other grid or lost the original namespace.");
+        });
+        Check("AppendSaveAndCompileFixture", f =>
+        {
+            var original = """
+                <Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                        x:Class="Phase8C3.MainWindow" Width="560" Height="300">
+                  <DataGrid x:Name="Customers" AutoGenerateColumns="False">
+                    <DataGrid.Columns>
+                      <!-- Client fields -->
+                    </DataGrid.Columns>
+                  </DataGrid>
+                </Window>
+                """.ReplaceLineEndings("\r\n");
+            var folder = Path.Combine(FindRepositoryRoot(), "artifacts", "universal-phase8c3", Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            var file = Path.Combine(folder, "MainWindow.axaml");
+            var encoding = new UTF8Encoding(true);
+            File.WriteAllText(file, original, encoding);
+            var bytes = File.ReadAllBytes(file);
+            var imported = new AxamlImportService().Import(original, file);
+            imported.RoundTripDocument.SetTextEncoding(encoding);
+            f.Vm.LoadAxamlImportedDocument(imported, file);
+            f.Vm.SelectSingleControl(f.Vm.Controls.Single(c => c.Name == "Customers"));
+            var editor = OpenColumns(f);
+            var text = AddDraft(editor, "AddText");
+            Field(editor, text, "Header").Text = "Title";
+            Field(editor, text, "Binding").Text = "{Binding Title}";
+            var flag = AddDraft(editor, "AddCheckBox");
+            Field(editor, flag, "Header").Text = "Approved";
+            Field(editor, flag, "Binding").Text = "{Binding Approved}";
+            ClickAction(editor, "Применить");
+            RequireCapability(!editor.IsVisible && Save(f.Window, file), "Save failed. " + f.Vm.StatusText);
+            var changed = File.ReadAllBytes(file);
+            RequireCapability(!bytes.SequenceEqual(changed) && File.ReadAllText(file).Contains("<!-- Client fields -->"),
+                "No appended tags on disk or a missing comment.");
+            GridEditorUndo(f.Vm);
+            RequireCapability(Save(f.Window, file) && File.ReadAllBytes(file).SequenceEqual(bytes), "Append/Undo changed BOM or CRLF.");
+            GridEditorUndo(f.Vm, redo: true);
+            RequireCapability(Save(f.Window, file) && File.ReadAllBytes(file).SequenceEqual(changed), "Append/Redo did not reproduce the saved file.");
+            Console.WriteLine("PHASE8C3_FIXTURE " + Path.GetFileName(folder));
+        });
 
         Check("MoveIdenticalBeforeAck", f =>
         {
@@ -264,24 +580,17 @@ internal static partial class Program
             imported.RoundTripDocument.SetTextEncoding(encoding);
             f.Vm.LoadAxamlImportedDocument(imported, file);
             f.Vm.SelectSingleControl(f.Vm.Controls.Single(c => c.Name == "Customers"));
-            bool Save()
-            {
-                var save = (Task<bool>)typeof(MainWindow).GetMethod("SaveAxamlDocumentToPathAsync",
-                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.Invoke(f.Window, new object[] { file })!;
-                Pump(save);
-                return save.GetAwaiter().GetResult();
-            }
             var editor = OpenColumns(f);
             Click(MoveButton(editor, 1, up: true));
             ClickAction(editor, "Применить");
-            RequireCapability(Save() && File.ReadAllText(file) == MoveDocument(flagColumn, nameColumn, codeColumn),
+            RequireCapability(Save(f.Window, file) && File.ReadAllText(file) == MoveDocument(flagColumn, nameColumn, codeColumn),
                 "Standalone Save failed after reorder. " + f.Vm.StatusText);
             GridEditorUndo(f.Vm);
-            RequireCapability(Save() && File.ReadAllBytes(file).SequenceEqual(originalBytes), "Undo/Save changed source bytes.");
+            RequireCapability(Save(f.Window, file) && File.ReadAllBytes(file).SequenceEqual(originalBytes), "Undo/Save changed source bytes.");
             GridEditorUndo(f.Vm, redo: true);
             var external = MoveDocument(codeColumn, flagColumn, nameColumn);
             File.WriteAllText(file, external, encoding);
-            RequireCapability(!Save() && File.ReadAllText(file) == external, "Standalone overwrote an externally reordered document.");
+            RequireCapability(!Save(f.Window, file) && File.ReadAllText(file) == external, "Standalone overwrote an externally reordered document.");
         });
         Check("MoveDelayedAckAndConflict", f =>
         {
@@ -503,7 +812,31 @@ internal static partial class Program
         }
         catch (Exception ex) { Console.WriteLine("FAIL Phase8C_VsHostMoveIpc: " + ex); failed++; }
 
-        Console.WriteLine($"Phase 8C.2 checks: {passed}/{passed + failed}");
+        try
+        {
+            const string ipc = "<Window xmlns='https://github.com/avaloniaui' xmlns:custom='urn:fixture'>" +
+                "<DataGrid Name='Customers'><DataGrid.Columns><!-- KEEP --><DataGridTextColumn custom:Unknown=\"KEEP\"/>" +
+                "</DataGrid.Columns></DataGrid></Window>";
+            var vm = GridFirstVm();
+            try
+            {
+                AssertAxamlIpcEdits(vm, ipc, new[] { ("Customers", "AddText", "<DataGridTextColumn />"),
+                    ("Customers", "AddCheckBox", "<DataGridCheckBoxColumn />") }, (window, name, action, tag) =>
+                    {
+                        var editor = OpenVsColumns(window, vm, name);
+                        Click(AddButton(editor, action));
+                        ClickAction(editor, "Применить");
+                        RequireCapability(!editor.IsVisible && vm.CreateActiveAxamlPatch().Edits.Single() is { Length: 0 } edit &&
+                            edit.NewText == tag, "VsHost did not submit one minimal insertion for " + action);
+                    }, ipc.Replace("</DataGrid.Columns>", "<DataGridTextColumn /><DataGridCheckBoxColumn /></DataGrid.Columns>"));
+            }
+            finally { Dispose5AProfileVm(vm); }
+            Console.WriteLine("PASS Phase8C_VsHostAppendIpc");
+            passed++;
+        }
+        catch (Exception ex) { Console.WriteLine("FAIL Phase8C_VsHostAppendIpc: " + ex); failed++; }
+
+        Console.WriteLine($"Phase 8C.3 checks: {passed}/{passed + failed}");
         return failed == 0 ? 0 : 1;
 
         static string MoveDocument(string a, string b, string c) => $"""
@@ -515,6 +848,14 @@ internal static partial class Program
               </DataGrid.Columns></DataGrid>
             </Window>
             """.ReplaceLineEndings("\r\n");
+
+        static bool Save(MainWindow window, string file)
+        {
+            var save = (Task<bool>)typeof(MainWindow).GetMethod("SaveAxamlDocumentToPathAsync",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.Invoke(window, new object[] { file })!;
+            Pump(save);
+            return save.GetAwaiter().GetResult();
+        }
 
         static void Load(PointerFixture f, string text)
         {
@@ -618,13 +959,28 @@ internal static partial class Program
             return editor;
         }
 
-        static TextBox Field(DataGridColumnEditorWindow editor, int index, string property) =>
+        static string AddDraft(DataGridColumnEditorWindow editor, string action)
+        {
+            static IEnumerable<string> Keys(DataGridColumnEditorWindow window) =>
+                window.GetVisualDescendants().OfType<TextBox>().Select(AutomationProperties.GetAutomationId)
+                    .OfType<string>().Where(k => k.StartsWith("column/Customers/") && k.EndsWith("/Header"))
+                    .Select(k => k.Split('/')[2]);
+            var before = Keys(editor).ToArray();
+            Click(AddButton(editor, action));
+            return Keys(editor).Except(before).Single();
+        }
+
+        static TextBox Field(DataGridColumnEditorWindow editor, object index, string property) =>
             editor.GetVisualDescendants().OfType<TextBox>().Single(b =>
                 AutomationProperties.GetAutomationId(b) == $"column/Customers/{index}/{property}");
 
-        static Button MoveButton(DataGridColumnEditorWindow editor, int index, bool up) =>
+        static Button MoveButton(DataGridColumnEditorWindow editor, object index, bool up) =>
             editor.GetVisualDescendants().OfType<Button>().Single(b =>
                 AutomationProperties.GetAutomationId(b) == $"column/Customers/{index}/" + (up ? "MoveUp" : "MoveDown"));
+
+        static Button AddButton(DataGridColumnEditorWindow editor, string action) =>
+            editor.GetVisualDescendants().OfType<Button>().Single(b =>
+                AutomationProperties.GetAutomationId(b) == "column/Customers/" + action);
 
         static void ClickAction(DataGridColumnEditorWindow editor, string caption) =>
             Click(editor.GetVisualDescendants().OfType<Button>().Single(b => Equals(b.Content, caption)));

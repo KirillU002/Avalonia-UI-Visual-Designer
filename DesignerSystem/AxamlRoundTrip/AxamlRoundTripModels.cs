@@ -165,7 +165,7 @@ public sealed class AxamlRoundTripDocument
     public AxamlTypeRecognition Recognition { get; internal set; } = new();
     private Dictionary<AxamlElementSyntax, AxamlColumnOrigins>? _columnOrigins;
     internal bool HasColumnOrigins => _columnOrigins != null;
-    public AxamlStyleValues StyleCatalog => _styleCatalog ??= AxamlStyleValues.Read(Syntax, _columnOrigins);
+    public AxamlStyleValues StyleCatalog => _styleCatalog ??= AxamlStyleValues.Read(Syntax, _columnOrigins, Recognition);
     public AxamlSyntaxDocument Syntax { get; private set; }
     public AxamlSourceMap SourceMap { get; private set; }
     public AxamlCapabilityReport CapabilityReport { get; private set; }
@@ -191,13 +191,13 @@ public sealed class AxamlRoundTripDocument
             var original = columns.Origins.Owner;
             var order = model.StyleSourceValues?.GetValueOrDefault(AxamlColumnOrder.HistoryKey(current.ControlId));
             if (order is null && original == AxamlStyleValues.DataGridName(current.Element)) continue;
-            (_columnOrigins ??= new()).Add(current.Element, new(original, columns.ReadOrder(order)));
+            (_columnOrigins ??= new()).Add(current.Element, columns.ReadOrder(order));
             _styleCatalog = null;
         }
 
         // Only attributes introduced by our patches may disappear on Undo.
         foreach (var field in StyleCatalog.Fields)
-            if (field.DataGridOwner != null && (baseline.GeneratedColumnAttributes.Contains(field.Id) ||
+            if (field.DataGridOwner != null && (field.IsAddedColumnProperty || baseline.GeneratedColumnAttributes.Contains(field.Id) ||
                 baseline.StyleCatalog.MissingColumnAttributes.ContainsKey(field.Id) &&
                 model.StyleSourceValues?.ContainsKey(field.Id) == true))
                 GeneratedColumnAttributes.Add(field.Id);

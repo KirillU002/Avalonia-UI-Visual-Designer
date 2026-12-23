@@ -153,6 +153,12 @@ public partial class MainWindowViewModel
         finally{_isHistorySuspended=suspended;_isStructureTreeRefreshSuspended=false;}
         RebuildStructureTree();NotifyDesignerStateChanged();CommitGridEditorUndoBatch();
         _axamlProjectionSnapshot=_currentSnapshot;
+        if (!patch.HasChanges && EquivalentColumnSnapshot(_savedSnapshot, candidate))
+        {
+            _savedSnapshot = _currentSnapshot;
+            PersistActiveFormDocumentState(refreshProjectViews: false);
+            RaiseDocumentStateProperties();
+        }
         OnPropertyChanged(nameof(ActiveAxamlCapabilityReport));return true;
     }
     private DesignerDocumentFileModel AxamlCandidate()=>CreateDocumentFileModel();
@@ -313,6 +319,22 @@ public partial class MainWindowViewModel
         if(!patch.CanApply)throw new InvalidOperationException("Undo AXAML отклонён: "+string.Join("; ",patch.Diagnostics.Select(d=>d.Details)));
         _activeAxamlRoundTripDocument=ImportAxamlProjection(_axamlBufferSource,model,patch);
     }
+    // Undo followed by a fresh insertion can reproduce the acknowledged XML
+    // with a different draft ID. Only reconcile after verifying an empty patch
+    // and identical non-source state. Never match columns by header or position.
+    private static bool EquivalentColumnSnapshot(string? saved, DesignerDocumentFileModel current)
+    {
+        if (string.IsNullOrEmpty(saved) || current.StyleSourceValues is not { } values ||
+            !values.Keys.Any(k => k.StartsWith("column-order/", StringComparison.Ordinal))) return false;
+        var old = JsonSerializer.Deserialize<DesignerDocumentFileModel>(saved, JsonOptions);
+        if (old?.StyleSourceValues is not { } previous || !values.Any(pair =>
+            pair.Key.StartsWith("column-order/", StringComparison.Ordinal) &&
+            previous.TryGetValue(pair.Key, out var order) && order != pair.Value &&
+            pair.Value.Split(',').Any(AxamlColumnOrder.IsAdded))) return false;
+        old.StyleSourceValues = values;
+        return JsonSerializer.Serialize(old, JsonOptions) == JsonSerializer.Serialize(current, JsonOptions);
+    }
+
     private void AcknowledgeAxamlStructure(string path,string text,string? snapshot)
     {
         using var stage=FormDesigner.Services.LayoutDropProfile.Stage("AXAML.AcknowledgeSynchronization");
@@ -347,6 +369,7 @@ public partial class MainWindowViewModel
             var live=CreateDocumentFileModel();var pending=_axamlPatchWriter.CreatePatch(updated,live,fragmentFactory:CreateAxamlDescriptorFragment);
             if(!pending.CanApply)throw new InvalidOperationException("Изменения после ACK требуют перезагрузки документа.");
             working=ImportAxamlProjection(updated,live,pending);
+            if (!pending.HasChanges && EquivalentColumnSnapshot(snapshot, live)) snapshot = _currentSnapshot;
         }
         if(updated.SourcePath!=path)updated.ReplaceSource(path,updated.Syntax,updated.SourceMap,updated.CapabilityReport);
         if(working.SourcePath!=path)working.ReplaceSource(path,working.Syntax,working.SourceMap,working.CapabilityReport);

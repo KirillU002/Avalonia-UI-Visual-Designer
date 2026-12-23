@@ -11,6 +11,8 @@ public sealed record StyleSourceValue(string Id, string Label, string Value, Axa
 {
     // An existing Header="" also has an empty value span.
     internal AxamlTextSpan? ColumnAttributeSpan { get; init; }
+    internal bool IsAddedColumnProperty { get; init; }
+    internal string BindingScope { get; init; } = "";
 }
 
 // Only direct Window declarations participate. Paths are local to the fixed Styles/Resources
@@ -41,7 +43,8 @@ public sealed partial class AxamlStyleValues
 
     public static AxamlStyleValues Read(AxamlSyntaxDocument syntax) => Read(syntax, null);
 
-    internal static AxamlStyleValues Read(AxamlSyntaxDocument syntax, IReadOnlyDictionary<AxamlElementSyntax, AxamlColumnOrigins>? columnOwners)
+    internal static AxamlStyleValues Read(AxamlSyntaxDocument syntax, IReadOnlyDictionary<AxamlElementSyntax, AxamlColumnOrigins>? columnOwners,
+        AxamlTypeRecognition? recognition = null)
     {
         var result = new AxamlStyleValues();
         var root = syntax.Root;
@@ -49,7 +52,7 @@ public sealed partial class AxamlStyleValues
         if (!application && !Is(root,"Window"))
         {
             if (root.LocalName is "UserControl" or "Window" && AxamlControlMetadata.IsFrameworkNamespace(root))
-                result.ReadDataGridColumnValues(syntax, columnOwners);
+                result.ReadDataGridColumnValues(syntax, columnOwners, recognition);
             return result;
         }
         var resourcesSlot = application ? "Application.Resources" : "Window.Resources";
@@ -96,7 +99,7 @@ public sealed partial class AxamlStyleValues
         if (!application)
         {
             result.ReadItemTemplateValues(syntax);
-            result.ReadDataGridColumnValues(syntax, columnOwners);
+            result.ReadDataGridColumnValues(syntax, columnOwners, recognition);
         }
         var ambiguous = result.Fields.GroupBy(f => f.Id).Where(g => g.Count() > 1).Select(g => g.Key).ToHashSet();
         result.Fields.RemoveAll(f => ambiguous.Contains(f.Id));

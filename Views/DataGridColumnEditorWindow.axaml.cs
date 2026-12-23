@@ -45,14 +45,19 @@ public partial class DataGridColumnEditorWindow : Window
         Title = dataGrid.Name + " · Колонки AXAML";
         var document = owner.ActiveDocumentId;
         var columns = owner.SourceDataGridColumnOrder(dataGrid);
-        var order = columns?.Origins.Ids.ToList() ?? new List<int>();
-        var groups = new Dictionary<int, (TextBlock Heading, string Type, Button Up, Button Down)>();
+        var order = columns?.Origins.Ids.ToList() ?? new List<string>();
+        var groups = new Dictionary<string, (TextBlock Heading, string Type, Button Up, Button Down)>();
         var edits = new List<(StyleSourceValue Field, TextBox Input)>();
         var list = new StackPanel { Spacing = 16 };
         var fieldsByColumn = fields.ToLookup(f => f.Id[..(f.Id.LastIndexOf('/') + 1)]);
         for (var index = 0; index < order.Count; index++)
         {
             var id = order[index];
+            AddBlock(id, columns!.Elements[index].Name, fieldsByColumn[$"column/{columns.Origins.Owner}/{id}/"]);
+        }
+
+        void AddBlock(string id, string type, IEnumerable<StyleSourceValue> properties)
+        {
             var prefix = $"column/{columns!.Origins.Owner}/{id}/";
             var heading = new TextBlock { VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center, FontWeight = Avalonia.Media.FontWeight.SemiBold };
             var up = new Button { Content = "↑ Вверх" };
@@ -61,11 +66,11 @@ public partial class DataGridColumnEditorWindow : Window
             AutomationProperties.SetAutomationId(down, prefix + "MoveDown");
             up.Click += (_, _) => Move(id, -1);
             down.Click += (_, _) => Move(id, 1);
-            groups.Add(id, (heading, columns.Elements[index].Name, up, down));
+            groups.Add(id, (heading, type, up, down));
             var arrows = new StackPanel { Spacing = 6, Orientation = Avalonia.Layout.Orientation.Horizontal, Children = { up, down } };
             DockPanel.SetDock(arrows, Dock.Right);
             var block = new StackPanel { Spacing = 5, Children = { new DockPanel { Children = { arrows, heading } } } };
-            foreach (var field in fieldsByColumn[prefix])
+            foreach (var field in properties)
             {
                 var input = new TextBox { Text = field.Value };
                 AutomationProperties.SetAutomationId(input, field.Id);
@@ -74,6 +79,7 @@ public partial class DataGridColumnEditorWindow : Window
                     input.Watermark = field.Property switch
                     {
                         "Width" => "Не задано · Auto, 120, 2*, SizeToCells или SizeToHeader",
+                        "Binding" => "Не задано · {Binding Name}",
                         "IsReadOnly" or "IsVisible" => "Не задано · True или False",
                         _ => "Не задано · текст заголовка"
                     };
@@ -88,18 +94,32 @@ public partial class DataGridColumnEditorWindow : Window
         var canMove = groups.Values.Any(g => g.Up.IsEnabled || g.Down.IsEnabled);
         var apply = new Button { Content = "Применить", IsEnabled = fields.Count > 0 || canMove };
         var cancel = new Button { Content = "Отмена" };
+        var addText = new Button { Content = "+ Текст", IsEnabled = columns?.CanAppend == true };
+        var addCheck = new Button { Content = "+ Флажок", IsEnabled = columns?.CanAppend == true };
+        AutomationProperties.SetAutomationId(addText, $"column/{columns?.Origins.Owner}/AddText");
+        AutomationProperties.SetAutomationId(addCheck, $"column/{columns?.Origins.Owner}/AddCheckBox");
+        addText.Click += (_, _) => Append(false);
+        addCheck.Click += (_, _) => Append(true);
+        var toolbar = new StackPanel
+        {
+            Orientation = Avalonia.Layout.Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 0, 0, 12),
+            Children = { addText, addCheck }
+        };
+        DockPanel.SetDock(toolbar, Dock.Top);
         var actions = new StackPanel { Orientation = Avalonia.Layout.Orientation.Horizontal, Spacing = 8, Children = { apply, cancel } };
         var error = new TextBlock { TextWrapping = Avalonia.Media.TextWrapping.Wrap };
         var help = new TextBlock
         {
-            Text = columns?.HasDisplayIndex == true ? "Порядок задан через DisplayIndex. Измените его в AXAML."
-                : !apply.IsEnabled ? "У исходных колонок нет однозначных редактируемых значений."
-                : "Можно менять местами соседние текстовые колонки и флажки. Шаблоны и неизвестные колонки остаются на месте. Пустые поля «Не задано» не добавляются в AXAML.",
+            Text = columns?.HasDisplayIndex == true ? "Порядок задан через DisplayIndex. Добавляйте и перемещайте колонки в AXAML."
+                : columns?.CanAppend != true ? "Для добавления нужен именованный DataGrid с одним доступным блоком DataGrid.Columns."
+                : "Шаблоны и неизвестные колонки остаются на месте. Пустые поля «Не задано» не добавляются в AXAML."
+                    + (columns.CanAddBinding ? " Для новых привязок используется обычный Binding без компиляции."
+                        : " Для этого контекста задайте Binding в AXAML."),
             TextWrapping = Avalonia.Media.TextWrapping.Wrap
         };
         var footer = new StackPanel { Spacing = 6, Children = { help, error, actions } };
         DockPanel.SetDock(footer, Dock.Bottom);
-        Content = new DockPanel { Margin = new Avalonia.Thickness(20), Children = { footer, new ScrollViewer { Content = list } } };
+        Content = new DockPanel { Margin = new Thickness(20), Children = { toolbar, footer, new ScrollViewer { Content = list } } };
         cancel.Click += (_, _) => Close();
         apply.Click += (_, _) =>
         {
@@ -116,11 +136,23 @@ public partial class DataGridColumnEditorWindow : Window
             catch (InvalidOperationException failure) { error.Text = failure.Message; }
         };
 
-        void Move(int id, int step)
+        void Append(bool checkBox)
+        {
+            if (columns?.CanAppend != true) return;
+            var id = AxamlColumnOrder.NewId(checkBox);
+            order.Add(id);
+            AddBlock(id, AxamlColumnOrder.TypeName(id), AxamlStyleValues.DraftFields(columns, id));
+            apply.IsEnabled = true;
+            RefreshOrder();
+            list.UpdateLayout();
+            list.Children[^1].BringIntoView();
+        }
+
+        void Move(string id, int step)
         {
             var from = order.IndexOf(id);
             var to = from + step;
-            if (columns?.CanMove(from, to) != true) return;
+            if (columns?.CanMove(from, to, order.Count) != true) return;
             (order[from], order[to]) = (order[to], order[from]);
             list.Children.Move(from, to);
             RefreshOrder();
@@ -134,8 +166,8 @@ public partial class DataGridColumnEditorWindow : Window
             {
                 var group = groups[order[i]];
                 group.Heading.Text = $"{i + 1}. {group.Type}";
-                group.Up.IsEnabled = columns!.CanMove(i, i - 1);
-                group.Down.IsEnabled = columns.CanMove(i, i + 1);
+                group.Up.IsEnabled = columns!.CanMove(i, i - 1, order.Count);
+                group.Down.IsEnabled = columns.CanMove(i, i + 1, order.Count);
             }
         }
     }
