@@ -125,6 +125,12 @@ public sealed class ProjectDocumentService
 
         foreach (var source in document.BindingSources)
         {
+            // Controls have new IDs but still reference the original source at this point.
+            if (source.CrudOwnerGridId is { } ownerId)
+                source.CrudOwnerGridId = controlIdMap.TryGetValue(ownerId, out var ownerCopy)
+                    && document.Controls.Any(c => c.Id == ownerCopy && c.Type == DesignerControlTypes.DataGrid && c.BindingSourceId == source.Id)
+                    ? ownerCopy : string.Empty;
+
             if (string.IsNullOrWhiteSpace(source.Id))
                 source.Id = Guid.NewGuid().ToString("N");
             else if (bindingSourceIdMap.TryGetValue(source.Id, out var remappedId))

@@ -135,6 +135,19 @@
                      Foreground="#1D4ED8"
                      FontSize="12"
                      TextWrapping="Wrap"/>
+          <WrapPanel IsVisible="{Binding IsLocalLayout}">
+            <StackPanel Margin="0,0,14,0" Spacing="3">
+              <TextBlock Classes="field-label" Text="Основная таблица для изменения и удаления"/>
+              <ComboBox x:Name="CrudOwnerPicker" Width="305" HorizontalAlignment="Left"
+                        ItemsSource="{Binding CrudOwners}" SelectedItem="{Binding SelectedCrudOwner, Mode=TwoWay}"
+                        PlaceholderText="Выберите таблицу заново"
+                        ToolTip.Tip="Изменение и удаление используют строку, выбранную в этой таблице. В автоматическом режиме выбор общий, а при индивидуальных колонках используется первая таблица."/>
+            </StackPanel>
+            <CheckBox x:Name="RestoreColumnsToggle" IsVisible="{Binding CanRestoreSourceColumns}"
+                      IsChecked="{Binding RestoreSourceColumns, Mode=TwoWay}" VerticalAlignment="Center"
+                      Content="Вернуть колонки источника"
+                      ToolTip.Tip="После применения только эта таблица вернётся к колонкам источника. Локальные правки в этом окне будут отброшены."/>
+          </WrapPanel>
           <TextBlock x:Name="EditorError" Foreground="#991B1B" TextWrapping="Wrap"/>
         </StackPanel>
 
@@ -172,6 +185,7 @@
 
     <Grid Grid.Row="1"
           ColumnDefinitions="340,*"
+          IsEnabled="{Binding !RestoreSourceColumns}"
           IsVisible="{Binding HasBindingSource}">
       <Border Classes="card">
         <Grid RowDefinitions="Auto,Auto,Auto,*">

@@ -10,15 +10,48 @@ public partial class MainWindowViewModel
 {
     internal bool UsesLocalGridColumns(DesignControlModel grid) =>
         !IsAxamlRoundTripDocument && grid.Type == DesignerControlTypes.DataGrid && !string.IsNullOrEmpty(grid.BindingSourceId) &&
-        (grid.DataGridColumns != null || Controls.Any(other => other.Id != grid.Id &&
+        (grid.DataGridColumns != null || GetBindingSource(grid.BindingSourceId)?.CrudOwnerGridId != null ||
+            Controls.Any(other => other.Id != grid.Id &&
             other.Type == DesignerControlTypes.DataGrid && other.BindingSourceId == grid.BindingSourceId));
 
-    // Legacy projects intentionally share the source's CRUD selection until a
-    // local layout is saved. The first grid in document order owns CRUD then.
+    // Only the implicit policy follows document order. Explicit ownership
+    // survives renames, reordering and reverting all column layouts.
     private bool UsesSourceSelection(DesignControlModel grid)
     {
-        var peers = Controls.Where(c => c.Type == DesignerControlTypes.DataGrid && c.BindingSourceId == grid.BindingSourceId);
+        if (GetBindingSource(grid.BindingSourceId)?.CrudOwnerGridId is { } owner)
+            return owner.Length != 0 && owner == grid.Id;
+        var peers = GridsForSource(grid.BindingSourceId);
         return peers.FirstOrDefault()?.Id == grid.Id || !peers.Any(c => c.DataGridColumns != null);
+    }
+
+    internal IEnumerable<DesignControlModel> GridsForSource(string sourceId) =>
+        Controls.Where(c => c.Type == DesignerControlTypes.DataGrid && c.BindingSourceId == sourceId);
+
+    private void CheckRemovedGridOwner(string gridId, string sourceId)
+    {
+        var source = GetBindingSource(sourceId);
+        if (source?.CrudOwnerGridId == null) return;
+        var remaining = GridsForSource(sourceId).ToList();
+        if (remaining.Count == 0) source.CrudOwnerGridId = null;
+        else if (source.CrudOwnerGridId == gridId && remaining.All(g => g.Id != gridId))
+            source.CrudOwnerGridId = string.Empty;
+    }
+
+    private static BindingSourceFileModel CopyGridSource(BindingSourceModel source, List<DesignControlModel> selection)
+    {
+        var file = ToBindingSourceFileModel(source);
+        if (file.CrudOwnerGridId is { Length: > 0 } id && !selection.Any(c => c.Id == id && c.BindingSourceId == source.Id))
+            file.CrudOwnerGridId = string.Empty;
+        return file;
+    }
+
+    private static void RemapGridOwners(IEnumerable<BindingSourceModel> newSources,
+        IReadOnlyDictionary<string, DesignControlModel> copies)
+    {
+        foreach (var source in newSources)
+            if (source.CrudOwnerGridId is { Length: > 0 } owner)
+                source.CrudOwnerGridId = copies.TryGetValue(owner, out var copy) && copy.BindingSourceId == source.Id &&
+                    copy.Type == DesignerControlTypes.DataGrid ? copy.Id : string.Empty;
     }
 
     internal IReadOnlyList<BindingFieldModel> GetGridColumns(DesignControlModel grid)
@@ -30,25 +63,50 @@ public partial class MainWindowViewModel
 
     private void EnsureLocalGridColumnsExportable()
     {
+        static void ValidateOwner(string sourceName, string? owner, IEnumerable<string> ids)
+        {
+            if (owner != null && ids.Any() && (owner.Length == 0 || ids.Count(id => id == owner) != 1))
+                throw new InvalidOperationException($"Для источника «{sourceName}» заново выберите основную таблицу в редакторе колонок.");
+        }
+        foreach (var source in BindingSources.Where(s => s.CrudOwnerGridId != null))
+            ValidateOwner(source.Name, source.CrudOwnerGridId, GridsForSource(source.Id).Select(g => g.Id));
         foreach (var grid in Controls.Where(c => c.Type == DesignerControlTypes.DataGrid && c.DataGridColumns != null))
             DataGridColumnLayout.ValidateExport(grid.Name, grid.DataGridColumns!, GetBindingSource(grid.BindingSourceId)?.Fields);
         foreach (var form in CurrentProject.Forms.Where(f => f.Id != ActiveDocumentId))
+        {
+            foreach (var source in form.Document.BindingSources.Where(s => s.CrudOwnerGridId != null))
+                ValidateOwner(source.Name, source.CrudOwnerGridId, form.Document.Controls
+                    .Where(c => c.Type == DesignerControlTypes.DataGrid && c.BindingSourceId == source.Id).Select(c => c.Id));
             foreach (var grid in form.Document.Controls.Where(c => c.Type == DesignerControlTypes.DataGrid && c.DataGridColumns != null))
                 DataGridColumnLayout.ValidateExport(grid.Name, grid.DataGridColumns!,
                     form.Document.BindingSources.FirstOrDefault(s => s.Id == grid.BindingSourceId)?.Fields);
+        }
     }
 
-    internal void CommitLocalGridColumns(DesignControlModel grid, List<BindingFieldModel> columns)
+    internal void CommitLocalGridColumns(DesignControlModel grid, List<BindingFieldModel> columns) =>
+        CommitGridConfiguration(grid, columns, false, GetBindingSource(grid.BindingSourceId)?.CrudOwnerGridId);
+
+    internal void CommitGridConfiguration(DesignControlModel grid, List<BindingFieldModel>? columns,
+        bool reset, string? ownerId)
     {
         if (!Controls.Contains(grid) || !UsesLocalGridColumns(grid) || GetBindingSource(grid.BindingSourceId) is not { } source ||
-            !columns.Any(c => c.IsVisible) || !DataGridColumnLayout.MatchesSchema(columns, source))
+            columns != null && (!columns.Any(c => c.IsVisible) || !DataGridColumnLayout.MatchesSchema(columns, source)))
             throw new InvalidOperationException("Проверьте поля и видимость колонок выбранной таблицы.");
+        if (ownerId != source.CrudOwnerGridId && ownerId != null &&
+            (ownerId.Length == 0 || GridsForSource(source.Id).Count(g => g.Id == ownerId) != 1))
+            throw new InvalidOperationException("Основная таблица изменилась. Выберите её заново.");
+        if (columns == null && (!reset || grid.DataGridColumns == null) && source.CrudOwnerGridId == ownerId) return;
 
         BeginGridEditorUndoBatch();
         try
         {
-            grid.DataGridColumns = columns;
-            grid.AutoGenerateColumns = false;
+            if (reset) grid.DataGridColumns = null;
+            else if (columns != null)
+            {
+                grid.DataGridColumns = columns;
+                grid.AutoGenerateColumns = false;
+            }
+            source.CrudOwnerGridId = ownerId;
         }
         finally { CommitGridEditorUndoBatch(); }
     }

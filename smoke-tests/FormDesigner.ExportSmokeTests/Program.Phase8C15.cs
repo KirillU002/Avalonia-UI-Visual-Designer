@@ -12,7 +12,7 @@ namespace FormDesigner.ExportSmokeTests;
 
 internal static partial class Program
 {
-    private static int RunSharedJsonGridChecks(string output)
+    private static int RunSharedJsonGridChecks(string output, bool testOwners = false)
     {
         const string first = "CustomerGrid", second = "ReviewGrid";
         Directory.CreateDirectory(output);
@@ -115,6 +115,8 @@ internal static partial class Program
                 grids.Single(x => x.Attribute("SelectedItem") != null).Attributes().Any(a => a.Name.LocalName == "Name" && a.Value == first),
                 "A local layout duplicated the collection or shared the CRUD selection.");
         }
+
+        if (testOwners) return RunSharedGridOwnerChecks(output, Scene, Configure);
 
         Check("LegacyNoMigrationOnOpenOrApply", vm =>
         {

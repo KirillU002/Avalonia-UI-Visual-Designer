@@ -200,6 +200,8 @@ public class InteractionFileModel
 public class BindingSourceFileModel
 {
     public string Id { get; set; } = "";
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? CrudOwnerGridId { get; set; }
     public string Name { get; set; } = "Source";
     public string Path { get; set; } = "Items";
     public string ItemTypeName { get; set; } = "ItemRow";

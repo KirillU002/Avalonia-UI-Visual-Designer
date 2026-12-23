@@ -184,6 +184,9 @@ public partial class DesignControlModel : ObservableObject
     [ObservableProperty]
     private List<BindingFieldModel>? dataGridColumns;
 
+    internal long GridLayoutRevision { get; private set; }
+    partial void OnDataGridColumnsChanged(List<BindingFieldModel>? value) => GridLayoutRevision++;
+
     partial void OnBindingSourceIdChanged(string value) => DataGridColumns = null;
 
     // Both template insertion and DLL detachment clone the same schema with a new ID.

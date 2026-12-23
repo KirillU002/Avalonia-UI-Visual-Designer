@@ -1910,6 +1910,9 @@ public partial class MainWindowViewModel : ObservableObject
             if (source is null)
                 return "BindingSource не выбран. DataGrid будет экспортирован как placeholder или визуальный макет без рабочих колонок.";
 
+            if (source.CrudOwnerGridId is { } owner && GridsForSource(source.Id).Count(g => g.Id == owner) != 1)
+                return "Основная таблица недоступна. Перед экспортом выберите её заново в редакторе колонок.";
+
             if (IsDetachedBindingSource(source))
                 return "Источник данных удалён. Колонки сохранены как manual; выберите новый источник или очистите привязку.";
 
@@ -12196,7 +12199,7 @@ public partial class MainWindowViewModel : ObservableObject
             {
                 var clone = original.Clone();
                 clone.Id = Guid.NewGuid().ToString("N");
-                clone.Name = GetUniqueControlName(clone.Type);
+                clone.Name = GetUniqueControlName(clone.Type, clonesByOriginalId.Values);
                 clonesByOriginalId[original.Id] = clone;
             }
 
@@ -12246,6 +12249,7 @@ public partial class MainWindowViewModel : ObservableObject
             return;
 
         var sourceIdMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var newSources = new List<BindingSourceModel>();
         var controlsByOriginalId = new Dictionary<string, DesignControlModel>(StringComparer.OrdinalIgnoreCase);
         var controlNameMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var rootIds = controlFiles
@@ -12280,6 +12284,7 @@ public partial class MainWindowViewModel : ObservableObject
                 if (!string.IsNullOrWhiteSpace(originalId))
                     sourceIdMap[originalId] = source.Id;
 
+                newSources.Add(source);
                 BindingSources.Add(source);
             }
 
@@ -12287,7 +12292,7 @@ public partial class MainWindowViewModel : ObservableObject
             {
                 var control = FromControlFileModel(controlFile);
                 control.Id = Guid.NewGuid().ToString("N");
-                control.Name = GetUniqueControlName(string.IsNullOrWhiteSpace(control.Name) ? control.Type : control.Name);
+                control.Name = GetUniqueControlName(string.IsNullOrWhiteSpace(control.Name) ? control.Type : control.Name, controlsByOriginalId.Values);
                 if (!string.IsNullOrWhiteSpace(controlFile.Name))
                     controlNameMap[controlFile.Name] = control.Name;
 
@@ -12315,6 +12320,7 @@ public partial class MainWindowViewModel : ObservableObject
                 Controls.Add(control);
             }
 
+            RemapGridOwners(newSources, controlsByOriginalId);
             CloneInteractionsForNameMap(controlNameMap, template.Interactions);
         }
         finally
@@ -12401,7 +12407,7 @@ public partial class MainWindowViewModel : ObservableObject
             Controls = controlFiles,
             BindingSources = BindingSources
                 .Where(source => bindingSourceIds.Contains(source.Id))
-                .Select(ToBindingSourceFileModel)
+                .Select(source => CopyGridSource(source, selectedTree))
                 .ToList(),
             Interactions = Interactions
                 .Where(interaction =>
@@ -13088,7 +13094,7 @@ public partial class MainWindowViewModel : ObservableObject
             Controls = selectedTree.Select(ToControlFileModel).ToList(),
             BindingSources = BindingSources
                 .Where(source => bindingSourceIds.Contains(source.Id))
-                .Select(ToBindingSourceFileModel)
+                .Select(source => CopyGridSource(source, selectedTree))
                 .ToList(),
             Interactions = Interactions
                 .Where(interaction => selectedNames.Contains(interaction.SourceControlName)
@@ -13113,12 +13119,15 @@ public partial class MainWindowViewModel : ObservableObject
         BeginUndoBatch();
         try
         {
+        var newSources = new List<BindingSourceModel>();
         foreach (var bindingSourceFile in _clipboardDocument.BindingSources)
         {
             if (BindingSources.Any(source => source.Id == bindingSourceFile.Id))
                 continue;
 
-            BindingSources.Add(FromBindingSourceFileModel(bindingSourceFile));
+            var source = FromBindingSourceFileModel(bindingSourceFile);
+            newSources.Add(source);
+            BindingSources.Add(source);
         }
 
         var clonesByOriginalId = new Dictionary<string, DesignControlModel>(StringComparer.OrdinalIgnoreCase);
@@ -13132,7 +13141,7 @@ public partial class MainWindowViewModel : ObservableObject
         {
             var clone = FromControlFileModel(controlFile);
             clone.Id = Guid.NewGuid().ToString("N");
-            clone.Name = GetUniqueControlName(clone.Type);
+            clone.Name = GetUniqueControlName(clone.Type, clonesByOriginalId.Values);
             clonesByOriginalId[controlFile.Id] = clone;
         }
 
@@ -13154,6 +13163,7 @@ public partial class MainWindowViewModel : ObservableObject
             Controls.Add(clone);
         }
 
+        RemapGridOwners(newSources, clonesByOriginalId);
         var pastedNameMap = _clipboardDocument.Controls
             .Where(controlFile => !string.IsNullOrWhiteSpace(controlFile.Name))
             .Where(controlFile => clonesByOriginalId.ContainsKey(controlFile.Id))
@@ -17164,7 +17174,7 @@ public partial class MainWindowViewModel : ObservableObject
         return model;
     }
 
-    private string GetUniqueControlName(string type)
+    private string GetUniqueControlName(string type, IEnumerable<DesignControlModel>? pending = null)
     {
         var baseName = type switch
         {
@@ -17187,7 +17197,8 @@ public partial class MainWindowViewModel : ObservableObject
 
         var index = 1;
         var name = $"{baseName}{index}";
-        while (Controls.Any(control => control.Name.Equals(name, StringComparison.OrdinalIgnoreCase)))
+        while (Controls.Any(control => control.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+            || pending?.Any(control => control.Name.Equals(name, StringComparison.OrdinalIgnoreCase)) == true)
         {
             index++;
             name = $"{baseName}{index}";
@@ -21486,6 +21497,7 @@ public partial class MainWindowViewModel : ObservableObject
         return new BindingSourceFileModel
         {
             Id = source.Id,
+            CrudOwnerGridId = source.CrudOwnerGridId,
             Name = source.Name,
             Path = source.Path,
             ItemTypeName = source.ItemTypeName,
@@ -21601,6 +21613,7 @@ public partial class MainWindowViewModel : ObservableObject
         var source = new BindingSourceModel
         {
             Id = string.IsNullOrWhiteSpace(sourceFile.Id) ? Guid.NewGuid().ToString("N") : sourceFile.Id,
+            CrudOwnerGridId = sourceFile.CrudOwnerGridId,
             Name = string.IsNullOrWhiteSpace(sourceFile.Name) ? "Source" : sourceFile.Name,
             Path = string.IsNullOrWhiteSpace(sourceFile.Path) ? "Items" : sourceFile.Path,
             ItemTypeName = string.IsNullOrWhiteSpace(sourceFile.ItemTypeName) ? "ItemRow" : sourceFile.ItemTypeName,
@@ -23139,6 +23152,11 @@ public partial class MainWindowViewModel : ObservableObject
         if (_isApplyingDocument)
             return;
 
+        if (e.Action is NotifyCollectionChangedAction.Remove or NotifyCollectionChangedAction.Replace && e.OldItems != null)
+            foreach (DesignControlModel removed in e.OldItems)
+                if (removed.Type == DesignerControlTypes.DataGrid)
+                    CheckRemovedGridOwner(removed.Id, removed.BindingSourceId);
+
         if (!_isHistorySuspended)
         {
             var validIds = Controls.Select(control => control.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -23159,6 +23177,11 @@ public partial class MainWindowViewModel : ObservableObject
 
     private void Control_PropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
+        if (!_isApplyingDocument && e.PropertyName == nameof(DesignControlModel.BindingSourceId) &&
+            sender is DesignControlModel { Type: DesignerControlTypes.DataGrid } grid)
+            foreach (var old in BindingSources.Where(s => s.CrudOwnerGridId == grid.Id && s.Id != grid.BindingSourceId).ToArray())
+                CheckRemovedGridOwner(grid.Id, old.Id);
+
         LayoutDropProfile.Count("ModelPropertyNotifications");
         if(sender is DesignControlModel profiledControl)LayoutDropProfile.Affect(profiledControl.Id);
         if (UsesNativeLayout) NativeGridMeasurementKey = "";

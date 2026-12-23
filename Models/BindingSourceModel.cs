@@ -18,6 +18,14 @@ public partial class BindingSourceModel : ObservableObject
     [ObservableProperty]
     private string id = Guid.NewGuid().ToString("N");
 
+    // null keeps the legacy selection policy. Empty means the selected grid
+    // was removed and another grid must not silently take over its commands.
+    [ObservableProperty]
+    private string? crudOwnerGridId;
+
+    internal long CrudOwnerRevision { get; private set; }
+    partial void OnCrudOwnerGridIdChanged(string? value) => CrudOwnerRevision++;
+
     [ObservableProperty]
     private string name = "Source";
 
@@ -107,6 +115,7 @@ public partial class BindingSourceModel : ObservableObject
         var clone = new BindingSourceModel
         {
             Id = Id,
+            CrudOwnerGridId = CrudOwnerGridId,
             Name = Name,
             Path = Path,
             ItemTypeName = ItemTypeName,

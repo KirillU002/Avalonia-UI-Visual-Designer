@@ -553,6 +553,19 @@ public partial class DataGridColumnEditorWindow : Window
 
 public sealed partial class DataGridColumnEditorViewModel : ObservableObject, IDisposable
 {
+    public sealed record OwnerChoice(string? GridId, string Label)
+    {
+        public override string ToString() => Label;
+    }
+
+    public IReadOnlyList<OwnerChoice> CrudOwners { get; } = Array.Empty<OwnerChoice>();
+    public bool CanRestoreSourceColumns { get; }
+    [ObservableProperty] private OwnerChoice? selectedCrudOwner;
+    [ObservableProperty] private bool restoreSourceColumns;
+    private readonly long _ownerRevision;
+    private readonly long _layoutRevision;
+    private readonly List<(DesignControlModel Grid, string Id, string Name)> _initialPeers = new();
+
     private readonly MainWindowViewModel _owner;
     private readonly DesignControlModel _dataGrid;
     private readonly BindingSourceModel? _targetBindingSource;
@@ -592,6 +605,18 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
         IsLocalLayout = bindingSource != null && owner.UsesLocalGridColumns(dataGrid);
         if (IsLocalLayout)
         {
+            _ownerRevision = bindingSource!.CrudOwnerRevision;
+            _layoutRevision = dataGrid.GridLayoutRevision;
+            CanRestoreSourceColumns = dataGrid.DataGridColumns != null;
+            var choices = new List<OwnerChoice> { new(null, "Автоматически (по настройкам проекта)") };
+            foreach (var grid in owner.GridsForSource(dataGrid.BindingSourceId))
+            {
+                _initialPeers.Add((grid, grid.Id, grid.Name));
+                choices.Add(new(grid.Id, $"{choices.Count}. {ControlDisplayName(grid)}"));
+            }
+            CrudOwners = choices;
+            SelectedCrudOwner = choices.FirstOrDefault(c => c.GridId == bindingSource.CrudOwnerGridId);
+
             // The picker and templates keep the full schema. Only the presentation
             // of this grid is copied into the editable list.
             _originalLayout = JsonSerializer.Serialize(dataGrid.DataGridColumns);
@@ -718,7 +743,7 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
             var totalCount = _bindingSource.Fields.Count;
             var visibleCount = _bindingSource.Fields.Count(field => field.IsVisible);
             if (IsLocalLayout)
-                return $"Видимых колонок {visibleCount} из {totalCount}. Изменения касаются только этой таблицы. Схема, сортировка, фильтры и группировка остаются общими.";
+                return $"Видимых колонок {visibleCount} из {totalCount}. Колонки настраиваются отдельно. Основная таблица определяет выбранную запись для всего источника.";
             var hiddenCount = totalCount - visibleCount;
             var sortableCount = _bindingSource.Fields.Count(field => field.AllowSort && field.IsSortable);
             var sortedCount = _bindingSource.Fields.Count(field => !string.Equals(field.SortDirection, BindingFieldModel.SortDirectionNone, StringComparison.OrdinalIgnoreCase));
@@ -995,10 +1020,22 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
             || target is not null && (!ReferenceEquals(_owner.GetBindingSource(_bindingSourceId), target)
                 || _originalFields != JsonSerializer.Serialize(target.Fields)
                 || IsLocalLayout != _owner.UsesLocalGridColumns(_dataGrid)
-                || IsLocalLayout && _originalLayout != JsonSerializer.Serialize(_dataGrid.DataGridColumns)))
+                || IsLocalLayout && (_originalLayout != JsonSerializer.Serialize(_dataGrid.DataGridColumns)
+                    || _layoutRevision != _dataGrid.GridLayoutRevision || _ownerRevision != target.CrudOwnerRevision
+                    || !_initialPeers.SequenceEqual(_owner.GridsForSource(_bindingSourceId).Select(g => (g, g.Id, g.Name))))))
             throw new InvalidOperationException("Документ или схема источника изменились. Откройте редактор колонок заново.");
-        // Opening an old project and pressing Apply must not opt in to a local layout.
-        if (IsLocalLayout && _initialDraft == JsonSerializer.Serialize(_bindingSource.Fields)) return;
+        if (IsLocalLayout)
+        {
+            if (SelectedCrudOwner == null || !CrudOwners.Any(c => ReferenceEquals(c, SelectedCrudOwner)))
+                throw new InvalidOperationException("Выберите основную таблицу для команд работы с записями.");
+            // Neither selecting the owner nor resetting a layout writes the
+            // draft into the shared schema or normalizes legacy column values.
+            if (RestoreSourceColumns || _initialDraft == JsonSerializer.Serialize(_bindingSource.Fields))
+            {
+                _owner.CommitGridConfiguration(_dataGrid, null, RestoreSourceColumns, SelectedCrudOwner.GridId);
+                return;
+            }
+        }
         if (_bindingSource.Fields.Any(f => f.IsVisible && f.ColumnKind == "Template" && f.CellTemplate is null))
             throw new InvalidOperationException("Создайте CellTemplate для каждой видимой колонки Template.");
         if (_bindingSource.Fields.Any(f => f.ColumnBindingMode == "TwoWay" && !f.CanWrite))
@@ -1021,7 +1058,8 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
                 if (field.ColumnBindingMode == "TwoWay" && !matching.CanWrite)
                     throw new InvalidOperationException($"Поле «{field.Path}» доступно только для чтения.");
             }
-            _owner.CommitLocalGridColumns(_dataGrid, _bindingSource.Fields.Select(DataGridColumnLayout.Copy).ToList());
+            _owner.CommitGridConfiguration(_dataGrid, _bindingSource.Fields.Select(DataGridColumnLayout.Copy).ToList(),
+                false, SelectedCrudOwner!.GridId);
             _owner.StatusText = $"Колонки таблицы «{ControlDisplayName(_dataGrid)}» обновлены";
             return;
         }

@@ -972,6 +972,7 @@ public partial class PreviewWindow : Window
         {
             EnsurePreviewRuntimeContext();
             _previewRuntimeService.Reset();
+            PrepareGridColumns();
             _lastSyncedPreviewDiagnosticsVersion = -1;
             SyncPreviewRuntimeDiagnostics();
             await PreloadBindingPreviewRowsAsync();
@@ -995,6 +996,7 @@ public partial class PreviewWindow : Window
         {
             _previewRowsBySourceKey.Clear();
             ReloadPreviewRuntimeContext();
+            PrepareGridColumns();
             await PreloadBindingPreviewRowsAsync();
             if (!DatabasePreviewReady) return;
             if (_exportedAxamlPreview is null) RenderDocument();
@@ -1756,44 +1758,15 @@ public partial class PreviewWindow : Window
         return preview;
     }
 
-    private IReadOnlyList<BindingSourceModel> ToRuntimeBindingSources()
-    {
-        return _document.BindingSources.Select(source => new BindingSourceModel
-        {
-            Id = source.Id,
-            Name = source.Name,
-            Path = source.Path,
-            ItemTypeName = source.ItemTypeName,
-            Description = source.Description,
-            SourceKind = source.SourceKind,
-            SourceAssemblyPath = source.SourceAssemblyPath,
-            SourceTypeFullName = source.SourceTypeFullName,
-            SourceTableName = source.SourceTableName,
-            SourceConnectionString = source.SourceConnectionString,
-            SourceSchemaName = source.SourceSchemaName,
-            SourceQuery = source.SourceQuery,
-            PreviewRowMode = BindingSourceModel.NormalizePreviewRowMode(source.PreviewRowMode),
-            PreviewTopN = Math.Max(1, source.PreviewTopN),
-            PreviewSortColumn = source.PreviewSortColumn,
-            PreviewSortDirection = BindingSourceModel.NormalizePreviewSortDirection(source.PreviewSortDirection),
-            UseRealPreviewRowsIfAvailable = source.UseRealPreviewRowsIfAvailable,
-            UseDemoData = source.UseDemoData,
-            AllowPreviewSampleFallback = source.AllowPreviewSampleFallback
-        }).Select(model =>
-        {
-            var source = _document.BindingSources.First(item => item.Id == model.Id);
-            foreach (var field in source.Fields)
-                model.Fields.Add(CreateRuntimeBindingFieldModel(field));
-
-            return model;
-        }).ToList();
-    }
+    private IReadOnlyList<BindingSourceModel> ToRuntimeBindingSources() =>
+        _document.BindingSources.Select(CreateRuntimeBindingSourceModel).ToList();
 
     private BindingSourceModel CreateRuntimeBindingSourceModel(BindingSourceFileModel source)
     {
         var model = new BindingSourceModel
         {
             Id = source.Id,
+            CrudOwnerGridId = source.CrudOwnerGridId,
             Name = source.Name,
             Path = source.Path,
             ItemTypeName = source.ItemTypeName,
@@ -3287,7 +3260,9 @@ public partial class PreviewWindow : Window
         }
 
         NormalizePreviewWindowGroupOrders(fields);
-        control.ShowGroupPanel = true;
+        // A projected grid already shows the panel while grouped. Don't persist
+        // its transient state into the file model used by Reset and Reload.
+        if (!_gridColumnsByControl.ContainsKey(control.Id)) control.ShowGroupPanel = true;
         ScheduleRenderDocument();
     }
 

@@ -67,20 +67,31 @@ public partial class PreviewWindow
     private IEnumerable<DesignerControlFileModel> PreviewDataGrids => _document.Controls.Where(c => c.Type == DesignerControlTypes.DataGrid);
 
     // Per-window column projections and per-render row objects. Old documents
-    // without local columns retain their existing preview data paths.
+    // without local columns or an explicit owner keep their original data paths.
     private readonly Dictionary<string, List<BindingFieldFileModel>> _gridColumnsByControl = new(StringComparer.Ordinal);
     private readonly Dictionary<string, List<BindingFieldFileModel>> _gridFieldsBySource = new(StringComparer.Ordinal);
     private readonly Dictionary<string, ObservableCollection<Dictionary<string, string>>> _gridRowsBySource = new(StringComparer.Ordinal);
 
     private void PrepareGridColumns()
     {
-        foreach (var group in PreviewDataGrids.Where(c => c.DataGridColumns != null).GroupBy(c => c.BindingSourceId))
+        _runtimeDataGridHeaderDrag = null;
+        _gridRowsBySource.Clear();
+        _gridFieldsBySource.Clear();
+        _gridColumnsByControl.Clear();
+        foreach (var group in PreviewDataGrids.GroupBy(c => c.BindingSourceId))
         {
             if (GetBindingSource(group.Key) is not { } source) continue;
+            var hasOwner = !string.IsNullOrWhiteSpace(source.CrudOwnerGridId) && group.Any(c => c.Id == source.CrudOwnerGridId);
+            if (!hasOwner && !group.Any(c => c.DataGridColumns != null)) continue;
             var visible = new HashSet<string>(StringComparer.Ordinal);
             foreach (var grid in group)
             {
-                var columns = OrderBindingFieldsForDisplay(DataGridColumnLayout.Resolve(grid, source)).ToList();
+                // Legacy grouping mutates the displayed columns. Keep it local
+                // even when a grid has reverted to the source's default layout.
+                var fields = grid.DataGridColumns == null
+                    ? source.Fields.Select(f => f.ForDisplay())
+                    : DataGridColumnLayout.Resolve(grid, source);
+                var columns = OrderBindingFieldsForDisplay(fields).ToList();
                 _gridColumnsByControl[grid.Id] = columns;
                 visible.UnionWith(columns.Where(f => f.IsVisible).Select(f => f.Path));
             }
