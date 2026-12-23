@@ -52,6 +52,7 @@ public partial class DataGridColumnEditorWindow : Window
         var unbound = new HashSet<string>(StringComparer.Ordinal);
         string? pendingDelete = null;
         var list = new StackPanel { Spacing = 16 };
+        AxamlRowCollection? collection = null;
 
         void AddBlock(string id, string type, IEnumerable<StyleSourceValue> properties, bool draft = false)
         {
@@ -117,7 +118,7 @@ public partial class DataGridColumnEditorWindow : Window
                     {
                         if (!ReadDraft(out var binding)) return;
                         var original = input.Text ?? "";
-                        var dialog = new PropertyExpressionEditorWindow(original, binding, columns.RowSchema,
+                        var dialog = new PropertyExpressionEditorWindow(original, binding, collection?.Schema ?? columns.RowSchema,
                             AxamlSyntaxDocument.GetLocalName(type) == "DataGridCheckBoxColumn");
                         var result = await dialog.ShowDialog<string?>(this);
                         if (result != null && IsVisible && (input.Text ?? "") == original && input.IsEnabled)
@@ -158,9 +159,41 @@ public partial class DataGridColumnEditorWindow : Window
             Orientation = Avalonia.Layout.Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 0, 0, 12),
             Children = { addText, addCheck }
         };
-        DockPanel.SetDock(toolbar, Dock.Top);
-        var actions = new StackPanel { Orientation = Avalonia.Layout.Orientation.Horizontal, Spacing = 8, Children = { apply, cancel } };
         var error = new TextBlock { TextWrapping = Avalonia.Media.TextWrapping.Wrap };
+        var top = new StackPanel { Spacing = 6 };
+        DockPanel.SetDock(top, Dock.Top);
+        if (columns is { CanAppend: true })
+        {
+            var source = columns.ItemsSource;
+            var label = new TextBlock { Text = "Источник данных (ItemsSource)", VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center };
+            if (source.Choices.Count > 0)
+            {
+                var choices = source.Choices.Select(c => c.Name + " · " + c.TypeName).ToList();
+                var offset = source.Path == null ? 1 : 0;
+                if (offset == 1) choices.Insert(0, "Не задан");
+                var picker = new ComboBox
+                {
+                    HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Stretch,
+                    ItemsSource = choices,
+                    SelectedIndex = offset == 1 ? 0 : source.Choices.ToList().FindIndex(c => c.Name == source.Path)
+                };
+                AutomationProperties.SetAutomationId(picker, "DataGrid.ItemsSource");
+                AutomationProperties.SetName(picker, "Коллекция ViewModel");
+                picker.SelectionChanged += (_, _) =>
+                {
+                    collection = picker.SelectedIndex < offset ? null : source.Choices[picker.SelectedIndex - offset];
+                    if (collection?.Name == source.Path) collection = null;
+                    error.Text = "";
+                    RefreshOrder();
+                };
+                top.Children.Add(label);
+                top.Children.Add(picker);
+            }
+            else
+                top.Children.Add(new TextBlock { Text = "ItemsSource · " + source.Notice, TextWrapping = Avalonia.Media.TextWrapping.Wrap });
+        }
+        top.Children.Add(toolbar);
+        var actions = new StackPanel { Orientation = Avalonia.Layout.Orientation.Horizontal, Spacing = 8, Children = { apply, cancel } };
         var help = new TextBlock
         {
             Text = columns == null ? "Для добавления нужен именованный DataGrid без конфликтующих объявлений Columns."
@@ -180,7 +213,7 @@ public partial class DataGridColumnEditorWindow : Window
             AddBlock(id, columns!.Elements[index].Name, fieldsByColumn[$"column/{columns.Origins.Owner}/{id}/"]);
         }
         RefreshOrder();
-        Content = new DockPanel { Margin = new Thickness(20), Children = { toolbar, footer, new ScrollViewer { Content = list } } };
+        Content = new DockPanel { Margin = new Thickness(20), Children = { top, footer, new ScrollViewer { Content = list } } };
         addText.Click += (_, _) => Append(false);
         addCheck.Click += (_, _) => Append(true);
         cancel.Click += (_, _) => Close();
@@ -192,7 +225,7 @@ public partial class DataGridColumnEditorWindow : Window
                 var changes = edits.Where(e => !unbound.Contains(e.Field.Id) && e.Field.Value != (e.Input.Text ?? ""))
                     .Select(e => (e.Field, e.Input.Text ?? "")).ToArray();
                 var removeBindings = edits.Where(e => unbound.Contains(e.Field.Id)).Select(e => e.Field).ToArray();
-                owner.SaveSourceDataGridColumnDraft(document, dataGrid, columns, order, changes, removeBindings);
+                owner.SaveSourceDataGridColumnDraft(document, dataGrid, columns, order, changes, removeBindings, collection);
                 Close();
             }
             catch (InvalidOperationException failure) { error.Text = failure.Message; }
@@ -225,7 +258,7 @@ public partial class DataGridColumnEditorWindow : Window
         {
             if (pendingDelete != null || !groups.TryGetValue(id, out var group) || !group.Delete.IsEnabled) return;
             pendingDelete = id;
-            list.IsEnabled = toolbar.IsEnabled = apply.IsEnabled = false;
+            list.IsEnabled = top.IsEnabled = apply.IsEnabled = false;
             var confirm = new Button { Content = "Подтвердить" };
             var keep = new Button { Content = "Отмена удаления" };
             AutomationProperties.SetAutomationId(confirm, prefix + "ConfirmDelete");
@@ -251,7 +284,7 @@ public partial class DataGridColumnEditorWindow : Window
             pendingDelete = null;
             confirmation.IsVisible = false;
             confirmation.Children.Clear();
-            list.IsEnabled = toolbar.IsEnabled = true;
+            list.IsEnabled = top.IsEnabled = true;
             if (remove)
             {
                 var index = order.IndexOf(id);
@@ -274,7 +307,7 @@ public partial class DataGridColumnEditorWindow : Window
                 group.Up.IsEnabled = columns!.CanMove(i, i - 1, order);
                 group.Down.IsEnabled = columns.CanMove(i, i + 1, order);
             }
-            apply.IsEnabled = columns != null && (edits.Count > 0 || !order.SequenceEqual(columns.Origins.Ids)
+            apply.IsEnabled = columns != null && (collection != null || edits.Count > 0 || !order.SequenceEqual(columns.Origins.Ids)
                 || groups.Values.Any(g => g.Up.IsEnabled || g.Down.IsEnabled || g.Delete.IsEnabled));
         }
     }

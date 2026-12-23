@@ -5,6 +5,8 @@ using System.Linq;
 
 namespace FormDesigner.DesignerSystem.AxamlRoundTrip;
 
+internal sealed record AxamlRowCollection(string Name, string TypeName, AxamlDataGridRowSchema Schema);
+
 // This is evidence from the current project's PE snapshot, never a runtime
 // DataContext. An unknown path is still available for manual authoring.
 internal sealed record AxamlDataGridRowSchema(string Notice, IReadOnlyList<AxamlRowProperty> Fields)
@@ -36,6 +38,32 @@ internal sealed record AxamlDataGridRowSchema(string Notice, IReadOnlyList<Axaml
 
 public sealed partial class AxamlTypeRecognition
 {
+    internal IReadOnlyList<AxamlRowCollection> DataGridCollections(AxamlElementSyntax grid)
+    {
+        // A new unprefixed {Binding} must resolve to Avalonia, including when
+        // the DataGrid itself is prefixed. Never introduce a namespace here.
+        if (grid.LocalName != "DataGrid" || !AxamlControlMetadata.IsFrameworkNamespace(grid) ||
+            AxamlStructuralPolicy.Namespaces(grid).GetValueOrDefault("xmlns") != FrameworkUri)
+            return Array.Empty<AxamlRowCollection>();
+        for (var node = grid; node.Parent != null; node = node.Parent)
+            if (node.Attributes.Any(a => a.Name == "xmlns" || a.Name.StartsWith("xmlns:", StringComparison.Ordinal)))
+                return Array.Empty<AxamlRowCollection>();
+
+        if (DataGridModel(grid) is not { } model) return Array.Empty<AxamlRowCollection>();
+        var choices = new List<AxamlRowCollection>();
+        foreach (var property in ReadableProperties(model))
+        {
+            // Only the PE decoder's supported collection signatures carry an
+            // item identity. A collection getter is enough, even without a setter.
+            if (property.ItemTypeName == null || !IsBindingMember(property.Name) ||
+                ProjectType(property.ItemAssemblyName, property.ItemTypeName) is not { } row) continue;
+            var schema = RowSchema(property.Name, row);
+            if (schema.Fields.Any(f => AxamlDataGridRowSchema.Compatible(f, false) || AxamlDataGridRowSchema.Compatible(f, true)))
+                choices.Add(new(property.Name, property.TypeName, schema));
+        }
+        return choices.OrderBy(c => c.Name, StringComparer.Ordinal).ToArray();
+    }
+
     internal AxamlDataGridRowSchema DataGridRowSchema(AxamlElementSyntax grid)
     {
         if (grid.FindAttribute("ItemsSource") is not { } items ||
@@ -45,7 +73,25 @@ public sealed partial class AxamlTypeRecognition
             grid.Children.Any(c => c.LocalName.EndsWith(".ItemsSource", StringComparison.Ordinal)))
             return AxamlDataGridRowSchema.Unknown("Для подсказок нужен простой Binding в ItemsSource таблицы.");
 
-        AxamlTypeIdentity? model = null;
+        var model = DataGridModel(grid);
+        if (model == null)
+            return AxamlDataGridRowSchema.Unknown("Тип контекста не подтверждён. Проверьте x:DataType и сборку проекта.");
+
+        var segments = binding.Path.Split('.');
+        for (var i = 0; i < segments.Length; i++)
+        {
+            var property = ReadableProperties(model).FirstOrDefault(p => p.Name == segments[i]);
+            model = property == null ? null : i == segments.Length - 1
+                ? ProjectType(property.ItemAssemblyName, property.ItemTypeName)
+                : ProjectType(property.AssemblyName, property.TypeName);
+            if (model == null)
+                return AxamlDataGridRowSchema.Unknown($"Тип строки для {binding.Path} не подтверждён метаданными проекта.");
+        }
+        return RowSchema(binding.Path, model);
+    }
+
+    private AxamlTypeIdentity? DataGridModel(AxamlElementSyntax grid)
+    {
         for (AxamlElementSyntax? node = grid; node != null; node = node.Parent)
         {
             if (AxamlControlMetadata.HasSourceValue(node, "DataContext") ||
@@ -61,29 +107,26 @@ public sealed partial class AxamlTypeRecognition
             // Do not probe plugins or load assemblies when opening fx.
             var matches = _libraries.Values.Where(l => IsProjectDependency(l.Source))
                 .SelectMany(l => l.Types[parts[1]]).Where(t => Matches(t, uri, _projectAssembly)).Take(2).ToArray();
-            if (matches is [var match]) model = ProjectType(match.AssemblyName, match.FullName);
-            break;
+            return matches is [var match] ? ProjectType(match.AssemblyName, match.FullName) : null;
         }
-        if (model == null)
-            return AxamlDataGridRowSchema.Unknown("Тип контекста не подтверждён. Проверьте x:DataType и сборку проекта.");
+        return null;
+    }
 
-        var segments = binding.Path.Split('.');
-        for (var i = 0; i < segments.Length; i++)
-        {
-            var property = model == null ? null : ReadableProperties(model).FirstOrDefault(p => p.Name == segments[i]);
-            model = property == null ? null : i == segments.Length - 1
-                ? ProjectType(property.ItemAssemblyName, property.ItemTypeName)
-                : ProjectType(property.AssemblyName, property.TypeName);
-            if (model == null)
-                return AxamlDataGridRowSchema.Unknown($"Тип строки для {binding.Path} не подтверждён метаданными проекта.");
-        }
+    // The path codec also accepts nested paths and indexers, neither of
+    // which should be inferred from a single name in arbitrary metadata.
+    private static bool IsBindingMember(string name) =>
+        name.Length != 0 && name.All(c => char.IsAsciiLetterOrDigit(c) || c == '_') &&
+        PropertyExpressions.TryBinding(new(name), out _, out _);
+
+    private AxamlDataGridRowSchema RowSchema(string path, AxamlTypeIdentity model)
+    {
         // A setter on a boxed struct mutates only the box. Even a successful
         // DataGrid.CommitEdit does not write the value back into the collection.
         var valueRow = model.BaseType == "System.ValueType";
-        var fields = ReadableProperties(model).Where(p => PropertyExpressions.TryBinding(new(p.Name), out _, out _))
+        var fields = ReadableProperties(model).Where(p => IsBindingMember(p.Name))
             .Select(p => valueRow ? p with { CanWrite = false } : p)
             .OrderBy(p => p.Name, StringComparer.Ordinal).ToArray();
-        var notice = $"{binding.Path} · {model.FullName} ({model.AssemblyName})";
+        var notice = $"{path} · {model.FullName} ({model.AssemblyName})";
         return new(valueRow ? notice + " Строка-структура доступна только для чтения." : notice, fields);
     }
 
@@ -99,14 +142,20 @@ public sealed partial class AxamlTypeRecognition
 
     private IEnumerable<AxamlRowProperty> ReadableProperties(AxamlTypeIdentity type)
     {
-        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var properties = new Dictionary<string, AxamlRowProperty?>(StringComparer.Ordinal);
         var visited = new HashSet<(string, string)>();
         for (AxamlTypeIdentity? current = type; current != null && visited.Add((current.AssemblyName, current.FullName));
             current = current.HasTopLevelBase ? ProjectType(current.BaseAssemblyName, current.BaseType) : null)
         {
             foreach (var group in current.RowProperties.GroupBy(p => p.Name, StringComparer.Ordinal))
-                if (seen.Add(group.Key) && group.Take(2).ToArray() is [{ CanRead: true } field])
-                    yield return field;
+            {
+                // A hidden member with a different signature can bind differently
+                // in compiled and reflection modes. Accept matching overrides only.
+                var member = group.Take(2).ToArray() is [{ CanRead: true } field] ? field : null;
+                if (!properties.TryAdd(group.Key, member) && properties[group.Key] != member)
+                    properties[group.Key] = null;
+            }
         }
+        return properties.Values.OfType<AxamlRowProperty>();
     }
 }

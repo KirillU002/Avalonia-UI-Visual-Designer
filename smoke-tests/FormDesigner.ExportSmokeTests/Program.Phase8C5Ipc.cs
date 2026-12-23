@@ -57,7 +57,7 @@ internal static partial class Program
                     AssemblyName = "FormDesigner", AssetsFile = "obj/project.assets.json" };
                 Request4F(connection, DesignerHostMessageTypes.OpenDocument, timing, buffer, token, DesignerHostMessageTypes.DocumentOpened);
 
-                var (inserted, ownerId) = await Dispatcher.UIThread.InvokeAsync(() => DropGrid(window, vm));
+                var (inserted, ownerId) = await Dispatcher.UIThread.InvokeAsync(() => DropVsGrid(window, vm));
                 var complete = "";
                 void AddColumns()
                 {
@@ -135,33 +135,33 @@ internal static partial class Program
                 }
             }
         }
+    }
 
-        static (string Text, string Id) DropGrid(VsHostWindow window, MainWindowViewModel vm)
+    private static (string Text, string Id) DropVsGrid(VsHostWindow window, MainWindowViewModel vm)
+    {
+        WaitLayout7Frame(window);
+        var card = vm.ToolboxGroups.SelectMany(g => g.Items).Single(i => i.Type == "DataGrid");
+        RequireCapability(vm.CanInsertAxamlToolboxItem(card.Type), "VsHost did not resolve DataGrid from project dependencies.");
+        var canvas = window.GetVisualDescendants().OfType<DesignerSurface>().Single().Canvas;
+        var data = new DataObject();
+        data.Set("formdesigner-control-type", card.Type);
+        data.Set("formdesigner-source-document", vm.ActiveDocumentId);
+        data.Set("formdesigner-toolbox-gesture", Guid.NewGuid().ToString("N"));
+        foreach (var routed in new[] { DragDrop.DragOverEvent, DragDrop.DropEvent })
         {
-            WaitLayout7Frame(window);
-            var card = vm.ToolboxGroups.SelectMany(g => g.Items).Single(i => i.Type == "DataGrid");
-            RequireCapability(vm.CanInsertAxamlToolboxItem(card.Type), "VsHost did not resolve DataGrid from project dependencies.");
-            var canvas = window.GetVisualDescendants().OfType<DesignerSurface>().Single().Canvas;
-            var data = new DataObject();
-            data.Set("formdesigner-control-type", card.Type);
-            data.Set("formdesigner-source-document", vm.ActiveDocumentId);
-            data.Set("formdesigner-toolbox-gesture", Guid.NewGuid().ToString("N"));
-            foreach (var routed in new[] { DragDrop.DragOverEvent, DragDrop.DropEvent })
-            {
-                var args = (DragEventArgs)Activator.CreateInstance(typeof(DragEventArgs),
-                    BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null,
-                    new object[] { routed, data, canvas, new Point(32, 48), KeyModifiers.None }, null)!;
-                canvas.RaiseEvent(args);
-                RequireCapability(routed == DragDrop.DropEvent ? args.Handled : args.DragEffects == DragDropEffects.Copy,
-                    "VsHost rejected DataGrid drop. " + vm.StatusText);
-            }
-            var inserted = Text4C(vm);
-            var grid = XElement.Parse(inserted).Descendants().Single(e => e.Name.LocalName == "DataGrid");
-            var selected = vm.SelectedControl ?? throw new InvalidOperationException("Drop did not select the new grid.");
-            RequireCapability(grid.Attributes().Single(a => a.Name.LocalName == "Name").Value == selected.Name &&
-                grid.Attribute("AutoGenerateColumns")?.Value == "False" && !grid.HasElements,
-                "Drop did not select a new grid without columns.");
-            return (inserted, selected.Id);
+            var args = (DragEventArgs)Activator.CreateInstance(typeof(DragEventArgs),
+                BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic, null,
+                new object[] { routed, data, canvas, new Point(32, 48), KeyModifiers.None }, null)!;
+            canvas.RaiseEvent(args);
+            RequireCapability(routed == DragDrop.DropEvent ? args.Handled : args.DragEffects == DragDropEffects.Copy,
+                "VsHost rejected DataGrid drop. " + vm.StatusText);
         }
+        var inserted = Text4C(vm);
+        var grid = XElement.Parse(inserted).Descendants().Single(e => e.Name.LocalName == "DataGrid");
+        var selected = vm.SelectedControl ?? throw new InvalidOperationException("Drop did not select the new grid.");
+        RequireCapability(grid.Attributes().Single(a => a.Name.LocalName == "Name").Value == selected.Name &&
+            grid.Attribute("AutoGenerateColumns")?.Value == "False" && !grid.HasElements,
+            "Drop did not select a new grid without columns.");
+        return (inserted, selected.Id);
     }
 }

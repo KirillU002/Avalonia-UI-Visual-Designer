@@ -100,6 +100,7 @@ public sealed class AxamlSourceReference
         ControlType = controlType;
         Element = element;
         Capability = capability;
+        if (element.LocalName == "DataGrid") OriginalGridItemsSource = element.GetAttributeValue("ItemsSource");
     }
 
     public string ControlId { get; }
@@ -113,6 +114,7 @@ public sealed class AxamlSourceReference
     public Dictionary<string, AxamlPropertyElementInfo> PropertyElements { get; } = new(StringComparer.Ordinal);
     internal Dictionary<string, (string Value, string? RawAttributeValue)>? GridEditOrigins { get; set; }
     internal bool IsInsertedDataGrid { get; set; }
+    internal string? OriginalGridItemsSource { get; set; }
     public AxamlElementCapability Capability { get; }
     public IEnumerable<string> EditableProperties => Capability.Properties
         .Where(p => p.Mode == AxamlPropertyCapabilityMode.Editable).Select(p => p.Key);
@@ -196,13 +198,16 @@ public sealed class AxamlRoundTripDocument
             if (baseline.SourceMap.TryGet(current.ControlId, out var previous))
             {
                 current.IsInsertedDataGrid = previous.IsInsertedDataGrid;
+                current.OriginalGridItemsSource = previous.OriginalGridItemsSource;
                 columns = baseline.StyleCatalog.ColumnOrders.GetValueOrDefault(previous.Element);
             }
             else
             {
                 // Before the first ACK and after owner Undo the only source
                 // for this exact control ID is the archived Toolbox fragment.
-                columns = baseline.RemovedSources.GetValueOrDefault(current.ControlId)?.InsertedColumns;
+                var archive = baseline.RemovedSources.GetValueOrDefault(current.ControlId);
+                if (archive != null) current.OriginalGridItemsSource = archive.Reference.OriginalGridItemsSource;
+                columns = archive?.InsertedColumns;
                 current.IsInsertedDataGrid = columns != null || current.Element.IsSelfClosing &&
                     baseline.PendingTypes.GetValueOrDefault(current.ControlId) == "DataGrid";
             }

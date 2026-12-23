@@ -203,6 +203,8 @@ public sealed partial class AxamlPatchWriter
     private static void AppendPropertyEdits(string source, AxamlSourceReference reference, DesignControlModel current, ICollection<AxamlTextEdit> edits, bool skipPlacement = false)
     {
         var additions = new List<(string Name, string Value)>();
+        if (reference.PropertyType == "DataGrid")
+            AxamlGridItemsSource.AppendEdit(source, reference, current, edits, additions);
         AppendExpressionEdits(reference,current,edits,additions);
         foreach (var property in AxamlRoundTripPropertyMap.PropertiesFor(reference.PropertyType))
         {

@@ -62,7 +62,7 @@ public partial class MainWindowViewModel
         {
             var documentId = ActiveDocumentId;
             yield return CreateActionRow(PropertyGridCategoryData, SourceDataGridColumnsKey, "Columns", "",
-                "Добавление, удаление, порядок и свойства колонок исходного AXAML.", "Изменить колонки…", PropertyGridEditorKind.ColumnCollection);
+                "Источник данных и колонки исходного AXAML.", "Изменить колонки…", PropertyGridEditorKind.ColumnCollection);
             foreach (var field in StyleFields.Where(field => field.DataGridOwner == control.Name))
                 yield return CreateTextRow(PropertyGridCategoryData, field.Id, field.Label, field.Value,
                     "Точечное изменение поддерживаемого свойства колонки AXAML.", value => SaveSourceStyleValue(documentId, field, value));
@@ -96,7 +96,7 @@ public partial class MainWindowViewModel
 
     internal void SaveSourceDataGridColumnDraft(string documentId, DesignControlModel grid, AxamlColumnOrder? original,
         IReadOnlyList<string>? order, IReadOnlyList<(StyleSourceValue Field, string Value)> changes,
-        IReadOnlyList<StyleSourceValue>? unbind = null)
+        IReadOnlyList<StyleSourceValue>? unbind = null, AxamlRowCollection? collection = null)
     {
         // Validate the captured syntax revision even for a move without scalar edits.
         if (ActiveDocumentId != documentId || IsBusy || !Controls.Contains(grid) || original == null
@@ -127,7 +127,10 @@ public partial class MainWindowViewModel
             changes.Any(change => change.Field.Id == field.Id)))
             throw new InvalidOperationException("Привязка изменилась или требует ручного редактирования в AXAML.");
         var orderChanged = order != null && !original.Origins.Ids.SequenceEqual(order);
-        if (!orderChanged && changes.Count == 0 && unbind.Count == 0) return;
+        if (collection != null && !original.ItemsSource.Choices.Any(c => ReferenceEquals(c, collection)))
+            throw new InvalidOperationException("Список коллекций изменился. Откройте редактор повторно.");
+        if (collection != null && collection.Name == original.ItemsSource.Path) collection = null;
+        if (collection == null && !orderChanged && changes.Count == 0 && unbind.Count == 0) return;
         var candidate = CreateDocumentFileModel();
         // Preserve the order of surviving attributes. Dictionary.Remove and
         // subsequent insertions could reuse a Binding slot for a later Width.
@@ -153,8 +156,14 @@ public partial class MainWindowViewModel
             // Validate against the live dialog even when the last ACK still
             // has an existing binding and would accept a wider expression.
             if (field.IsNewSourceBinding) AxamlStyleValues.ValidateColumnLiteral(field, value, fromEditor: true);
-            original.ValidateRowBinding(field, value);
+            original.ValidateRowBinding(field, value, collection?.Schema);
             values[field.Id] = value;
+        }
+        if (collection != null)
+        {
+            original.ValidateSourceChange(collection.Schema, order ?? original.Origins.Ids, values, detach);
+            AxamlGridItemsSource.Set(candidate.Controls.Single(c => c.Id == grid.Id),
+                _activeAxamlRoundTripDocument!.SourceMap.ByControlId[grid.Id], collection.Name);
         }
         // Re-entering a removed binding before its ACK must recover its
         // previous place in the saved snapshot, even between generated fields.

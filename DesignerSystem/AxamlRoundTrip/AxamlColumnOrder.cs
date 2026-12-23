@@ -43,6 +43,8 @@ internal sealed class AxamlColumnOrder
     private readonly string? _deleteGuard;
     private readonly Lazy<AxamlDataGridRowSchema> _rowSchema;
     internal AxamlDataGridRowSchema RowSchema => _rowSchema.Value;
+    private readonly Lazy<AxamlGridItemsSource> _itemsSource;
+    internal AxamlGridItemsSource ItemsSource => _itemsSource.Value;
     internal AxamlColumnOrigins Origins { get; }
     internal IReadOnlyList<AxamlElementSyntax> Elements { get; }
     internal bool NeedsBlock => _container.LocalName == "DataGrid";
@@ -51,7 +53,7 @@ internal sealed class AxamlColumnOrder
     internal ColumnBindingScope BindingScope { get; }
     internal bool CanAddBinding => BindingScope != ColumnBindingScope.Blocked;
 
-    internal void ValidateRowBinding(StyleSourceValue field, string value)
+    internal void ValidateRowBinding(StyleSourceValue field, string value, AxamlDataGridRowSchema? selected = null)
     {
         // The text box can also edit existing bindings with options such as
         // FallbackValue. The write guard must not depend on fx availability.
@@ -63,8 +65,40 @@ internal sealed class AxamlColumnOrder
         if (!IsAdded(id) && index < 0) throw new InvalidOperationException("Состав колонок изменился.");
         var type = IsAdded(id) ? TypeName(id) : Elements[index].LocalName;
         if (type is not ("DataGridTextColumn" or "DataGridCheckBoxColumn")) return;
-        if (RowSchema.Error(binding.Path, binding.Mode, type == "DataGridCheckBoxColumn") is { } error)
+        if ((selected ?? RowSchema).Error(binding.Path, binding.Mode, type == "DataGridCheckBoxColumn") is { } error)
             throw new InvalidOperationException(error);
+    }
+
+    // A source change also affects unchanged columns. Inspect the final draft,
+    // including new IDs, before committing either the selection or the columns.
+    internal void ValidateSourceChange(AxamlDataGridRowSchema schema, IReadOnlyList<string> ids,
+        IReadOnlyDictionary<string, string> values, ISet<string> unbound)
+    {
+        if (!CanAppend) throw new InvalidOperationException(AppendBlockReason);
+        foreach (var id in ids)
+        {
+            var index = Array.IndexOf(Origins.Ids, id);
+            var element = index < 0 ? null : Elements[index];
+            var type = element?.LocalName ?? TypeName(id);
+            var key = $"column/{Origins.Owner}/{id}/Binding";
+            if (element != null && (AxamlTypeRecognition.FrameworkType(element.NamespaceUri, type) is not { } native ||
+                native != typeof(DataGridTextColumn) && native != typeof(DataGridCheckBoxColumn) ||
+                element.Children.Count != 0 || element.Attributes.Any(a => a.Name.EndsWith(":DataType", StringComparison.Ordinal)) ||
+                element.Attributes.Any(a => a.Name != "Binding" &&
+                    (AxamlSyntaxDocument.GetLocalName(a.Name) == "Binding" || a.Name.EndsWith(".Binding", StringComparison.Ordinal))) ||
+                element.FindAttribute("Binding") != null && !values.ContainsKey(key) && !unbound.Contains(key)))
+                throw new InvalidOperationException("Сначала проверьте шаблоны и нестандартные привязки колонок в AXAML.");
+            var sortPath = values.GetValueOrDefault($"column/{Origins.Owner}/{id}/SortMemberPath") ??
+                element?.GetAttributeValue("SortMemberPath");
+            if (!string.IsNullOrEmpty(sortPath) && !schema.Fields.Any(f => f.Name == sortPath))
+                throw new InvalidOperationException("Поле сортировки не подтверждено для выбранной коллекции.");
+            if (!values.TryGetValue(key, out var expression)) continue;
+            if (!AxamlStyleValues.TrySimpleColumnBinding(expression, out var binding) ||
+                !schema.Fields.Any(f => f.Name == binding.Path))
+                throw new InvalidOperationException("Не удалось подтвердить привязку колонки для выбранной коллекции. Проверьте путь к полю.");
+            if (schema.Error(binding.Path, binding.Mode, type == "DataGridCheckBoxColumn") is { } error)
+                throw new InvalidOperationException(error);
+        }
     }
 
     internal static string NewId(bool checkBox) => (checkBox ? "C" : "T") + Guid.NewGuid().ToString("N");
@@ -77,6 +111,7 @@ internal sealed class AxamlColumnOrder
         string owner, AxamlColumnOrigins? origins, AxamlTypeRecognition? recognition)
     {
         _container = slot ?? grid;
+        _itemsSource = new(() => AxamlGridItemsSource.Inspect(grid, recognition));
         _rowSchema = new(() => recognition?.DataGridRowSchema(grid) ??
             AxamlDataGridRowSchema.Unknown("Метаданные проекта недоступны."));
         // XamlX rejects attributes on property elements (AXN0002), even xmlns="".

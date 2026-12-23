@@ -1,0 +1,146 @@
+// Run with the saved Path-only edit of {Binding Name}. No argument means
+// the source omits Mode. Use --oneway for the explicit OneWay control case.
+#nullable enable
+using System;
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Linq;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Data;
+using Avalonia.Markup.Xaml.Styling;
+using Avalonia.Themes.Fluent;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
+
+namespace Phase8C11Mode;
+
+public class App : Application
+{
+    public override void Initialize()
+    {
+        Styles.Add(new FluentTheme());
+        Styles.Add(new StyleInclude(new Uri("avares://Phase8C11Mode/"))
+        {
+            Source = new Uri("avares://Avalonia.Controls.DataGrid/Themes/Fluent.xaml")
+        });
+    }
+}
+
+public partial class MainWindow : Window
+{
+    public MainWindow()
+    {
+        InitializeComponent();
+        DataContext = new ScreenModel();
+    }
+
+    public DataGrid Grid => DataGrid1;
+}
+
+public sealed class ScreenModel
+{
+    public ObservableCollection<Row> Rows { get; } = new() { new("Alice", "First"), new("Bob", "Second") };
+}
+
+public sealed class Row(string name, string alias) : INotifyPropertyChanged
+{
+    private string _name = name;
+    private string _alias = alias;
+    public string Name
+    {
+        get => _name;
+        set { _name = value; PropertyChanged?.Invoke(this, new(nameof(Name))); }
+    }
+    public string Alias
+    {
+        get => _alias;
+        set { _alias = value; PropertyChanged?.Invoke(this, new(nameof(Alias))); }
+    }
+    public event PropertyChangedEventHandler? PropertyChanged;
+}
+
+public static class Program
+{
+    [STAThread]
+    public static int Main(string[] args)
+    {
+        var oneWay = args is ["--oneway"];
+        if (args.Length != 0 && !oneWay) throw new ArgumentException("Expected no arguments or --oneway.");
+        AppBuilder.Configure<App>().UsePlatformDetect().SetupWithoutStarting();
+        var window = new MainWindow { ShowInTaskbar = false, ShowActivated = false, Position = new PixelPoint(-3000, -3000) };
+        try
+        {
+            var grid = window.Grid;
+            var rows = ((ScreenModel)window.DataContext!).Rows;
+            var first = rows[0];
+            var second = rows[1];
+            window.Show();
+            Layout();
+            if (!ReferenceEquals(grid.ItemsSource, rows) || grid.Columns.Count != 1 ||
+                grid.Columns[0] is not DataGridTextColumn column || column.Binding is not Binding binding ||
+                binding.Path != nameof(Row.Alias) || grid.IsReadOnly || column.IsReadOnly)
+                throw new InvalidOperationException("Expected one editable column bound to Alias on Rows.");
+            Console.WriteLine($"OBSERVED Alias binding mode {binding.Mode}");
+            if (oneWay ? binding.Mode != BindingMode.OneWay : binding.Mode is not (BindingMode.Default or BindingMode.TwoWay))
+                throw new InvalidOperationException("Unexpected column mode.");
+
+            Verify("First");
+            first.Alias = "Updated";
+            Layout();
+            Verify("Updated");
+            Console.WriteLine("PASS Alias INPC -> realized cells");
+
+            // Detect writes to the wrong field even if the final values match.
+            var writes = 0;
+            var unexpected = 0;
+            first.PropertyChanged += (_, e) =>
+            {
+                if (!oneWay && e.PropertyName == nameof(Row.Alias)) writes++;
+                else unexpected++;
+            };
+            second.PropertyChanged += (_, _) => unexpected++;
+            grid.SelectedItem = first;
+            grid.CurrentColumn = column;
+            if (!grid.BeginEdit()) throw new InvalidOperationException("BeginEdit failed.");
+            Layout();
+            var input = Cell<TextBox>(first);
+            if (input.Text != "Updated") throw new InvalidOperationException("The editor did not display Alias.");
+            input.SetCurrentValue(TextBox.TextProperty, "Edited");
+            if (input.Text != "Edited" || !grid.CommitEdit()) throw new InvalidOperationException("Cell commit failed.");
+            Layout();
+            Verify(oneWay ? "Updated" : "Edited");
+            if (unexpected != 0 || !oneWay && writes == 0)
+                throw new InvalidOperationException($"Unexpected row writes: Alias={writes}, other={unexpected}.");
+            Console.WriteLine(oneWay ? "PASS OneWay TextBox left rows unchanged" : "PASS omitted Mode TextBox -> Alice.Alias only");
+            return 0;
+
+            void Layout()
+            {
+                window.UpdateLayout();
+                Dispatcher.UIThread.RunJobs();
+                window.UpdateLayout();
+            }
+
+            T Cell<T>(Row row) where T : Control
+            {
+                var cell = grid.GetVisualDescendants().OfType<T>().Single(c =>
+                    ReferenceEquals(c.DataContext, row) && c.GetVisualAncestors().OfType<DataGridCell>().Any());
+                if (!cell.IsEffectivelyVisible || cell.Bounds.Width <= 0 || cell.Bounds.Height <= 0)
+                    throw new InvalidOperationException($"Missing realized {typeof(T).Name} for {row.Name}.");
+                return cell;
+            }
+
+            void Verify(string expected)
+            {
+                if (rows.Count != 2 || !ReferenceEquals(rows[0], first) || !ReferenceEquals(rows[1], second) ||
+                    first.Name != "Alice" || first.Alias != expected || second.Name != "Bob" || second.Alias != "Second")
+                    throw new InvalidOperationException($"Unexpected row values: {first.Name}/{first.Alias}, {second.Name}/{second.Alias}.");
+                if (Cell<TextBlock>(first).Text != expected || Cell<TextBlock>(second).Text != "Second")
+                    throw new InvalidOperationException("Realized cells did not display Alias.");
+            }
+        }
+        catch (Exception ex) { Console.WriteLine("FAIL " + ex); return 1; }
+        finally { window.Close(); }
+    }
+}

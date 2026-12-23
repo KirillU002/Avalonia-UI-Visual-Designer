@@ -39,12 +39,24 @@ public partial class MainWindow : Window
     public DataGrid Grid => DataGrid1;
 }
 
-public sealed class ScreenModel
+public class ScreenBase
+{
+    public string Clash => "";
+}
+
+public sealed class ScreenModel : ScreenBase
 {
     static ScreenModel() => Program.RequireFixtureProcess();
 
     public ObservableCollection<Row> Rows { get; } = new() { new("Alice", true), new("Bob", false) };
     public ValueRow[] Values => throw new InvalidOperationException("Metadata inspection must not invoke getters.");
+    public ObservableCollection<Row> Alternate => Rows;
+    public new Row[] Clash => Array.Empty<Row>();
+    public string[] Scalars => Array.Empty<string>();
+    public object[] Untyped => Array.Empty<object>();
+    public static Row[] StaticRows => Array.Empty<Row>();
+    public Row[] WriteOnly { set { } }
+    public ScreenModel[] NoSupportedFields => Array.Empty<ScreenModel>();
 }
 
 public record struct ValueRow(string CopyTitle, bool CopyFlag);

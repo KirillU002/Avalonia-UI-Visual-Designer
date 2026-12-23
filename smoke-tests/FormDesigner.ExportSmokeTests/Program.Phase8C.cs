@@ -181,6 +181,258 @@ internal static partial class Program
             ApplyBinding(editor);
         }
 
+        static ComboBox? SourcePicker(DataGridColumnEditorWindow editor) =>
+            editor.GetVisualDescendants().OfType<ComboBox>().SingleOrDefault(b =>
+                AutomationProperties.GetAutomationId(b) == "DataGrid.ItemsSource");
+
+        static void ChooseCollection(DataGridColumnEditorWindow editor, string name = "Rows")
+        {
+            var picker = SourcePicker(editor) ?? throw new Exception("Collection picker unavailable.");
+            picker.SelectedItem = picker.Items.Cast<string>().Single(s => s.StartsWith(name + " · ", StringComparison.Ordinal));
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            RequireCapability(picker.IsEffectivelyVisible && picker.IsEffectivelyEnabled && picker.SelectedIndex >= 0,
+                "Cannot select " + name);
+        }
+
+        static void ConfigureNewGrid(DataGridColumnEditorWindow editor)
+        {
+            ChooseCollection(editor);
+            var text = AddDraft(editor, "AddText", "DataGrid1");
+            var flag = AddDraft(editor, "AddCheckBox", "DataGrid1");
+            BindRow(editor, false, text, flag);
+        }
+
+        static string SourceFolder()
+        {
+            var folder = Path.Combine(FindRepositoryRoot(), "artifacts", "universal-phase8c11", Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            return folder;
+        }
+
+        static void RuntimeSource(string label, byte[] bytes, string phase = "Phase8C10")
+        {
+            var folder = SourceFolder();
+            File.WriteAllBytes(Path.Combine(folder, "MainWindow.axaml"), bytes);
+            PrepareColumnBindingRuntime(folder, label.StartsWith("GRID_", StringComparison.Ordinal), phase);
+            Console.WriteLine("PHASE8C11_" + label + " " + Path.GetFileName(folder));
+        }
+
+        const string rowsAttribute = " ItemsSource=\"{Binding Rows}\"";
+        var noCollection = rowSource.Replace(rowsAttribute, "");
+        var noColumns = noCollection[..noCollection.IndexOf("<DataGrid.Columns>", StringComparison.Ordinal)] +
+            noCollection[(noCollection.IndexOf("</DataGrid.Columns>", StringComparison.Ordinal) + "</DataGrid.Columns>".Length)..];
+        var blank = rowSource[..rowSource.IndexOf("<Grid>", StringComparison.Ordinal)] + "<!-- KEEP -->\r\n  <Grid x:Name=\"Host\" />\r\n</Window>";
+
+        Check("ItemsSourceChoicesAndCancel", f =>
+        {
+            OpenRowGrid(f, noCollection);
+            var editor = OpenColumns(f);
+            var picker = SourcePicker(editor) ?? throw new Exception("Missing collection selector.");
+            var names = picker.Items.Cast<string>().ToArray();
+            RequireCapability(picker.SelectedIndex == 0 && names.Select(n => n.Split(" · ")[0]).SequenceEqual(
+                new[] { "Не задан", "Alternate", "Rows", "Values" }) && names[2].Contains("Phase8C10.Row"),
+                "Unconfirmed collection in picker: " + string.Join(", ", names));
+            ChooseCollection(editor, "Values");
+            var dialog = OpenBinding(editor, 0, "DataGrid1");
+            ChooseRowField(dialog, "CopyTitle");
+            RequireCapability(Equals(dialog.BindingModeEditor.SelectedItem, "OneWay"), "Struct row advertised write access.");
+            Click(BindingAction(dialog, "Отмена"));
+            ChooseCollection(editor);
+            dialog = OpenBinding(editor, 0, "DataGrid1");
+            ChooseRowField(dialog, "Caption");
+            Click(BindingAction(dialog, "Применить"));
+            ClickAction(editor, "Отмена");
+            RequireCapability(!f.Vm.HasUnsavedChanges && Text4C(f.Vm) == noCollection &&
+                !AppDomain.CurrentDomain.GetAssemblies().Any(a => a.GetName().Name == "Phase8C10"),
+                "Collection preview loaded user code or committed on cancel.");
+        });
+
+        Check("ItemsSourceProtected", f =>
+        {
+            foreach (var locked in new[] {
+                rowSource.Replace("{Binding Rows}", "{Binding Rows, Converter={StaticResource map}}"),
+                rowSource.Replace("{Binding Rows}", "{Binding Rows, ElementName=Other}"),
+                rowSource.Replace("{Binding Rows}", "{CompiledBinding Rows}"),
+                rowSource.Replace("{Binding Rows}", "{DynamicResource CustomerList}"),
+                rowSource.Replace("{Binding Rows}", "{Binding Missing}"),
+                rowSource.Replace("{Binding Rows}", "{Binding Rows, Mode=TwoWay}"),
+                rowSource.Replace(" ItemsSource=", " SelectedItem='{Binding Current, Mode=TwoWay}' ItemsSource="),
+                rowSource.Replace("<DataGrid.Columns>", "<DataGrid.RowDetailsTemplate><DataTemplate><TextBlock/></DataTemplate></DataGrid.RowDetailsTemplate><DataGrid.Columns>"),
+                rowSource.Replace(" ItemsSource=", " local:ItemsSource="),
+                noCollection.Replace("<DataGrid.Columns>", "<DataGrid.ItemsSource><Binding Path='Rows'/></DataGrid.ItemsSource><DataGrid.Columns>"),
+                noCollection.Replace("<Grid>", "<Grid DataContext='{Binding Other}'>"),
+                noCollection.Replace("local:ScreenModel", "local:Missing") })
+            {
+                OpenRowGrid(f, locked);
+                var editor = OpenColumns(f);
+                RequireCapability(SourcePicker(editor) == null, "Advertised replacement of protected source: " + locked);
+                Field(editor, 0, "Header", "DataGrid1").Text = "Safe";
+                ApplyBinding(editor);
+                CheckBuffer(f.Vm, locked, locked.Replace("Header='Row'", "Header='Safe'"));
+                GridEditorUndo(f.Vm);
+                CheckBuffer(f.Vm, locked, locked);
+            }
+        });
+
+        Check("ItemsSourceValidateEntireDraft", f =>
+        {
+            foreach (var incompatible in new[] { rowSource,
+                rowSource.Replace("Binding Title,", "Binding Unknown,"),
+                rowSource.Replace("Binding Title,", "Binding Title, FallbackValue=Original,"),
+                rowSource.Replace("Binding Title,", "Binding Title, Converter={StaticResource map},"),
+                rowSource.Replace("Header='Row'", "Header='Row' SortMemberPath='Unknown'"),
+                rowSource.Replace("Header='Row'", "Header='Row' x:DataType='local:Row'"),
+                rowSource.Replace("<!-- KEEP -->", "<DataGridTemplateColumn Header='Protected'/>") })
+            {
+                OpenRowGrid(f, incompatible);
+                var snapshot = f.Vm.ActiveSession.CurrentSnapshot;
+                var editor = OpenColumns(f);
+                ChooseCollection(editor, incompatible == rowSource ? "Values" : "Alternate");
+                Field(editor, 0, "Header", "DataGrid1").Text = "Should not commit";
+                ClickAction(editor, "Применить");
+                RequireCapability(editor.IsVisible && f.Vm.ActiveSession.CurrentSnapshot == snapshot &&
+                    Text4C(f.Vm) == incompatible, "Partial or incompatible source change.");
+                ClickAction(editor, "Отмена");
+            }
+        });
+
+        Check("ItemsSourceExistingPathAndUndo", f =>
+        {
+            var original = rowSource.Replace(rowsAttribute, " ItemsSource = '{Binding  Mode=OneWay,  Path = Rows }' local:Info='keep'");
+            OpenRowGrid(f, original);
+            var vm = f.Vm;
+            var grid = vm.SelectedControl!;
+            var editor = OpenColumns(f);
+            ChooseCollection(editor, "Alternate");
+            ApplyBinding(editor);
+            var updated = original.Replace("Path = Rows", "Path = Alternate");
+            CheckBuffer(vm, original, updated);
+            vm.MarkAxamlRoundTripSaved(path, updated);
+            GridEditorUndo(vm);
+            CheckBuffer(vm, updated, original);
+            GridEditorUndo(vm, redo: true);
+            CheckBuffer(vm, updated, updated);
+            editor = OpenColumns(f);
+            ChooseCollection(editor);
+            ApplyBinding(editor);
+            CheckBuffer(vm, updated, original);
+            RequireCapability(vm.SelectedControl?.Id == grid.Id, "Selection changed when restoring authored source.");
+        });
+
+        Check("ItemsSourceStepByStep", f =>
+        {
+            OpenRowGrid(f, noColumns);
+            var vm = f.Vm;
+            var editor = OpenColumns(f);
+            ChooseCollection(editor);
+            ApplyBinding(editor);
+            var sourced = noColumns.Replace("AutoGenerateColumns=\"False\">", "AutoGenerateColumns=\"False\" ItemsSource=\"{Binding Path=Rows}\">");
+            CheckBuffer(vm, noColumns, sourced);
+            editor = OpenColumns(f);
+            RequireCapability(SourcePicker(editor)?.SelectedItem?.ToString()?.StartsWith("Rows · ") == true,
+                "Lost collection before the first ACK.");
+            ConfigureNewGrid(editor);
+            var full = Text4C(vm);
+            RequireCapability(full.Contains("Binding Path=Title, Mode=TwoWay") && full.Contains("Binding Path=Approved, Mode=TwoWay"),
+                "Fields were not bound.");
+            vm.MarkAxamlRoundTripSaved(path, full);
+            GridEditorUndo(vm);
+            CheckBuffer(vm, full, sourced);
+            GridEditorUndo(vm);
+            CheckBuffer(vm, full, noColumns);
+            GridEditorUndo(vm, redo: true);
+            GridEditorUndo(vm, redo: true);
+            CheckBuffer(vm, full, full);
+        });
+
+        Check("ItemsSourceToolboxWithColumns", f =>
+        {
+            var file = Path.Combine(SourceFolder(), "MainWindow.axaml");
+            File.WriteAllText(file, blank, new UTF8Encoding(true));
+            var original = File.ReadAllBytes(file);
+            var vm = f.Vm;
+            vm.LoadAxamlImportedDocument(new AxamlImportService().Import(blank, file, recognition: rowProject.Value.Catalog), file);
+            vm.ActiveAxamlSourceDocument!.SetTextEncoding(new UTF8Encoding(true));
+            var grid = DropGrid(vm, vm.Controls.Single(c => c.Name == "Host").Id);
+            var empty = Text4C(vm);
+            ConfigureNewGrid(OpenColumns(f));
+            var complete = Text4C(vm);
+            RequireCapability(complete.Contains(" ItemsSource=\"{Binding Path=Rows}\"") &&
+                complete.Contains("Binding Path=Title, Mode=TwoWay") && complete.Contains("Binding Path=Approved, Mode=TwoWay") &&
+                vm.SelectedControl?.Id == grid.Id, "Combined source/column changes were incomplete.");
+            GridEditorUndo(vm);
+            CheckBuffer(vm, blank, empty);
+            GridEditorUndo(vm, redo: true);
+            CheckBuffer(vm, blank, complete);
+            RequireCapability(Save(f.Window, file), vm.StatusText);
+            var bytes = File.ReadAllBytes(file);
+            RuntimeSource("GRID_WRITABLE", bytes);
+            GridEditorUndo(vm);
+            GridEditorUndo(vm);
+            RequireCapability(Save(f.Window, file) && File.ReadAllBytes(file).SequenceEqual(original), "Owner Undo lost BOM or CRLF.");
+            GridEditorUndo(vm, redo: true);
+            GridEditorUndo(vm, redo: true);
+            RequireCapability(Save(f.Window, file) && File.ReadAllBytes(file).SequenceEqual(bytes) && Named4C(vm, "DataGrid1").Id == grid.Id,
+                "Redo after owner removal changed the XML or owner ID.");
+            OpenRowGrid(f, File.ReadAllText(file), file);
+            var editor = OpenColumns(f);
+            RequireCapability(SourcePicker(editor)?.SelectedItem?.ToString()?.StartsWith("Rows · ") == true && !vm.HasUnsavedChanges,
+                "Reopen did not recover ItemsSource.");
+            BindRow(editor, true, 0, 1);
+            RequireCapability(Save(f.Window, file), vm.StatusText);
+            RuntimeSource("GRID_READONLY", File.ReadAllBytes(file));
+        });
+
+        string? savedCanvas = null;
+        try
+        {
+            AssertGridItemsSourceIpc(rowProject.Value.Folder, (window, vm) =>
+            {
+                ConfigureNewGrid(OpenVsColumns(window, vm, "DataGrid1"));
+            }, text => savedCanvas = text);
+            RuntimeSource("CANVAS_WRITABLE", Encoding.UTF8.GetBytes(savedCanvas!));
+            Console.WriteLine("PASS Phase8C_ItemsSourceVsHostIpc");
+            passed++;
+        }
+        catch (Exception ex) { Console.WriteLine("FAIL Phase8C_ItemsSourceVsHostIpc: " + ex); failed++; }
+
+        Check("ItemsSourceCanvasReopen", f =>
+        {
+            var file = Path.Combine(SourceFolder(), "MainWindow.axaml");
+            File.WriteAllText(file, savedCanvas ?? throw new Exception("No acknowledged Canvas"), new UTF8Encoding(true));
+            OpenRowGrid(f, File.ReadAllText(file), file);
+            var editor = OpenColumns(f);
+            RequireCapability(SourcePicker(editor)?.SelectedItem?.ToString()?.StartsWith("Rows · ") == true, "No Canvas ItemsSource.");
+            BindRow(editor, true, 0, 1);
+            RequireCapability(Save(f.Window, file), f.Vm.StatusText);
+            RuntimeSource("CANVAS_READONLY", File.ReadAllBytes(file));
+        });
+
+        foreach (var oneWay in new[] { false, true })
+            Check(oneWay ? "PathOnlyOneWay" : "PathOnlyOmittedMode", f =>
+            {
+                var before = rowSource.Replace("Phase8C10", "Phase8C11Mode")
+                    .Replace("Header='Row'", "Header='Name'").Replace("{Binding Title, Mode=TwoWay}",
+                        oneWay ? "{Binding Name, Mode=OneWay}" : "{Binding Name}");
+                before = before[..before.IndexOf("<DataGridCheckBoxColumn", StringComparison.Ordinal)] +
+                    before[before.IndexOf("</DataGrid.Columns>", StringComparison.Ordinal)..];
+                var file = Path.Combine(SourceFolder(), "MainWindow.axaml");
+                File.WriteAllText(file, before, new UTF8Encoding(true));
+                OpenRowGrid(f, before, file);
+                var editor = OpenColumns(f);
+                var dialog = OpenBinding(editor, 0, "DataGrid1");
+                dialog.PathEditor.Text = "Alias";
+                Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+                Click(BindingAction(dialog, "Применить"));
+                ApplyBinding(editor);
+                var expected = before.Replace("{Binding Name", "{Binding Alias");
+                CheckBuffer(f.Vm, before, expected);
+                RequireCapability(Save(f.Window, file) && File.ReadAllText(file) == expected, "Path-only edit modified Mode.");
+                RuntimeSource(oneWay ? "MODE_ONEWAY" : "MODE_OMITTED", File.ReadAllBytes(file), "Phase8C11Mode");
+                GridEditorUndo(f.Vm);
+                CheckBuffer(f.Vm, expected, before);
+            });
+
         Check("RowFieldsMetadata", f =>
         {
             OpenRowGrid(f, rowSource);
@@ -3074,7 +3326,7 @@ internal static partial class Program
         }
         catch (Exception ex) { Console.WriteLine("FAIL Phase8C_VsHostRemoveBindingIpc: " + ex); failed++; }
 
-        Console.WriteLine($"Phase 8C.10 checks: {passed}/{passed + failed}");
+        Console.WriteLine($"Phase 8C.11 checks: {passed}/{passed + failed}");
         return failed == 0 ? 0 : 1;
 
         static string MoveDocument(string a, string b, string c) => $"""
