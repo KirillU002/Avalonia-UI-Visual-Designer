@@ -52,8 +52,10 @@ public sealed class Row(string title, bool approved) : INotifyPropertyChanged
 public static class Program
 {
     [STAThread]
-    public static int Main()
+    public static int Main(string[] args)
     {
+        var unbound = args is ["--unbound"];
+        if (args.Length != 0 && !unbound) throw new ArgumentException("Expected no arguments or --unbound.");
         AppBuilder.Configure<App>().UsePlatformDetect().SetupWithoutStarting();
         var window = new MainWindow { ShowInTaskbar = false, ShowActivated = false, Position = new PixelPoint(-3000, -3000) };
         try
@@ -67,25 +69,35 @@ public static class Program
             if (grid.Columns.Count != 2 || grid.Columns[0] is not DataGridTextColumn text ||
                 grid.Columns[1] is not DataGridCheckBoxColumn flag)
                 throw new InvalidOperationException("Expected native text and checkbox columns.");
+            if ((text.Binding is null) != unbound || (flag.Binding is null) != unbound)
+                throw new InvalidOperationException("The loaded column bindings differ from the requested state.");
+
+            var writes = 0;
+            alice.PropertyChanged += (_, _) => writes++;
+            bob.PropertyChanged += (_, _) => writes++;
 
             Verify(alice, "Alice", true);
             Verify(bob, "Bob", false);
 
             var input = Begin<TextBox>(alice, text);
-            if (input.Text != "Alice") throw new InvalidOperationException("Incorrect text editor value.");
+            if (unbound ? !string.IsNullOrEmpty(input.Text) : input.Text != "Alice")
+                throw new InvalidOperationException("Incorrect text editor value.");
             input.SetCurrentValue(TextBox.TextProperty, "Alice edited");
+            if (input.Text != "Alice edited") throw new InvalidOperationException("Text editor rejected the edit.");
             Commit();
-            Verify(alice, "Alice edited", true);
+            var titleAfterEdit = unbound ? "Alice" : "Alice edited";
+            Verify(alice, titleAfterEdit, true);
             Verify(bob, "Bob", false);
-            Console.WriteLine("PASS TextBox -> Alice.Title");
+            Console.WriteLine(unbound ? "PASS unbound TextBox left rows unchanged" : "PASS TextBox -> Alice.Title");
 
             var check = Begin<CheckBox>(bob, flag);
             if (check.IsChecked != false) throw new InvalidOperationException("Incorrect checkbox editor value.");
             check.SetCurrentValue(CheckBox.IsCheckedProperty, (bool?)true);
+            if (check.IsChecked != true) throw new InvalidOperationException("Checkbox editor rejected the edit.");
             Commit();
-            Verify(alice, "Alice edited", true);
-            Verify(bob, "Bob", true);
-            Console.WriteLine("PASS CheckBox -> Bob.Approved");
+            Verify(alice, titleAfterEdit, true);
+            Verify(bob, "Bob", !unbound);
+            Console.WriteLine(unbound ? "PASS unbound CheckBox left rows unchanged" : "PASS CheckBox -> Bob.Approved");
             return 0;
 
             void Layout()
@@ -110,6 +122,13 @@ public static class Program
                     throw new InvalidOperationException($"Object is {row.Title}/{row.Approved}, expected {expectedTitle}/{expectedApproved}.");
                 var title = Cell<TextBlock>(row).Text;
                 var approved = Cell<CheckBox>(row).IsChecked;
+                if (unbound)
+                {
+                    if (writes != 0 || !string.IsNullOrEmpty(title) || approved != false)
+                        throw new InvalidOperationException($"Unexpected unbound state: {writes} writes, UI {title}/{approved}.");
+                    Console.WriteLine($"PASS unbound row {row.Title} {row.Approved}, blank cells, no writes");
+                    return;
+                }
                 if (title != expectedTitle || approved != expectedApproved)
                     throw new InvalidOperationException($"UI is {title}/{approved}, expected {expectedTitle}/{expectedApproved}.");
                 Console.WriteLine($"PASS row {title} {approved}");

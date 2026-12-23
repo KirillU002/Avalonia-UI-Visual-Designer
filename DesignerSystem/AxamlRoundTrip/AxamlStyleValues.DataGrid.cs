@@ -53,17 +53,27 @@ public sealed partial class AxamlStyleValues
                 var added = AxamlColumnOrder.IsAdded(idInSource);
                 // After ACK the generated local directive is already visible.
                 // Its provenance belongs to the initial slot, not the current index.
-                var bindingScope = added ? order.BindingScope :
-                    order.Original(idInSource)?.MissingBindingScope ?? ColumnBindingScope.Blocked;
+                var originalSlot = order.Original(idInSource);
+                var bindingScope = added ? order.BindingScope : originalSlot?.MissingBindingScope ?? ColumnBindingScope.Blocked;
+                var originalBinding = originalSlot?.OriginalBinding;
                 var prefix = $"column/{order.Origins.Owner}/{idInSource}/";
                 var label = $"Колонка {index + 1} · ";
                 foreach (var attribute in column.Attributes)
                 {
                     if (attribute.Name == "Binding" && CompileBindings(column) == true) continue;
                     if (!TryReadReversibleScalar(attribute.Value, attribute.Quote, out var value) ||
-                        !TryReadDataGridColumnValue(attribute.Name, value, out _)) continue;
+                        !TryReadDataGridColumnValue(attribute.Name, value, out var parsed)) continue;
                     var span = attribute.FullSpan;
-                    var generatedBinding = attribute.Name == "Binding" && bindingScope != ColumnBindingScope.Blocked;
+                    var isBinding = attribute.Name == "Binding";
+                    var generatedBinding = isBinding && bindingScope != ColumnBindingScope.Blocked;
+                    if (isBinding && originalBinding != null)
+                    {
+                        var anchor = originalBinding.Anchor(column);
+                        if (anchor > attribute.ValueSpan.Start || !syntax.Text.AsSpan(anchor, attribute.ValueSpan.Start - anchor)
+                            .SequenceEqual(originalBinding.Prefix))
+                            throw new InvalidOperationException("Изменилась запись Binding. Проверьте AXAML.");
+                        span = new(anchor, span.End - anchor);
+                    }
                     if (generatedBinding && bindingScope == ColumnBindingScope.NeedsDirective)
                     {
                         var directive = column.Attributes.Single(a => a.Name.EndsWith(":CompileBindings", StringComparison.Ordinal)
@@ -77,26 +87,45 @@ public sealed partial class AxamlStyleValues
                     Fields.Add(new(prefix + attribute.Name, label + attribute.Name,
                         value, attribute.ValueSpan, attribute.Quote, null, null, attribute.Name, DataGridOwner: owner.Key)
                         { ColumnAttributeSpan = span, IsNewSourceBinding = !added && generatedBinding,
+                            OriginalBinding = isBinding ? originalBinding : null,
+                            CanRemoveBinding = isBinding && (generatedBinding || originalBinding != null) && IsSimpleBinding(parsed),
                             IsAddedColumnProperty = added || generatedBinding ||
-                            order.Original(idInSource) is { Tag: not null } original &&
-                            !original.Attributes.Any(a => a.Name == attribute.Name) });
+                            originalSlot is { Segment: >= 0 } &&
+                            !originalSlot.Attributes.Any(a => a.Name == attribute.Name) });
                 }
                 if (type == typeof(DataGridTemplateColumn)) continue;
                 var last = column.Attributes.LastOrDefault();
                 var start = last?.FullSpan.End ?? column.OpeningTagSpan.Start + 1 + column.Name.Length;
-                foreach (var property in ColumnProperties(bindingScope != ColumnBindingScope.Blocked))
+                foreach (var property in ColumnProperties(bindingScope != ColumnBindingScope.Blocked || originalBinding != null))
                 {
                     // Opaque expressions and property elements already occupy the property.
                     if (AxamlControlMetadata.HasSourceValue(column, property) ||
                         column.Attributes.Any(a => AxamlSyntaxDocument.GetLocalName(a.Name) == property)) continue;
                     var id = prefix + property;
-                    MissingColumnAttributes.Add(id, new(id, label + property, "", new(start, 0), last?.Quote ?? '"',
+                    var restore = property == "Binding" ? originalBinding : null;
+                    MissingColumnAttributes.Add(id, new(id, label + property, "", new(restore?.Anchor(column) ?? start, 0),
+                        restore?.Quote ?? originalSlot?.Attributes.LastOrDefault()?.Quote ?? last?.Quote ?? '"',
                         null, null, property, DataGridOwner: owner.Key)
-                        { NeedsBindingDirective = property == "Binding" && bindingScope == ColumnBindingScope.NeedsDirective,
+                        { OriginalBinding = restore,
+                            NeedsBindingDirective = property == "Binding" && bindingScope == ColumnBindingScope.NeedsDirective,
                             IsNewSourceBinding = !added && property == "Binding" });
                 }
             }
         }
+    }
+
+    internal static AxamlColumnBinding? ReadOriginalBinding(AxamlSyntaxDocument syntax, AxamlElementSyntax column)
+    {
+        if (column.FindAttribute("Binding") is not { } attr || NewColumnBindingScope(column) == ColumnBindingScope.Blocked ||
+            column.Attributes.Any(a => a.Name != "Binding" &&
+                (AxamlSyntaxDocument.GetLocalName(a.Name) == "Binding" || a.Name.EndsWith(".Binding", StringComparison.Ordinal))) ||
+            column.Children.Any(c => c.LocalName == "Binding" || c.LocalName.EndsWith(".Binding", StringComparison.Ordinal)) ||
+            !TryReadReversibleScalar(attr.Value, attr.Quote, out var value) ||
+            !TryReadDataGridColumnValue("Binding", value, out var parsed) || !IsSimpleBinding(parsed)) return null;
+        var previous = column.Attributes.LastOrDefault(a => a.FullSpan.End <= attr.FullSpan.Start);
+        var start = previous?.FullSpan.End ?? column.OpeningTagSpan.Start + 1 + column.Name.Length;
+        if (!syntax.Text.AsSpan(start, attr.FullSpan.Start - start).IsWhiteSpace()) return null;
+        return new(previous?.Name, syntax.Text[start..attr.ValueSpan.Start], attr.Quote);
     }
 
     internal static string? ColumnDeletionReason(AxamlSyntaxDocument syntax, AxamlElementSyntax column)
@@ -179,6 +208,14 @@ public sealed partial class AxamlStyleValues
         {
             if (!key.StartsWith(prefix, StringComparison.Ordinal)) continue;
             var property = key[prefix.Length..];
+            if (property == "Binding:removed" && slot.OriginalBinding is { } binding &&
+                !values.ContainsKey(prefix + "Binding") && unknown.Remove(key))
+            {
+                var original = slot.Attributes.Single(a => a.Name == "Binding");
+                var start = original.ValueSpan.Start - binding.Prefix.Length;
+                changes.Add(new(start - slot.Start, original.FullSpan.End - start, ""));
+                continue;
+            }
             var attr = slot.Attributes.SingleOrDefault(a => a.Name == property);
             var insertedBinding = attr == null && property == "Binding" && slot.MissingBindingScope != ColumnBindingScope.Blocked;
             if (!unknown.Remove(key) || attr == null && !insertedBinding && !OptionalColumnProperties.Contains(property))
@@ -202,32 +239,69 @@ public sealed partial class AxamlStyleValues
         return AxamlPatchWriter.ApplyEdits(tag, changes);
     }
 
-    private static void ValidateColumnLiteral(StyleSourceValue field, string value)
+    private static bool IsSimpleBinding(object? parsed) => parsed is BindingEditorValue
+    {
+        Path: not ("" or "."), Mode: "Default" or "OneWay" or "OneTime" or "TwoWay",
+        FallbackValue: null, TargetNullValue: null, StringFormat: null, UpdateSourceTrigger: "Default"
+    };
+
+    internal static void ValidateColumnLiteral(StyleSourceValue field, string value, bool fromEditor = false)
     {
         if (!TryReadDataGridColumnValue(field.Property!, value, out var parsed))
             throw new InvalidOperationException(field.Label + " — недопустимое значение.");
-        if (field.IsNewSourceBinding && (parsed is not BindingEditorValue binding || binding.Path is "" or "." ||
-            binding.Mode is not ("Default" or "OneWay" or "OneTime" or "TwoWay") ||
-            binding.FallbackValue != null || binding.TargetNullValue != null || binding.StringFormat != null ||
-            binding.UpdateSourceTrigger != "Default"))
+        // A missing user attribute is a new entry in the dialog. Undo may
+        // instead be restoring a previously accepted edit with options.
+        if (field.IsNewSourceBinding && (fromEditor || field.OriginalBinding == null) && !IsSimpleBinding(parsed))
             throw new InvalidOperationException("Укажите путь и при необходимости Mode, например {Binding Title, Mode=TwoWay}.");
         try { XmlConvert.VerifyXmlChars(value); }
         catch (XmlException ex) { throw new InvalidOperationException(field.Label + " — недопустимый символ XML.", ex); }
     }
 
-    private void AppendColumnInsertions(Dictionary<string, string> values, List<AxamlTextEdit> edits, AxamlInsertionNamespaces namespaces)
+    private void AppendColumnInsertions(Dictionary<string, string> values, List<AxamlTextEdit> edits,
+        AxamlInsertionNamespaces namespaces, HashSet<string> unknown)
     {
         if (MissingColumnAttributes.Count == 0) return;
+        // A removed source attribute may be absent from the ACK, but still
+        // explicitly absent in the requested history snapshot.
+        foreach (var missing in MissingColumnAttributes.Values)
+            if (missing.OriginalBinding != null && !values.ContainsKey(missing.Id)) unknown.Remove(missing.RemovalKey);
+
+        // Generated attributes follow snapshot order. Undo may need to put a
+        // Binding back before a Width that was added later and is still live.
+        var bindingOffsets = new Dictionary<string, int>(StringComparer.Ordinal);
+        if (values.Keys.Any(id => MissingColumnAttributes.TryGetValue(id, out var field) &&
+            field.Property == "Binding" && field.OriginalBinding == null))
+        {
+            var generated = Fields.Where(f => f.IsAddedColumnProperty).ToDictionary(f => f.Id);
+            var next = new Dictionary<string, int>(StringComparer.Ordinal);
+            foreach (var key in values.Keys.Reverse())
+            {
+                if (!key.StartsWith("column/", StringComparison.Ordinal)) continue;
+                var prefix = key[..(key.LastIndexOf('/') + 1)];
+                if (generated.TryGetValue(key, out var live) && live.ColumnAttributeSpan is { } span)
+                    next[prefix] = span.Start - 1;
+                else if (key == prefix + "Binding" && next.TryGetValue(prefix, out var before))
+                    bindingOffsets[key] = before;
+            }
+        }
         // VS requires distinct offsets. Keep the order of the draft across successive ACKs.
         var insertions = new Dictionary<int, StringBuilder>();
         foreach (var (id, value) in values)
         {
             if (!MissingColumnAttributes.TryGetValue(id, out var field)) continue;
-            if (!insertions.TryGetValue(field.Span.Start, out var text))
-                insertions.Add(field.Span.Start, text = new StringBuilder());
+            var start = field.OriginalBinding == null ? bindingOffsets.GetValueOrDefault(id, field.Span.Start) : field.Span.Start;
+            if (!insertions.TryGetValue(start, out var text))
+                insertions.Add(start, text = new StringBuilder());
             AppendColumnAttribute(text, field, value, namespaces);
         }
-        foreach (var (start, text) in insertions) edits.Add(new(start, 0, text.ToString()));
+        foreach (var (start, text) in insertions)
+        {
+            // Undo of remove-Binding + add-Width can replace a generated
+            // attribute at exactly the binding anchor. VS needs one change.
+            var index = edits.FindIndex(e => e.Start == start && e.NewText.Length == 0);
+            if (index >= 0) edits[index] = edits[index] with { NewText = text.ToString() };
+            else edits.Add(new(start, 0, text.ToString()));
+        }
     }
 
     private static void AppendColumnAttribute(StringBuilder text, StyleSourceValue field, string value, AxamlInsertionNamespaces namespaces)
@@ -236,6 +310,11 @@ public sealed partial class AxamlStyleValues
         var escaped = Encode(value, field.Quote);
         if (!TryReadReversibleScalar(escaped, field.Quote, out var decoded) || decoded != value)
             throw new InvalidOperationException(field.Label + " — значение невозможно точно восстановить после Undo.");
+        if (field.OriginalBinding is { } original)
+        {
+            text.Insert(0, original.Prefix + escaped + original.Quote);
+            return;
+        }
         text.Append(' ');
         if (field.NeedsBindingDirective)
             text.Append(namespaces.XamlPrefix()).Append(":CompileBindings=\"False\" ");

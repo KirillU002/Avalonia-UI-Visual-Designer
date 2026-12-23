@@ -3,6 +3,7 @@ using FormDesigner.Models;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Text.Json;
 
 namespace FormDesigner.ViewModels;
 public partial class MainWindowViewModel
@@ -94,7 +95,8 @@ public partial class MainWindowViewModel
         => SaveSourceDataGridColumnDraft(documentId, grid, SourceDataGridColumnOrder(grid), null, changes);
 
     internal void SaveSourceDataGridColumnDraft(string documentId, DesignControlModel grid, AxamlColumnOrder? original,
-        IReadOnlyList<string>? order, IReadOnlyList<(StyleSourceValue Field, string Value)> changes)
+        IReadOnlyList<string>? order, IReadOnlyList<(StyleSourceValue Field, string Value)> changes,
+        IReadOnlyList<StyleSourceValue>? unbind = null)
     {
         // Validate the captured syntax revision even for a move without scalar edits.
         if (ActiveDocumentId != documentId || IsBusy || !Controls.Contains(grid) || original == null
@@ -120,13 +122,52 @@ public partial class MainWindowViewModel
         bool IsRemoved(string key) => removed.Count > 0 && removed.Contains(key[..(key.LastIndexOf('/') + 1)]);
         if (changes.Any(change => IsRemoved(change.Field.Id) || !current.Contains(change.Field) && !draft.Contains(change.Field.Id)))
             throw new InvalidOperationException("Исходный DataGrid изменился. Откройте редактор колонок заново.");
+        unbind ??= Array.Empty<StyleSourceValue>();
+        if (unbind.Any(field => !current.Contains(field) || !field.CanRemoveBinding || IsRemoved(field.Id) ||
+            changes.Any(change => change.Field.Id == field.Id)))
+            throw new InvalidOperationException("Привязка изменилась или требует ручного редактирования в AXAML.");
         var orderChanged = order != null && !original.Origins.Ids.SequenceEqual(order);
-        if (!orderChanged && changes.Count == 0) return;
+        if (!orderChanged && changes.Count == 0 && unbind.Count == 0) return;
         var candidate = CreateDocumentFileModel();
-        candidate.StyleSourceValues = new(candidate.StyleSourceValues ?? new());
-        foreach (var key in candidate.StyleSourceValues.Keys.Where(IsRemoved).ToArray())
-            candidate.StyleSourceValues.Remove(key);
-        foreach (var (field, value) in changes) candidate.StyleSourceValues[field.Id] = value;
+        // Preserve the order of surviving attributes. Dictionary.Remove and
+        // subsequent insertions could reuse a Binding slot for a later Width.
+        var values = new Dictionary<string, string>(StringComparer.Ordinal);
+        var detach = unbind.Select(field => field.Id).ToHashSet(StringComparer.Ordinal);
+        var rebind = changes.Where(c => c.Field.Property == "Binding" && c.Field.ColumnAttributeSpan == null)
+            .Select(c => c.Field).ToArray();
+        var clearMarkers = rebind.Select(field => field.RemovalKey).ToHashSet(StringComparer.Ordinal);
+        foreach (var (key, value) in candidate.StyleSourceValues ?? new())
+        {
+            if (IsRemoved(key) || detach.Contains(key) || clearMarkers.Contains(key)) continue;
+            values.Add(key, value);
+        }
+        foreach (var field in unbind)
+        {
+            if (candidate.StyleSourceValues?.ContainsKey(field.Id) != true)
+                throw new InvalidOperationException("Исходная привязка больше не доступна.");
+            // Absence of a key alone must never delete a user attribute.
+            if (field.OriginalBinding != null) values[field.RemovalKey] = "1";
+        }
+        foreach (var (field, value) in changes)
+        {
+            // Validate against the live dialog even when the last ACK still
+            // has an existing binding and would accept a wider expression.
+            if (field.IsNewSourceBinding) AxamlStyleValues.ValidateColumnLiteral(field, value, fromEditor: true);
+            values[field.Id] = value;
+        }
+        // Re-entering a removed binding before its ACK must recover its
+        // previous place in the saved snapshot, even between generated fields.
+        if (rebind.Length > 0 && _axamlBufferSource is { } buffer && !string.IsNullOrEmpty(_savedSnapshot) &&
+            rebind.Any(field => buffer.StyleCatalog.Fields.Any(old => old.Id == field.Id)) &&
+            JsonSerializer.Deserialize<DesignerDocumentFileModel>(_savedSnapshot, JsonOptions)?.StyleSourceValues is { } saved)
+        {
+            var ordered = new Dictionary<string, string>(StringComparer.Ordinal);
+            foreach (var key in saved.Keys)
+                if (values.TryGetValue(key, out var value)) ordered.Add(key, value);
+            foreach (var pair in values) ordered.TryAdd(pair.Key, pair.Value);
+            values = ordered;
+        }
+        candidate.StyleSourceValues = values;
         if (orderChanged)
         {
             original.WriteOrder(candidate.StyleSourceValues, grid.Id, order!);

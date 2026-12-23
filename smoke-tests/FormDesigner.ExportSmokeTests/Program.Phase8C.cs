@@ -2037,7 +2037,439 @@ internal static partial class Program
         }
         catch (Exception ex) { Console.WriteLine("FAIL Phase8C_VsHostAddBindingIpc: " + ex); failed++; }
 
-        Console.WriteLine($"Phase 8C.7 checks: {passed}/{passed + failed}");
+        static void Unbind(DataGridColumnEditorWindow editor, object id, string owner = "Customers")
+        {
+            var toggle = ColumnAction(editor, id, "RemoveBinding", owner);
+            RequireCapability(Equals(toggle.Content, "Убрать привязку"), "Expected the explicit unbind action.");
+            Click(toggle);
+            RequireCapability(!Field(editor, id, "Binding", owner).IsEnabled && Equals(toggle.Content, "Вернуть привязку"),
+                "Unbinding must be reversible before Apply.");
+        }
+
+        static void CheckBuffer(MainWindowViewModel vm, string buffer, string expected)
+        {
+            var patch = vm.CreateActiveAxamlPatch(buffer);
+            var changes = patch.Edits.Select(e => new AvaloniaDesigner.Host.Protocol.TextEditPayload
+                { Start = e.Start, Length = e.Length, NewText = e.NewText }).ToArray();
+            foreach (var edit in AvaloniaDesigner.VSIX.VsTextPatch.Validate(buffer, changes))
+                buffer = buffer.Remove(edit.Start, edit.Length).Insert(edit.Start, edit.NewText);
+            RequireCapability(patch.CanApply && patch.PatchedText == expected && buffer == expected,
+                "Unexpected source after applying VS edits.\nExpected: " + expected + "\nActual: " + buffer);
+        }
+
+        Check("UnbindDraftAndAtomicValidation", f =>
+        {
+            var vm = f.Vm;
+            var snapshot = vm.ActiveSession.CurrentSnapshot;
+            var editor = OpenColumns(f);
+            Unbind(editor, 0);
+            Click(ColumnAction(editor, 0, "RemoveBinding"));
+            RequireCapability(Field(editor, 0, "Binding").Text == "{Binding Name}" && Field(editor, 0, "Binding").IsEnabled,
+                "The draft lost the original value.");
+            Field(editor, 0, "Binding").Text = "";
+            ClickAction(editor, "Применить");
+            RequireCapability(editor.IsVisible && Text4C(vm) == source, "Typing an empty expression removed a user attribute.");
+            Unbind(editor, 0);
+            Field(editor, 1, "Width").Text = "-2";
+            ClickAction(editor, "Применить");
+            RequireCapability(editor.IsVisible && vm.ActiveSession.CurrentSnapshot == snapshot && Text4C(vm) == source,
+                "A failed batch partially removed a binding.");
+            ClickAction(editor, "Отмена");
+            RequireCapability(Text4C(vm) == source && !vm.HasUnsavedChanges, "Cancelling changed the source.");
+        });
+
+        Check("UnbindOpaqueAndCompiled", f =>
+        {
+            var guarded = new[]
+            {
+                "<DataGridTextColumn Binding='{Binding Title, Converter={StaticResource C}}'/>",
+                "<DataGridCheckBoxColumn Binding='{Binding Approved, FallbackValue=True}'/>",
+                "<DataGridTextColumn Binding='{Binding Title, StringFormat=abc}'/>",
+                "<DataGridTextColumn Binding='{Binding Title, ElementName=Other}'/>",
+                "<DataGridTextColumn Binding='{Binding Title, RelativeSource={RelativeSource Self}}'/>",
+                "<DataGridTextColumn Binding='{Binding Title, Mode=3}'/>",
+                "<DataGridTextColumn Binding='{CompiledBinding Title}'/>",
+                "<DataGridTextColumn Binding='{custom:Opaque A}'/>",
+                "<DataGridTextColumn custom:Binding='{Binding Title}'/>",
+                "<DataGridTextColumn custom:Binding='A' Binding='{Binding Title}'/>",
+                "<DataGridTextColumn><DataGridBoundColumn.Binding><Binding Path='Title'/></DataGridBoundColumn.Binding></DataGridTextColumn>",
+                "<DataGridTemplateColumn/>", "<custom:DataGridTextColumn Binding='{Binding Title}'/>"
+            };
+            var original = MoveDocument(string.Concat(guarded), "<DataGridTextColumn Binding='{Binding Title}'/>", "");
+            Load(f, original);
+            var editor = OpenColumns(f);
+            RequireCapability(editor.GetVisualDescendants().OfType<Button>().Count(b =>
+                AutomationProperties.GetAutomationId(b)?.EndsWith("/RemoveBinding") == true) == 1, "Unsafe removal offered.");
+            Unbind(editor, guarded.Length);
+            ApplyBinding(editor);
+            CheckBuffer(f.Vm, original, MoveDocument(string.Concat(guarded), "<DataGridTextColumn/>", ""));
+
+            var compiled = MoveDocument("<DataGridTextColumn Binding='{Binding Title}'/>",
+                "<DataGridCheckBoxColumn q:CompileBindings='False' Binding='{Binding Approved}'/>", "")
+                .Replace("<Window ", "<Window xmlns:q='" + bindingNs + "' q:CompileBindings='True' ");
+            Load(f, compiled);
+            editor = OpenColumns(f);
+            RequireCapability(!OffersBinding(editor, 0), "Compiled binding became editable.");
+            Unbind(editor, 1);
+            ApplyBinding(editor);
+            CheckBuffer(f.Vm, compiled, compiled.Replace(" Binding='{Binding Approved}'", ""));
+        });
+
+        Check("UnbindLexemeAndOpaqueNeighbours", f =>
+        {
+            const string binding = "\r\n     Binding \t=  '{Binding Name}'";
+            var original = source.Replace(" Binding='{Binding Name}'", binding);
+            Load(f, original);
+            var vm = f.Vm;
+            var editor = OpenColumns(f);
+            Unbind(editor, 0);
+            Unbind(editor, 1);
+            ApplyBinding(editor);
+            var both = original.Replace(binding, "").Replace(" Binding=\"{Binding Enabled}\"", "");
+            CheckBuffer(vm, original, both);
+            vm.MarkAxamlRoundTripSaved(path, both);
+            GridEditorUndo(vm);
+            CheckBuffer(vm, both, original);
+            vm.MarkAxamlRoundTripSaved(path, original);
+            GridEditorUndo(vm, redo: true);
+            CheckBuffer(vm, original, both);
+        });
+
+        Check("UnbindLastAndWidth", f =>
+        {
+            const string binding = "   Binding = '{Binding Title}'";
+            var original = MoveDocument("<DataGridTextColumn Header=\"A\"" + binding + " />", "", "");
+            Load(f, original);
+            var vm = f.Vm;
+            var editor = OpenColumns(f);
+            Unbind(editor, 0);
+            Field(editor, 0, "Width").Text = "120";
+            ApplyBinding(editor);
+            var changed = original.Replace(binding, " Width='120'");
+            CheckBuffer(vm, original, changed);
+            vm.MarkAxamlRoundTripSaved(path, changed);
+            GridEditorUndo(vm);
+            CheckBuffer(vm, changed, original);
+            vm.MarkAxamlRoundTripSaved(path, original);
+            GridEditorUndo(vm, redo: true);
+            CheckBuffer(vm, original, changed);
+            vm.MarkAxamlRoundTripSaved(path, changed);
+            editor = OpenColumns(f);
+            Delete(editor, 0);
+            ApplyDelete(editor);
+            var deleted = MoveDocument("", "", "");
+            CheckBuffer(vm, changed, deleted);
+            vm.MarkAxamlRoundTripSaved(path, deleted);
+            GridEditorUndo(vm);
+            CheckBuffer(vm, deleted, changed);
+            vm.MarkAxamlRoundTripSaved(path, changed);
+            GridEditorUndo(vm);
+            CheckBuffer(vm, changed, original);
+        });
+
+        Check("UnbindMoveRebindStale", f =>
+        {
+            const string first = "<DataGridTextColumn Header='Same' Binding = \"{Binding Title}\" Width='100'/>";
+            const string second = "<DataGridTextColumn Header='Same' Binding = \"{Binding Code}\" Width='100'/>";
+            var original = MoveDocument(first, second, "");
+            Load(f, original);
+            var vm = f.Vm;
+            var stale = OpenColumns(f);
+            Unbind(stale, 1);
+            var editor = OpenColumns(f);
+            Unbind(editor, 0);
+            Click(MoveButton(editor, 0, false));
+            Field(editor, 0, "Header").Text = "Longer header";
+            ApplyBinding(editor);
+            var changed = MoveDocument(second, first.Replace("Same", "Longer header").Replace(" Binding = \"{Binding Title}\"", ""), "");
+            CheckBuffer(vm, original, changed);
+            vm.MarkAxamlRoundTripSaved(path, changed);
+            ClickAction(stale, "Применить");
+            RequireCapability(stale.IsVisible && Text4C(vm) == changed && !vm.HasUnsavedChanges, "Stale editor removed another binding.");
+            ClickAction(stale, "Отмена");
+            editor = OpenColumns(f);
+            RequireCapability(Field(editor, 0, "Binding").Text == "" && Field(editor, 1, "Binding").Text == "{Binding Code}",
+                "Removal changed the other column.");
+            Field(editor, 0, "Binding").Text = "{Binding Other}";
+            ApplyBinding(editor);
+            var rebound = changed.Replace("Longer header'", "Longer header' Binding = \"{Binding Other}\"");
+            CheckBuffer(vm, changed, rebound);
+            vm.MarkAxamlRoundTripSaved(path, rebound);
+            GridEditorUndo(vm);
+            CheckBuffer(vm, rebound, changed);
+            vm.MarkAxamlRoundTripSaved(path, changed);
+            GridEditorUndo(vm);
+            CheckBuffer(vm, changed, original);
+        });
+
+        Check("UnbindUndoBeforeAck", f =>
+        {
+            var original = MoveDocument("<DataGridCheckBoxColumn Binding='{Binding Approved}'/>", "", "");
+            Load(f, original);
+            var vm = f.Vm;
+            var editor = OpenColumns(f);
+            Unbind(editor, 0);
+            ApplyBinding(editor);
+            var sent = original.Replace(" Binding='{Binding Approved}'", "");
+            CheckBuffer(vm, original, sent);
+            var snapshot = vm.ActiveSession.CurrentSnapshot;
+            GridEditorUndo(vm);
+            vm.MarkAxamlRoundTripSaved(path, sent, snapshot);
+            CheckBuffer(vm, sent, original);
+            RequireCapability(vm.HasUnsavedChanges && vm.CreateActiveAxamlPatch(sent + " ") is
+                { CanApply: false, ExternalChangeDetected: true, Edits.Count: 0 }, "Stale buffer was accepted.");
+            vm.MarkAxamlRoundTripSaved(path, original);
+            GridEditorUndo(vm, redo: true);
+            CheckBuffer(vm, original, sent);
+        });
+
+        Check("UnbindGeneratedOrderAndNamespace", f =>
+        {
+            var original = MoveDocument("<DataGridTextColumn Header='index:'/>", "", "");
+            Load(f, original);
+            var vm = f.Vm;
+            var editor = OpenColumns(f);
+            Field(editor, 0, "Binding").Text = titleBinding;
+            ApplyBinding(editor);
+            var bound = Text4C(vm);
+            vm.MarkAxamlRoundTripSaved(path, bound);
+            editor = OpenColumns(f);
+            Field(editor, 0, "Width").Text = "2*";
+            ApplyBinding(editor);
+            var wide = Text4C(vm);
+            RequireCapability(wide.Contains("xmlns:x2=") && wide.Contains(titleBinding + "' Width='2*'"), "Invalid binding order fixture.");
+            vm.MarkAxamlRoundTripSaved(path, wide);
+            editor = OpenColumns(f);
+            Unbind(editor, 0);
+            Field(editor, 0, "Header").Text = "A";
+            ApplyBinding(editor);
+            var changed = original.Replace("Header='index:'", "Header='A' Width='2*'");
+            CheckBuffer(vm, wide, changed);
+            vm.MarkAxamlRoundTripSaved(path, changed);
+            GridEditorUndo(vm);
+            CheckBuffer(vm, changed, wide);
+            vm.MarkAxamlRoundTripSaved(path, wide);
+            GridEditorUndo(vm);
+            CheckBuffer(vm, wide, bound);
+            vm.MarkAxamlRoundTripSaved(path, bound);
+            GridEditorUndo(vm);
+            CheckBuffer(vm, bound, original);
+        });
+
+        Check("UnbindGeneratedThenRemoveColumn", f =>
+        {
+            var original = MoveDocument("<DataGridTextColumn Header='T'/>", "", "");
+            Load(f, original);
+            var vm = f.Vm;
+            var editor = OpenColumns(f);
+            Field(editor, 0, "Binding").Text = titleBinding;
+            ApplyBinding(editor);
+            vm.MarkAxamlRoundTripSaved(path, Text4C(vm));
+            editor = OpenColumns(f);
+            Field(editor, 0, "Width").Text = "120";
+            ApplyBinding(editor);
+            vm.MarkAxamlRoundTripSaved(path, Text4C(vm));
+            editor = OpenColumns(f);
+            Unbind(editor, 0);
+            Field(editor, 0, "IsVisible").Text = "False";
+            ApplyBinding(editor);
+            var detached = original.Replace("Header='T'", "Header='T' Width='120' IsVisible='False'");
+            RequireCapability(Text4C(vm) == detached, "Detaching and appending changed the property order.");
+            vm.MarkAxamlRoundTripSaved(path, detached);
+            editor = OpenColumns(f);
+            Delete(editor, 0);
+            ApplyDelete(editor);
+            var deleted = MoveDocument("", "", "");
+            CheckBuffer(vm, detached, deleted);
+            vm.MarkAxamlRoundTripSaved(path, deleted);
+            GridEditorUndo(vm);
+            CheckBuffer(vm, deleted, detached);
+        });
+
+        Check("UnbindProtectedGeneratedAndRebindBeforeAck", f =>
+        {
+            var original = MoveDocument("<DataGridTextColumn x:Name='Named' Header='T'/>", "", "")
+                .Replace("<Window ", "<Window xmlns:x='" + bindingNs + "' ");
+            Load(f, original);
+            var vm = f.Vm;
+            var editor = OpenColumns(f);
+            Field(editor, 0, "Binding").Text = titleBinding;
+            ApplyBinding(editor);
+            vm.MarkAxamlRoundTripSaved(path, Text4C(vm));
+            editor = OpenColumns(f);
+            Field(editor, 0, "Width").Text = "120";
+            ApplyBinding(editor);
+            var bound = Text4C(vm);
+            vm.MarkAxamlRoundTripSaved(path, bound);
+            editor = OpenColumns(f);
+            Unbind(editor, 0);
+            ApplyBinding(editor);
+            var sent = original.Replace("Header='T'", "Header='T' Width='120'");
+            CheckBuffer(vm, bound, sent);
+            var snapshot = vm.ActiveSession.CurrentSnapshot;
+            editor = OpenColumns(f);
+            Field(editor, 0, "Binding").Text = titleBinding;
+            ApplyBinding(editor);
+            RequireCapability(!vm.HasUnsavedChanges && Text4C(vm) == bound, "Rebinding a pending removal left a phantom edit.");
+            vm.MarkAxamlRoundTripSaved(path, sent, snapshot);
+            CheckBuffer(vm, sent, bound);
+            GridEditorUndo(vm);
+            CheckBuffer(vm, sent, sent);
+            GridEditorUndo(vm);
+            CheckBuffer(vm, sent, bound);
+        });
+
+        Check("UnbindUndoAcrossBindingOptions", f =>
+        {
+            var original = MoveDocument("<DataGridTextColumn Binding='{Binding Title}'/>", "", "");
+            var fallback = original.Replace("{Binding Title}", "{Binding Title, FallbackValue=Unknown}");
+            var unbound = original.Replace(" Binding='{Binding Title}'", "");
+            Load(f, original);
+            var vm = f.Vm;
+            var editor = OpenColumns(f);
+            Field(editor, 0, "Binding").Text = "{Binding Title, FallbackValue=Unknown}";
+            ApplyBinding(editor);
+            CheckBuffer(vm, original, fallback);
+            vm.MarkAxamlRoundTripSaved(path, fallback);
+            editor = OpenColumns(f);
+            RequireCapability(!editor.GetVisualDescendants().OfType<Button>().Any(b =>
+                AutomationProperties.GetAutomationId(b)?.EndsWith("/RemoveBinding") == true),
+                "A binding with fallback became removable.");
+            Field(editor, 0, "Binding").Text = "{Binding Title}";
+            ApplyBinding(editor);
+            vm.MarkAxamlRoundTripSaved(path, original);
+            editor = OpenColumns(f);
+            Unbind(editor, 0);
+            ApplyBinding(editor);
+            vm.MarkAxamlRoundTripSaved(path, unbound);
+            GridEditorUndo(vm);
+            CheckBuffer(vm, unbound, original);
+            GridEditorUndo(vm);
+            CheckBuffer(vm, unbound, fallback);
+            vm.MarkAxamlRoundTripSaved(path, fallback);
+            GridEditorUndo(vm, redo: true);
+            CheckBuffer(vm, fallback, original);
+            GridEditorUndo(vm, redo: true);
+            CheckBuffer(vm, fallback, unbound);
+        });
+
+        Check("UnbindRejectComplexRebindBeforeAck", f =>
+        {
+            var original = MoveDocument("<DataGridTextColumn Binding='{Binding Title}'/>", "", "");
+            Load(f, original);
+            var vm = f.Vm;
+            var editor = OpenColumns(f);
+            Unbind(editor, 0);
+            ApplyBinding(editor);
+            var sent = Text4C(vm);
+            var snapshot = vm.ActiveSession.CurrentSnapshot;
+            editor = OpenColumns(f);
+            Field(editor, 0, "Binding").Text = "{Binding Title, FallbackValue=Unknown}";
+            ClickAction(editor, "Применить");
+            RequireCapability(editor.IsVisible && Text4C(vm) == sent && vm.ActiveSession.CurrentSnapshot == snapshot,
+                "A pending rebind bypassed validation using the older ACK.");
+            ClickAction(editor, "Отмена");
+            vm.MarkAxamlRoundTripSaved(path, sent, snapshot);
+            GridEditorUndo(vm);
+            CheckBuffer(vm, sent, original);
+        });
+
+        Check("UnbindAddedToolboxColumns", f =>
+        {
+            OpenGridProject(f, emptyCanvas);
+            var vm = f.Vm;
+            var grid = DropGrid(vm);
+            var empty = Text4C(vm);
+            var editor = OpenColumns(f);
+            var id = AddDraft(editor, "AddCheckBox", grid.Name);
+            Field(editor, id, "Binding", grid.Name).Text = flagBinding;
+            Field(editor, id, "IsVisible", grid.Name).Text = "True";
+            ApplyBinding(editor);
+            var bound = Text4C(vm);
+            var snapshot = vm.ActiveSession.CurrentSnapshot;
+            editor = OpenColumns(f);
+            Unbind(editor, id, grid.Name);
+            ApplyBinding(editor);
+            var removed = bound.Replace(" x:CompileBindings=\"False\" Binding=\"" + flagBinding + "\"", "");
+            RequireCapability(removed != bound && Text4C(vm) == removed, "The pending binding was not removed.");
+            vm.MarkAxamlRoundTripSaved(path, bound, snapshot);
+            CheckBuffer(vm, bound, removed);
+            vm.MarkAxamlRoundTripSaved(path, removed);
+            GridEditorUndo(vm);
+            CheckBuffer(vm, removed, bound);
+            vm.MarkAxamlRoundTripSaved(path, bound);
+            GridEditorUndo(vm);
+            CheckBuffer(vm, bound, empty);
+            GridEditorUndo(vm);
+            CheckBuffer(vm, bound, emptyCanvas);
+        });
+
+        Check("UnbindGridSaveAndRuntime", f =>
+        {
+            var original = """
+                <Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                        x:Class="Phase8C7.MainWindow" Width="560" Height="300">
+                  <Grid>
+                    <DataGrid x:Name="DataGrid1" AutoGenerateColumns="False">
+                      <DataGrid.Columns>
+                        <DataGridTextColumn Header='Title' x:CompileBindings="False" Binding='{Binding Title, Mode=TwoWay}'   />
+                        <!-- KEEP -->
+                        <DataGridCheckBoxColumn x:CompileBindings='False' Binding = "{Binding Approved, Mode=TwoWay}" Header="Approved" />
+                      </DataGrid.Columns>
+                    </DataGrid>
+                  </Grid>
+                </Window>
+                """.ReplaceLineEndings("\r\n");
+            var folder = Path.Combine(FindRepositoryRoot(), "artifacts", "universal-phase8c8", Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            var file = Path.Combine(folder, "MainWindow.axaml");
+            File.WriteAllText(file, original, new UTF8Encoding(true));
+            var bytes = File.ReadAllBytes(file);
+            OpenGridProject(f, original, file);
+            var vm = f.Vm;
+            vm.SelectSingleControl(Named4C(vm, "DataGrid1"));
+            var ownerId = vm.SelectedControl!.Id;
+            var editor = OpenColumns(f);
+            Unbind(editor, 0, "DataGrid1");
+            Unbind(editor, 1, "DataGrid1");
+            ApplyBinding(editor);
+            var expected = original.Replace(" Binding='" + titleBinding + "'", "").Replace(" Binding = \"" + flagBinding + "\"", "");
+            CheckBuffer(vm, original, expected);
+            RequireCapability(vm.SelectedControl?.Id == ownerId && Save(f.Window, file) && File.ReadAllText(file) == expected, vm.StatusText);
+            var unbound = File.ReadAllBytes(file);
+            GridEditorUndo(vm);
+            RequireCapability(Save(f.Window, file) && File.ReadAllBytes(file).SequenceEqual(bytes), "Undo changed Grid BOM or CRLF.");
+            var restored = Path.Combine(Path.GetDirectoryName(folder)!, Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(restored);
+            File.Copy(file, Path.Combine(restored, "MainWindow.axaml"));
+            GridEditorUndo(vm, redo: true);
+            RequireCapability(Save(f.Window, file) && File.ReadAllBytes(file).SequenceEqual(unbound), "Redo changed Grid bytes.");
+            OpenGridProject(f, File.ReadAllText(file), file);
+            vm.SelectSingleControl(Named4C(vm, "DataGrid1"));
+            editor = OpenColumns(f);
+            RequireCapability(Field(editor, 0, "Binding", "DataGrid1").Text == "" &&
+                Field(editor, 1, "Binding", "DataGrid1").Text == "" && !vm.HasUnsavedChanges, "Binding resurrected on reopen.");
+            ClickAction(editor, "Отмена");
+            PrepareColumnBindingRuntime(folder, true);
+            PrepareColumnBindingRuntime(restored, true);
+            Console.WriteLine("PHASE8C8_GRID_UNBOUND " + Path.GetFileName(folder));
+            Console.WriteLine("PHASE8C8_GRID_RESTORED " + Path.GetFileName(restored));
+        });
+
+        try
+        {
+            AssertRemoveBindingIpc((window, vm, index) =>
+            {
+                var editor = OpenVsColumns(window, vm, "DataGrid1");
+                Unbind(editor, index, "DataGrid1");
+                ApplyBinding(editor);
+            });
+            Console.WriteLine("PASS Phase8C_VsHostRemoveBindingIpc");
+            passed++;
+        }
+        catch (Exception ex) { Console.WriteLine("FAIL Phase8C_VsHostRemoveBindingIpc: " + ex); failed++; }
+
+        Console.WriteLine($"Phase 8C.8 checks: {passed}/{passed + failed}");
         return failed == 0 ? 0 : 1;
 
         static string MoveDocument(string a, string b, string c) => $"""

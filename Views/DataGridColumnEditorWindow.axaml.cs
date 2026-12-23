@@ -48,6 +48,7 @@ public partial class DataGridColumnEditorWindow : Window
         var order = columns?.Origins.Ids.ToList() ?? new List<string>();
         var groups = new Dictionary<string, (TextBlock Heading, string Type, Button Up, Button Down, Button Delete)>();
         var edits = new List<(string ColumnId, StyleSourceValue Field, TextBox Input)>();
+        var unbound = new HashSet<string>(StringComparer.Ordinal);
         string? pendingDelete = null;
         var list = new StackPanel { Spacing = 16 };
 
@@ -90,7 +91,24 @@ public partial class DataGridColumnEditorWindow : Window
                 edits.Add((id, field, input));
                 var label = new TextBlock { Text = field.Property, Width = 165, VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center };
                 DockPanel.SetDock(label, Dock.Left);
-                block.Children.Add(new DockPanel { Children = { label, input } });
+                var row = new DockPanel { Children = { label } };
+                if (field.CanRemoveBinding)
+                {
+                    var toggle = new Button { Content = "Убрать привязку", Margin = new Thickness(6, 0, 0, 0) };
+                    AutomationProperties.SetAutomationId(toggle, prefix + "RemoveBinding");
+                    ToolTip.SetTip(toggle, "После применения ячейки перестанут читать и записывать данные. Колонка останется в таблице.");
+                    toggle.Click += (_, _) =>
+                    {
+                        if (!unbound.Remove(field.Id)) unbound.Add(field.Id);
+                        input.IsEnabled = !unbound.Contains(field.Id);
+                        toggle.Content = input.IsEnabled ? "Убрать привязку" : "Вернуть привязку";
+                        label.Text = input.IsEnabled ? "Binding" : "Binding · убрать";
+                    };
+                    DockPanel.SetDock(toggle, Dock.Right);
+                    row.Children.Add(toggle);
+                }
+                row.Children.Add(input);
+                block.Children.Add(row);
             }
             list.Children.Add(block);
         }
@@ -136,12 +154,10 @@ public partial class DataGridColumnEditorWindow : Window
             if (pendingDelete != null) return;
             try
             {
-                var changes = edits.Where(e => e.Field.Value != (e.Input.Text ?? ""))
+                var changes = edits.Where(e => !unbound.Contains(e.Field.Id) && e.Field.Value != (e.Input.Text ?? ""))
                     .Select(e => (e.Field, e.Input.Text ?? "")).ToArray();
-                if (columns != null && order.SequenceEqual(columns.Origins.Ids))
-                    owner.SaveSourceDataGridColumns(document, dataGrid, changes);
-                else
-                    owner.SaveSourceDataGridColumnDraft(document, dataGrid, columns, order, changes);
+                var removeBindings = edits.Where(e => unbound.Contains(e.Field.Id)).Select(e => e.Field).ToArray();
+                owner.SaveSourceDataGridColumnDraft(document, dataGrid, columns, order, changes, removeBindings);
                 Close();
             }
             catch (InvalidOperationException failure) { error.Text = failure.Message; }

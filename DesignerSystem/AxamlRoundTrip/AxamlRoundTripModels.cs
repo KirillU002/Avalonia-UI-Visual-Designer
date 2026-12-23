@@ -219,7 +219,8 @@ public sealed class AxamlRoundTripDocument
 
         // Only attributes introduced by our patches may disappear on Undo.
         foreach (var field in StyleCatalog.Fields)
-            if (field.DataGridOwner != null && (field.IsAddedColumnProperty || baseline.GeneratedColumnAttributes.Contains(field.Id) ||
+            if (field.DataGridOwner != null && field.OriginalBinding == null &&
+                (field.IsAddedColumnProperty || baseline.GeneratedColumnAttributes.Contains(field.Id) ||
                 baseline.StyleCatalog.MissingColumnAttributes.ContainsKey(field.Id) &&
                 model.StyleSourceValues?.ContainsKey(field.Id) == true))
                 GeneratedColumnAttributes.Add(field.Id);

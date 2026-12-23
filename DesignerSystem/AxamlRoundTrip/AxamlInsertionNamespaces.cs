@@ -77,7 +77,13 @@ internal sealed class AxamlInsertionNamespaces(AxamlRoundTripDocument source)
         }
     }
 
-    internal string XamlPrefix() => PrefixFor(source.Syntax.Root, "x", XamlUri);
+    internal string XamlPrefix()
+    {
+        // A simultaneous Header edit can free a previously occupied spelling.
+        // Prefer our earlier alias on Undo, subject to the same collision checks.
+        var previous = source.GeneratedNamespaces.FirstOrDefault(pair => pair.Value == XamlUri).Key;
+        return PrefixFor(source.Syntax.Root, previous?["xmlns:".Length..] ?? "x", XamlUri);
+    }
 
     internal AxamlTextEdit? Declaration => Added.Count == 0 ? null :
         new(source.Syntax.Root.OpeningTagSpan.Start + source.Syntax.Root.Name.Length + 1, 0,

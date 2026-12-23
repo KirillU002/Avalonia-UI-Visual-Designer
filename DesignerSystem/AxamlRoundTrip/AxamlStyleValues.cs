@@ -14,6 +14,9 @@ public sealed record StyleSourceValue(string Id, string Label, string Value, Axa
     internal bool IsAddedColumnProperty { get; init; }
     internal bool IsNewSourceBinding { get; init; }
     internal bool NeedsBindingDirective { get; init; }
+    internal AxamlColumnBinding? OriginalBinding { get; init; }
+    internal bool CanRemoveBinding { get; init; }
+    internal string RemovalKey => Id + ":removed";
 }
 
 // Only direct Window declarations participate. Paths are local to the fixed Styles/Resources
@@ -229,11 +232,20 @@ public sealed partial class AxamlStyleValues
             (restoredColumns == null || !source.RemovedSources.Values.Any(a => a.InsertedColumns != null))) return edits;
         values ??= new();
         var catalog = source.StyleCatalog;
+        var unknown = values.Keys.Except(catalog.Fields.Select(f => f.Id)).ToHashSet(StringComparer.Ordinal);
         foreach (var field in catalog.Fields)
         {
             if (!values.TryGetValue(field.Id,out var value))
             {
-                if (source.GeneratedColumnAttributes.Contains(field.Id))
+                if (field.OriginalBinding != null && unknown.Remove(field.RemovalKey))
+                {
+                    // The dialog already checked the live expression. Across
+                    // multiple Redos the ACK can still contain an older edit.
+                    if (values[field.RemovalKey] != "1" || field.ColumnAttributeSpan is not { } binding)
+                        throw new InvalidOperationException("Нельзя безопасно убрать эту привязку.");
+                    edits.Add(new(binding.Start, binding.Length, ""));
+                }
+                else if (source.GeneratedColumnAttributes.Contains(field.Id))
                 {
                     if (field.ColumnAttributeSpan is not { } span || span.Start < 1 || source.OriginalText[span.Start - 1] != ' ')
                         throw new InvalidOperationException("Не удалось восстановить исходную запись колонки DataGrid.");
@@ -268,8 +280,7 @@ public sealed partial class AxamlStyleValues
                 throw new InvalidOperationException("Изменение невозможно точно восстановить после Undo.");
             edits.Add(new(field.Span.Start,field.Span.Length,escaped));
         }
-        catalog.AppendColumnInsertions(values, edits, namespaces);
-        var unknown = values.Keys.Except(catalog.Fields.Select(f => f.Id)).ToHashSet(StringComparer.Ordinal);
+        catalog.AppendColumnInsertions(values, edits, namespaces, unknown);
         catalog.ApplyColumnOrders(source, values, edits, unknown, namespaces);
         if (restoredColumns != null)
         {

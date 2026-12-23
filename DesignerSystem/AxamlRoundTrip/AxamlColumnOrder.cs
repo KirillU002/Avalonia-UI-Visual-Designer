@@ -14,7 +14,17 @@ namespace FormDesigner.DesignerSystem.AxamlRoundTrip;
 // Physical slots keep comments and whitespace at their original offsets relative
 // to adjacent slots. A deleted tag leaves a hole, not a renumbered sibling.
 internal sealed record AxamlColumnSlot(int Gap, int Segment, string? ProtectedReason, ColumnBindingScope MissingBindingScope,
-    string? Tag, int Start, int AttributeEnd, AxamlAttributeSyntax[] Attributes);
+    AxamlColumnBinding? OriginalBinding, string? Tag, int Start, int AttributeEnd, AxamlAttributeSyntax[] Attributes);
+
+// Keep the separator, spelling of the assignment and quote even for a
+// column with opaque neighbours that cannot itself be deleted.
+internal sealed record AxamlColumnBinding(string? PreviousAttribute, string Prefix, char Quote)
+{
+    internal int Anchor(AxamlElementSyntax column) => PreviousAttribute == null
+        ? column.OpeningTagSpan.Start + 1 + column.Name.Length
+        : column.FindAttribute(PreviousAttribute)?.FullSpan.End
+            ?? throw new InvalidOperationException("Не найден исходный атрибут перед Binding.");
+}
 
 internal enum ColumnBindingScope { Blocked, Inherited, NeedsDirective }
 
@@ -86,9 +96,10 @@ internal sealed class AxamlColumnOrder
             var span = column.ElementSpan;
             originals[i] = new(span.Start - cursor, barrier ? -1 : segment, reason,
                 !barrier ? AxamlStyleValues.MissingColumnBindingScope(column) : ColumnBindingScope.Blocked,
+                !barrier ? AxamlStyleValues.ReadOriginalBinding(syntax, column) : null,
                 reason == null ? syntax.Text.Substring(span.Start, span.Length) : null, span.Start,
                 column.Attributes.LastOrDefault()?.FullSpan.End ?? span.Start + 1 + column.Name.Length,
-                reason == null ? column.Attributes.ToArray() : Array.Empty<AxamlAttributeSyntax>());
+                !barrier ? column.Attributes.ToArray() : Array.Empty<AxamlAttributeSyntax>());
             if (barrier) segment++;
             cursor = span.End;
         }
