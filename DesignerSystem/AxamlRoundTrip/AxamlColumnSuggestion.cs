@@ -12,8 +12,7 @@ internal sealed record AxamlColumnSuggestion(AxamlRowProperty Field, bool CheckB
     {
         foreach (var field in schema.Fields)
         {
-            // A two-state checkbox cannot round-trip null.
-            var checkBox = field.TypeName == "System.Boolean";
+            var checkBox = AxamlDataGridRowSchema.Compatible(field, true);
             if (!AxamlDataGridRowSchema.Compatible(field, checkBox)) continue;
             var writable = !readOnly && AxamlDataGridRowSchema.CanWrite(field, checkBox);
             if (AxamlStyleValues.TryEditColumnBinding("", field.Name, writable ? "TwoWay" : "OneWay", out var expression))
@@ -33,10 +32,7 @@ internal sealed record AxamlColumnSuggestion(AxamlRowProperty Field, bool CheckB
             var id = columns.Origins.Ids[i];
             if (!retained.Contains(id)) continue;
             var element = columns.Elements[i];
-            if (element.Children.Any(c => c.LocalName == "Binding" || c.LocalName.EndsWith(".Binding", StringComparison.Ordinal)) ||
-                element.Attributes.Any(a => a.Name != "Binding" && !a.Name.StartsWith("xmlns:", StringComparison.Ordinal) &&
-                    (AxamlSyntaxDocument.GetLocalName(a.Name) == "Binding" || a.Name.EndsWith(".Binding", StringComparison.Ordinal))))
-                return null;
+            if (AxamlStyleValues.OtherAssignment(element, "Binding")) return null;
             // Bindings outside the editable projection (including compiled
             // scopes) still occupy a path. Fail closed on opaque expressions.
             if (!draftBindings.ContainsKey(id) && element.GetAttributeValue("Binding") is { } expression &&
@@ -64,6 +60,8 @@ internal sealed record AxamlColumnSuggestion(AxamlRowProperty Field, bool CheckB
         foreach (var field in AxamlStyleValues.DraftFields(columns, id))
         {
             if (field.Property == "Header") changes.Add((field, Field.Name));
+            if (field.Property == "IsThreeState" && AxamlDataGridRowSchema.ThreeState(Field) == true)
+                changes.Add((field, "True"));
             if (field.Property == "Binding") changes.Add((field, Binding));
             if (field.Property == "IsReadOnly" && !Writable) changes.Add((field, "True"));
         }

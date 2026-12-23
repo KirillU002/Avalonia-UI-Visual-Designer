@@ -56,10 +56,15 @@ public sealed partial class AxamlStyleValues
                 var originalSlot = order.Original(idInSource);
                 var bindingScope = added ? order.BindingScope : originalSlot?.MissingBindingScope ?? ColumnBindingScope.Blocked;
                 var originalBinding = originalSlot?.OriginalBinding;
+                var canBind = bindingScope != ColumnBindingScope.Blocked || originalBinding != null;
+                // Do not offer a state change when the binding itself is
+                // protected (compiled, opaque, or unsafe to introduce).
+                var canEditState = type == typeof(DataGridCheckBoxColumn) && canBind && !OtherAssignment(column, "IsThreeState");
                 var prefix = $"column/{order.Origins.Owner}/{idInSource}/";
                 var label = $"Колонка {index + 1} · ";
                 foreach (var attribute in column.Attributes)
                 {
+                    if (attribute.Name == "IsThreeState" && !canEditState) continue;
                     if (attribute.Name == "Binding" && CompileBindings(column) == true) continue;
                     if (!TryReadReversibleScalar(attribute.Value, attribute.Quote, out var value) ||
                         !TryReadDataGridColumnValue(attribute.Name, value, out var parsed)) continue;
@@ -96,7 +101,7 @@ public sealed partial class AxamlStyleValues
                 if (type == typeof(DataGridTemplateColumn)) continue;
                 var last = column.Attributes.LastOrDefault();
                 var start = last?.FullSpan.End ?? column.OpeningTagSpan.Start + 1 + column.Name.Length;
-                foreach (var property in ColumnProperties(bindingScope != ColumnBindingScope.Blocked || originalBinding != null))
+                foreach (var property in ColumnProperties(canBind, canEditState))
                 {
                     // Opaque expressions and property elements already occupy the property.
                     if (AxamlControlMetadata.HasSourceValue(column, property) ||
@@ -113,6 +118,11 @@ public sealed partial class AxamlStyleValues
             }
         }
     }
+
+    internal static bool OtherAssignment(AxamlElementSyntax element, string property) =>
+        element.Attributes.Any(a => a.Name != property && !a.Name.StartsWith("xmlns:", StringComparison.Ordinal) &&
+            (AxamlSyntaxDocument.GetLocalName(a.Name) == property || a.Name.EndsWith("." + property, StringComparison.Ordinal))) ||
+        element.Children.Any(c => c.LocalName == property || c.LocalName.EndsWith("." + property, StringComparison.Ordinal));
 
     internal static AxamlColumnBinding? ReadOriginalBinding(AxamlSyntaxDocument syntax, AxamlElementSyntax column)
     {
@@ -141,7 +151,8 @@ public sealed partial class AxamlStyleValues
                 PropertyExpressionProjection.XamlAttribute(column, "CompileBindings") == attribute.Value &&
                 string.Equals(attribute.Value, "False", StringComparison.OrdinalIgnoreCase) &&
                 AxamlStructuralPolicy.Namespaces(column).GetValueOrDefault("xmlns:" + attribute.Name.Split(':')[0]) == XamlNs) continue;
-            if (attribute.Name == "Binding" && CompileBindings(column) == true ||
+            if (attribute.Name == "IsThreeState" && column.LocalName != nameof(DataGridCheckBoxColumn) ||
+                attribute.Name == "Binding" && CompileBindings(column) == true ||
                 !TryReadReversibleScalar(attribute.Value, attribute.Quote, out var value) ||
                 !TryReadDataGridColumnValue(attribute.Name, value, out _))
                 return $"Свойство {attribute.Name} требует проверки в AXAML перед удалением.";
@@ -163,13 +174,17 @@ public sealed partial class AxamlStyleValues
         }
     }
 
-    private static IEnumerable<string> ColumnProperties(bool binding) =>
-        binding ? OptionalColumnProperties.Append("Binding") : OptionalColumnProperties;
+    private static IEnumerable<string> ColumnProperties(bool binding, bool checkBox)
+    {
+        foreach (var name in OptionalColumnProperties) yield return name;
+        if (checkBox) yield return "IsThreeState";
+        if (binding) yield return "Binding";
+    }
 
     internal static IEnumerable<StyleSourceValue> DraftFields(AxamlColumnOrder columns, string id)
     {
         var prefix = $"column/{columns.Origins.Owner}/{id}/";
-        foreach (var property in ColumnProperties(columns.CanAddBinding))
+        foreach (var property in ColumnProperties(columns.CanAddBinding, AxamlColumnOrder.TypeName(id) == nameof(DataGridCheckBoxColumn)))
             yield return new(prefix + property, property, "", default, '"', null, null, property,
                 DataGridOwner: columns.Origins.Owner)
                 { NeedsBindingDirective = property == "Binding" && columns.BindingScope == ColumnBindingScope.NeedsDirective };
@@ -218,7 +233,8 @@ public sealed partial class AxamlStyleValues
             }
             var attr = slot.Attributes.SingleOrDefault(a => a.Name == property);
             var insertedBinding = attr == null && property == "Binding" && slot.MissingBindingScope != ColumnBindingScope.Blocked;
-            if (!unknown.Remove(key) || attr == null && !insertedBinding && !OptionalColumnProperties.Contains(property))
+            if (!unknown.Remove(key) || attr == null && !insertedBinding && !OptionalColumnProperties.Contains(property) &&
+                !(property == "IsThreeState" && slot.CheckBox))
                 throw new InvalidOperationException("Неоднозначное свойство восстанавливаемой колонки.");
             var quote = attr?.Quote ?? slot.Attributes.LastOrDefault()?.Quote ?? '"';
             var field = new StyleSourceValue(key, property, "", default, quote, null, null, property)
@@ -389,7 +405,8 @@ public sealed partial class AxamlStyleValues
             if (!TryReadReversibleScalar(attribute.Value, attribute.Quote, out var value)) return ColumnBindingScope.Blocked;
             if ((attribute.Name == "Name" || attribute.Name.EndsWith(":Name", StringComparison.Ordinal) &&
                 PropertyExpressionProjection.XamlAttribute(column, "Name") == value) && !value.TrimStart().StartsWith('{')) continue;
-            if (!TryReadDataGridColumnValue(attribute.Name, value, out _)) return ColumnBindingScope.Blocked;
+            if (attribute.Name == "IsThreeState" && column.LocalName != nameof(DataGridCheckBoxColumn) ||
+                !TryReadDataGridColumnValue(attribute.Name, value, out _)) return ColumnBindingScope.Blocked;
         }
         return scope;
     }
@@ -435,7 +452,7 @@ public sealed partial class AxamlStyleValues
         { value = binding; return true; }
         if (text.Length > 1024 || text.TrimStart().StartsWith('{')) return false;
         if (name is "Header" or "SortMemberPath") { value = text; return true; }
-        if (name is "CanUserSort" or "CanUserResize" or "CanUserReorder" or "IsReadOnly" or "IsVisible"
+        if (name is "CanUserSort" or "CanUserResize" or "CanUserReorder" or "IsReadOnly" or "IsVisible" or "IsThreeState"
             && bool.TryParse(text, out var flag)) { value = flag; return true; }
         if (name is "MinWidth" or "MaxWidth" && double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var extent)
             && double.IsFinite(extent) && extent >= 0 && extent <= 1e6)

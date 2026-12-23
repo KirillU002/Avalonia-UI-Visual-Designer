@@ -53,6 +53,7 @@ public partial class DataGridColumnEditorWindow : Window
         string? pendingDelete = null;
         var list = new StackPanel { Spacing = 16 };
         AxamlRowCollection? collection = null;
+        var error = new TextBlock { TextWrapping = Avalonia.Media.TextWrapping.Wrap };
         var choicesPanel = new StackPanel { Spacing = 6 };
         var sidebar = new ScrollViewer { Width = 284, Margin = new Thickness(14, 0, 0, 0), Content = choicesPanel, IsVisible = false };
         DockPanel.SetDock(sidebar, Dock.Right);
@@ -76,7 +77,8 @@ public partial class DataGridColumnEditorWindow : Window
             {
                 var name = column.Field.Name;
                 var status = new TextBlock { FontSize = 12 };
-                var label = new TextBlock { Text = name + " · " + column.Field.TypeName["System.".Length..],
+                var type = AxamlDataGridRowSchema.ThreeState(column.Field) == true ? "Boolean?" : column.Field.TypeName["System.".Length..];
+                var label = new TextBlock { Text = name + " · " + type,
                     TextTrimming = Avalonia.Media.TextTrimming.CharacterEllipsis };
                 var pick = new CheckBox { Content = new StackPanel { Children = { label, status } } };
                 AutomationProperties.SetAutomationId(pick, "DataGrid.Generate." + name);
@@ -107,7 +109,8 @@ public partial class DataGridColumnEditorWindow : Window
                 // Keep a conflicting selection visible and removable. Applying
                 // it must fail as a whole, not drop one choice silently.
                 pick.IsEnabled = pick.IsChecked == true || paths != null && !used;
-                status.Text = used ? "Уже привязано" : (column.CheckBox ? "Флажок" : "Текст") +
+                var kind = AxamlDataGridRowSchema.ThreeState(column.Field) == true ? "Три состояния" : column.CheckBox ? "Флажок" : "Текст";
+                status.Text = used ? "Уже привязано" : kind +
                     (column.Writable ? " · TwoWay" : " · OneWay · только чтение");
             }
         }
@@ -145,6 +148,7 @@ public partial class DataGridColumnEditorWindow : Window
                     {
                         "Width" => "Не задано · Auto, 120, 2*, SizeToCells или SizeToHeader",
                         "Binding" => "Не задано · {Binding Title, Mode=TwoWay}",
+                        "IsThreeState" => "Для bool? — True, для bool — False",
                         "IsReadOnly" or "IsVisible" => "Не задано · True или False",
                         _ => "Не задано · текст заголовка"
                     };
@@ -178,11 +182,27 @@ public partial class DataGridColumnEditorWindow : Window
                     {
                         if (!ReadDraft(out var binding)) return;
                         var original = input.Text ?? "";
-                        var dialog = new PropertyExpressionEditorWindow(original, binding, collection?.Schema ?? columns.RowSchema,
-                            AxamlSyntaxDocument.GetLocalName(type) == "DataGridCheckBoxColumn");
+                        var schema = collection?.Schema ?? columns.RowSchema;
+                        var checkBox = AxamlSyntaxDocument.GetLocalName(type) == "DataGridCheckBoxColumn";
+                        var dialog = new PropertyExpressionEditorWindow(original, binding, schema, checkBox);
                         var result = await dialog.ShowDialog<string?>(this);
-                        if (result != null && IsVisible && (input.Text ?? "") == original && input.IsEnabled)
-                            input.Text = result;
+                        if (result == null || !IsVisible || (input.Text ?? "") != original || !input.IsEnabled) return;
+                        if (checkBox && AxamlStyleValues.TrySimpleColumnBinding(result, out var updated) &&
+                            schema.ThreeStateFor(updated.Path) is { } required)
+                        {
+                            var state = edits.SingleOrDefault(e => e.ColumnId == id && e.Field.Property == "IsThreeState");
+                            if (state.Input == null)
+                            {
+                                error.Text = "Режим IsThreeState защищён. Проверьте колонку в AXAML.";
+                                return;
+                            }
+                            // Going back to the original path before Apply must
+                            // also recover the original spelling or absence.
+                            var initial = state.Field.Value;
+                            state.Input.Text = required == (bool.TryParse(initial, out var enabled) && enabled)
+                                ? initial : required.ToString();
+                        }
+                        input.Text = result;
                     };
                     RefreshButton();
                     DockPanel.SetDock(edit, Dock.Right);
@@ -220,7 +240,6 @@ public partial class DataGridColumnEditorWindow : Window
             Orientation = Avalonia.Layout.Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 0, 0, 12),
             Children = { addText, addCheck }
         };
-        var error = new TextBlock { TextWrapping = Avalonia.Media.TextWrapping.Wrap };
         var top = new StackPanel { Spacing = 6 };
         DockPanel.SetDock(top, Dock.Top);
         if (columns is { CanAppend: true })

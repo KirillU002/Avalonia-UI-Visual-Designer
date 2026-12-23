@@ -228,20 +228,23 @@ internal static partial class Program
             noCollection[(noCollection.IndexOf("</DataGrid.Columns>", StringComparison.Ordinal) + "</DataGrid.Columns>".Length)..];
         var blank = rowSource[..rowSource.IndexOf("<Grid>", StringComparison.Ordinal)] + "<!-- KEEP -->\r\n  <Grid x:Name=\"Host\" />\r\n</Window>";
 
-        var generationProject = new Lazy<(string Folder, AxamlTypeRecognition Catalog)>(() =>
+        Lazy<(string Folder, AxamlTypeRecognition Catalog)> GenerationProject(string phase) => new(() =>
         {
-            var folder = RowFolder("universal-phase8c12");
-            PrepareColumnBindingRuntime(folder, true, "Phase8C12");
-            File.WriteAllText(Path.Combine(folder, "MainWindow.axaml"), noColumns.Replace("Phase8C10", "Phase8C12"));
-            return BuildRowProject(folder, "Phase8C12");
+            var folder = RowFolder("universal-" + phase.ToLowerInvariant());
+            PrepareColumnBindingRuntime(folder, true, phase);
+            File.WriteAllText(Path.Combine(folder, "MainWindow.axaml"), noColumns.Replace("Phase8C10", phase));
+            return BuildRowProject(folder, phase);
         });
 
-        static void SaveGeneration(string layout, byte[] bytes)
+        var generationProject = GenerationProject("Phase8C12");
+        var nullableProject = GenerationProject("Phase8C13");
+
+        static void SaveGeneration(string layout, byte[] bytes, string phase = "Phase8C12")
         {
-            var folder = RowFolder("universal-phase8c12");
+            var folder = RowFolder("universal-" + phase.ToLowerInvariant());
             File.WriteAllBytes(Path.Combine(folder, "MainWindow.axaml"), bytes);
-            PrepareColumnBindingRuntime(folder, layout == "GRID", "Phase8C12");
-            Console.WriteLine("PHASE8C12_" + layout + " " + Path.GetFileName(folder));
+            PrepareColumnBindingRuntime(folder, layout.StartsWith("GRID", StringComparison.Ordinal), phase);
+            Console.WriteLine(phase.ToUpperInvariant() + "_" + layout + " " + Path.GetFileName(folder));
         }
 
         static CheckBox? Suggestion(DataGridColumnEditorWindow editor, string name) =>
@@ -261,11 +264,315 @@ internal static partial class Program
             }
         }
 
+        const string triOwner = "DataGrid1";
+        var checkSource = rowSource.Replace("Phase8C10", "Phase8C13");
+        void OpenTri(PointerFixture f, string text, string file = path) =>
+            OpenRowGrid(f, text, file, nullableProject.Value.Catalog);
+
+        static void GenerateTri(DataGridColumnEditorWindow editor)
+        {
+            ChooseCollection(editor);
+            Pick(editor, "Optional", "ReadOnlyFlag", "Title", "Approved");
+            ApplyBinding(editor);
+        }
+
+        static void ChooseFlag(DataGridColumnEditorWindow editor, object index, string field, string mode)
+        {
+            var dialog = OpenBinding(editor, index, triOwner);
+            ChooseRowField(dialog, field);
+            if (field == "ReadOnlyFlag")
+            {
+                RequireCapability(Equals(dialog.BindingModeEditor.SelectedItem, "OneWay"), "Read-only flag advertised writes.");
+                dialog.BindingModeEditor.SelectedItem = "TwoWay";
+                RequireCapability(!dialog.Apply(), "Accepted TwoWay on a getter-only nullable flag.");
+            }
+            dialog.BindingModeEditor.SelectedItem = mode;
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            RequireCapability(RowNotice(dialog).Contains(field == "Approved" ? "двумя состояниями" : "IsThreeState=True"),
+                "No state information in fx for " + field);
+            Click(BindingAction(dialog, "Применить"));
+        }
+
+        void ReopenTri(PointerFixture f, string file, string layout)
+        {
+            var vm = f.Vm;
+            var bytes = File.ReadAllBytes(file);
+            var text = File.ReadAllText(file);
+            OpenTri(f, text, file);
+            var grid = vm.SelectedControl!;
+            var native = (DataGrid)AxamlPhase4Projection.Create(vm.ActiveAxamlSourceDocument!.SourceMap.ByControlId[grid.Id],
+                grid, isDesignMode: true)!;
+            RequireCapability(!vm.HasUnsavedChanges && native.Columns.Count == 4 && native.ItemsSource == null &&
+                native.Columns[0] is DataGridCheckBoxColumn { IsThreeState: false } &&
+                native.Columns[1] is DataGridCheckBoxColumn { IsThreeState: true, IsReadOnly: false } &&
+                native.Columns[2] is DataGridCheckBoxColumn { IsThreeState: true, IsReadOnly: true } &&
+                native.Columns[3] is DataGridTextColumn &&
+                !AppDomain.CurrentDomain.GetAssemblies().Any(a => a.GetName().Name == "Phase8C13"),
+                "Incorrect native projection or fixture assembly loaded.");
+            var editor = OpenColumns(f);
+            RequireCapability(Suggestion(editor, "Optional") is { IsEnabled: false } &&
+                Suggestion(editor, "ReadOnlyFlag") is { IsEnabled: false } &&
+                Field(editor, 0, "IsThreeState", triOwner).Text == "" && Field(editor, 1, "IsThreeState", triOwner).Text == "True" &&
+                Field(editor, 2, "IsThreeState", triOwner).Text == "True" &&
+                !editor.GetVisualDescendants().OfType<TextBox>().Any(b => AutomationProperties.GetAutomationId(b) == "column/DataGrid1/3/IsThreeState"),
+                "State setting leaked or was lost on reopen.");
+            ChooseFlag(editor, 1, "Optional", "OneWay");
+            ApplyBinding(editor);
+            var oneWay = text.Replace("Path=Optional, Mode=TwoWay", "Path=Optional, Mode=OneWay");
+            RequireCapability(oneWay != text && Text4C(vm) == oneWay && Save(f.Window, file), "Changing mode touched another attribute.");
+            SaveGeneration(layout + "_ONEWAY", File.ReadAllBytes(file), "Phase8C13");
+            GridEditorUndo(vm);
+            RequireCapability(Save(f.Window, file) && File.ReadAllBytes(file).SequenceEqual(bytes), "Mode undo changed original bytes.");
+            GridEditorUndo(vm, redo: true);
+            CheckBuffer(vm, text, oneWay);
+        }
+
+        Check("TriStateGrid", f =>
+        {
+            var text = blank.Replace("Phase8C10", "Phase8C13");
+            var file = Path.Combine(RowFolder("universal-phase8c13"), "MainWindow.axaml");
+            File.WriteAllText(file, text, new UTF8Encoding(true));
+            var original = File.ReadAllBytes(file);
+            var vm = f.Vm;
+            vm.LoadAxamlImportedDocument(new AxamlImportService().Import(text, file, recognition: nullableProject.Value.Catalog), file);
+            vm.ActiveAxamlSourceDocument!.SetTextEncoding(new UTF8Encoding(true));
+            var grid = DropGrid(vm, Named4C(vm, "Host").Id);
+            var empty = Text4C(vm);
+            GenerateTri(OpenColumns(f));
+            RequireCapability(Save(f.Window, file), vm.StatusText);
+            var bytes = File.ReadAllBytes(file);
+            SaveGeneration("GRID_WRITABLE", bytes, "Phase8C13");
+            GridEditorUndo(vm);
+            CheckBuffer(vm, File.ReadAllText(file), empty);
+            GridEditorUndo(vm);
+            RequireCapability(Save(f.Window, file) && File.ReadAllBytes(file).SequenceEqual(original), "Grid undo changed BOM or CRLF.");
+            GridEditorUndo(vm, redo: true);
+            GridEditorUndo(vm, redo: true);
+            RequireCapability(Save(f.Window, file) && File.ReadAllBytes(file).SequenceEqual(bytes) && Named4C(vm, triOwner).Id == grid.Id,
+                "Nullable redo changed bytes or owner identity.");
+            ReopenTri(f, file, "GRID");
+        });
+
+        string? triCanvas = null;
+        try
+        {
+            AssertGridItemsSourceIpc(nullableProject.Value.Folder,
+                (window, vm) => GenerateTri(OpenVsColumns(window, vm, triOwner)), text => triCanvas = text, "Phase8C13");
+            SaveGeneration("CANVAS_WRITABLE", Encoding.UTF8.GetBytes(triCanvas!), "Phase8C13");
+            Console.WriteLine("PASS Phase8C_TriStateVsHostIpc");
+            passed++;
+        }
+        catch (Exception ex) { Console.WriteLine("FAIL Phase8C_TriStateVsHostIpc: " + ex); failed++; }
+
+        Check("TriStateCanvasReopen", f =>
+        {
+            var file = Path.Combine(RowFolder("universal-phase8c13"), "MainWindow.axaml");
+            File.WriteAllText(file, triCanvas ?? throw new Exception("Missing Canvas ACK."), new UTF8Encoding(true));
+            ReopenTri(f, file, "CANVAS");
+        });
+
+        Check("TriStateImported", f =>
+        {
+            var before = checkSource.Replace("<DataGrid.Columns>", """
+                <DataGrid.Columns>
+                    <DataGridCheckBoxColumn x:CompileBindings='False' Header="Approved" Binding="{Binding Path=Approved, Mode=TwoWay}" />
+                    <!-- Keep this gap and the original quotes. -->
+                    <DataGridCheckBoxColumn x:CompileBindings='False' Header="Optional" Binding = '{Binding Path=Approved, Mode=TwoWay}' />
+                    <DataGridCheckBoxColumn x:CompileBindings='False' Header="ReadOnlyFlag" IsReadOnly='True' />
+                """.ReplaceLineEndings("\r\n"))
+                .Replace("Header='Row'", "Header='Title'")
+                .Replace("<DataGridCheckBoxColumn x:CompileBindings='False' Header=\"Row\" Binding=\"{Binding Path=Approved, Mode=TwoWay}\" />", "");
+            var file = Path.Combine(RowFolder("universal-phase8c13"), "MainWindow.axaml");
+            File.WriteAllText(file, before, new UTF8Encoding(true));
+            var original = File.ReadAllBytes(file);
+            OpenTri(f, before, file);
+            var editor = OpenColumns(f);
+            ChooseFlag(editor, 1, "Optional", "TwoWay");
+            ChooseFlag(editor, 2, "ReadOnlyFlag", "OneWay");
+            RequireCapability(Field(editor, 1, "IsThreeState", triOwner).Text == "True" &&
+                Field(editor, 2, "IsThreeState", triOwner).Text == "True" && !f.Vm.HasUnsavedChanges, "Missing paired draft.");
+            ApplyBinding(editor);
+            var after = before.Replace("Binding = '{Binding Path=Approved, Mode=TwoWay}'",
+                "Binding = '{Binding Path=Optional, Mode=TwoWay}' IsThreeState='True'")
+                .Replace("IsReadOnly='True'", "IsReadOnly='True' IsThreeState='True' Binding='{Binding Path=ReadOnlyFlag, Mode=OneWay}'");
+            CheckBuffer(f.Vm, before, after);
+            RequireCapability(Save(f.Window, file), f.Vm.StatusText);
+            var bytes = File.ReadAllBytes(file);
+            SaveGeneration("GRID_IMPORTED", bytes, "Phase8C13");
+            GridEditorUndo(f.Vm);
+            RequireCapability(Save(f.Window, file) && File.ReadAllBytes(file).SequenceEqual(original), "Imported undo lost exact bytes.");
+            GridEditorUndo(f.Vm, redo: true);
+            RequireCapability(Save(f.Window, file) && File.ReadAllBytes(file).SequenceEqual(bytes), "Imported redo changed bytes.");
+        });
+
+        Check("TriStateRestoreAfterDelete", f =>
+        {
+            OpenTri(f, checkSource);
+            var editor = OpenColumns(f);
+            ChooseFlag(editor, 1, "Optional", "TwoWay");
+            ApplyBinding(editor);
+            var enabled = Text4C(f.Vm);
+            RequireCapability(enabled.Contains("Path=Optional, Mode=TwoWay") && enabled.Contains("IsThreeState=\"True\""),
+                "State setting missing on existing flag.");
+            f.Vm.MarkAxamlRoundTripSaved(path, enabled);
+            editor = OpenColumns(f);
+            Delete(editor, 1, triOwner);
+            ApplyBinding(editor);
+            var deleted = Text4C(f.Vm);
+            RequireCapability(!deleted.Contains("IsThreeState") && deleted.Contains("<!-- KEEP -->"), "Wrong column deleted.");
+            f.Vm.MarkAxamlRoundTripSaved(path, deleted);
+            GridEditorUndo(f.Vm);
+            CheckBuffer(f.Vm, deleted, enabled);
+            f.Vm.MarkAxamlRoundTripSaved(path, enabled);
+            GridEditorUndo(f.Vm);
+            CheckBuffer(f.Vm, enabled, checkSource);
+            GridEditorUndo(f.Vm, redo: true);
+            CheckBuffer(f.Vm, enabled, enabled);
+            GridEditorUndo(f.Vm, redo: true);
+            CheckBuffer(f.Vm, enabled, deleted);
+        });
+
+        Check("TriStateAuthoredLexemes", f =>
+        {
+            var before = checkSource.Replace("Path=Approved,", "Path=Optional,")
+                .Replace("Header=\"Row\"", "IsThreeState  = 'true' Header=\"Row\" local:Info='keep &amp; me'");
+            OpenTri(f, before);
+            var editor = OpenColumns(f);
+            ChooseFlag(editor, 1, "Approved", "TwoWay");
+            RequireCapability(Field(editor, 1, "IsThreeState", triOwner).Text == "False", "bool still permits null.");
+            ChooseFlag(editor, 1, "Optional", "TwoWay");
+            RequireCapability(Field(editor, 1, "IsThreeState", triOwner).Text == "true", "Did not restore authored spelling.");
+            ApplyBinding(editor);
+            RequireCapability(!f.Vm.HasUnsavedChanges, "Reselecting the original field changed the draft.");
+            editor = OpenColumns(f);
+            ChooseFlag(editor, 1, "Approved", "TwoWay");
+            ApplyBinding(editor);
+            var after = before.Replace("Path=Optional,", "Path=Approved,").Replace("'true'", "'False'");
+            CheckBuffer(f.Vm, before, after);
+            f.Vm.MarkAxamlRoundTripSaved(path, after);
+            GridEditorUndo(f.Vm);
+            CheckBuffer(f.Vm, after, before);
+        });
+
+        Check("TriStateManualDraftAndReorder", f =>
+        {
+            OpenTri(f, checkSource);
+            var editor = OpenColumns(f);
+            var flag = AddDraft(editor, "AddCheckBox", triOwner);
+            ChooseFlag(editor, flag, "Optional", "TwoWay");
+            Click(ColumnAction(editor, flag, "MoveUp", triOwner));
+            ApplyBinding(editor);
+            var after = Text4C(f.Vm);
+            f.Vm.MarkAxamlRoundTripSaved(path, after);
+            editor = OpenColumns(f);
+            RequireCapability(VisibleColumnId(editor, triOwner, 1) == flag &&
+                Field(editor, flag, "IsThreeState", triOwner).Text == "True", "Reorder changed checkbox identity.");
+            Unbind(editor, flag, triOwner);
+            ApplyBinding(editor);
+            var unbound = Text4C(f.Vm);
+            RequireCapability(!unbound.Contains("Path=Optional") && unbound.Contains("IsThreeState=\"True\""),
+                "Removing Binding also removed the column setting.");
+            f.Vm.MarkAxamlRoundTripSaved(path, unbound);
+            GridEditorUndo(f.Vm);
+            CheckBuffer(f.Vm, unbound, after);
+            GridEditorUndo(f.Vm);
+            CheckBuffer(f.Vm, unbound, checkSource);
+        });
+
+        Check("TriStateRejectInvalidPairs", f =>
+        {
+            var before = checkSource.Replace("Header=\"Row\"", "IsThreeState='False' Header=\"Row\"");
+            OpenTri(f, before);
+            var vm = f.Vm;
+            var snapshot = vm.ActiveSession.CurrentSnapshot;
+            foreach (var (key, value) in new[] { ("Binding", "{Binding Optional, Mode=TwoWay}"), ("IsThreeState", "True") })
+            {
+                var field = vm.StyleFields.Single(x => x.Id == "column/DataGrid1/1/" + key);
+                try
+                {
+                    vm.SaveSourceStyleValue(vm.ActiveDocumentId, field, value);
+                    throw new Exception("Direct Inspector bypassed the state guard.");
+                }
+                catch (InvalidOperationException failure) when (failure.Message.Contains("IsThreeState")) { }
+            }
+            var editor = OpenColumns(f);
+            Field(editor, 0, "Header", triOwner).Text = "Should not commit";
+            Field(editor, 1, "Binding", triOwner).Text = "{Binding Optional, Mode=TwoWay}";
+            ClickAction(editor, "Применить");
+            RequireCapability(editor.IsVisible && vm.ActiveSession.CurrentSnapshot == snapshot && Text4C(vm) == before,
+                "Invalid manual pair committed part of a draft.");
+            Field(editor, 1, "IsThreeState", triOwner).Text = "True";
+            ApplyBinding(editor);
+            GridEditorUndo(vm);
+            CheckBuffer(vm, before, before);
+        });
+
+        Check("TriStateProtectedAndUnknown", f =>
+        {
+            foreach (var before in new[] {
+                checkSource.Replace("Header=\"Row\"", "Header=\"Row\" IsThreeState='{DynamicResource isTri}'"),
+                checkSource.Replace("Header=\"Row\"", "Header=\"Row\" local:IsThreeState='False'"),
+                checkSource.Replace("Mode=TwoWay}\" />", "Mode=TwoWay}\"><DataGridCheckBoxColumn.IsThreeState>True</DataGridCheckBoxColumn.IsThreeState></DataGridCheckBoxColumn>") })
+            {
+                OpenTri(f, before);
+                var editor = OpenColumns(f);
+                RequireCapability(!editor.GetVisualDescendants().OfType<TextBox>().Any(b =>
+                    AutomationProperties.GetAutomationId(b) == "column/DataGrid1/1/IsThreeState"), "Protected setting exposed.");
+                Field(editor, 1, "Binding", triOwner).Text = "{Binding Optional, Mode=TwoWay}";
+                ClickAction(editor, "Применить");
+                RequireCapability(editor.IsVisible && Text4C(f.Vm) == before, "Opaque setting overwritten.");
+                ClickAction(editor, "Отмена");
+            }
+            var unknown = checkSource.Replace("local:ScreenModel", "local:Missing");
+            OpenTri(f, unknown);
+            var manual = OpenColumns(f);
+            SetBinding(manual, 1, "Optional", "OneWay", triOwner);
+            ApplyBinding(manual);
+            CheckBuffer(f.Vm, unknown, unknown.Replace("Path=Approved, Mode=TwoWay", "Path=Optional, Mode=OneWay"));
+        });
+
+        Check("TriStateOpaqueBinding", f =>
+        {
+            foreach (var before in new[] {
+                checkSource.Replace("{Binding Path=Approved, Mode=TwoWay}", "{StaticResource custom}"),
+                checkSource.Replace("x:CompileBindings='False' Header=\"Row\"", "x:CompileBindings='True' IsThreeState='False' Header=\"Row\""),
+                checkSource.Replace("Binding=\"{Binding Path=Approved, Mode=TwoWay}\"", "local:Binding='kept'") })
+            {
+                OpenTri(f, before);
+                var editor = OpenColumns(f);
+                RequireCapability(!editor.GetVisualDescendants().OfType<TextBox>().Any(b =>
+                    AutomationProperties.GetAutomationId(b) == "column/DataGrid1/1/IsThreeState"),
+                    "A protected binding exposed IsThreeState.");
+                Field(editor, 1, "Header", triOwner).Text = "Safe";
+                ApplyBinding(editor);
+                CheckBuffer(f.Vm, before, before.Replace("Header=\"Row\"", "Header=\"Safe\""));
+                GridEditorUndo(f.Vm);
+                CheckBuffer(f.Vm, before, before);
+            }
+        });
+
+        Check("TriStateCollectionGuard", f =>
+        {
+            var before = checkSource.Replace(rowsAttribute, "").Replace("Path=Approved,", "Path=Optional,");
+            OpenTri(f, before);
+            var editor = OpenColumns(f);
+            ChooseCollection(editor);
+            ClickAction(editor, "Применить");
+            RequireCapability(editor.IsVisible && !f.Vm.HasUnsavedChanges && Text4C(f.Vm) == before,
+                "Source selection accepted an incompatible two-state flag.");
+            ChooseFlag(editor, 1, "Optional", "TwoWay");
+            ApplyBinding(editor);
+            RequireCapability(Text4C(f.Vm).Contains("Path=Rows") && Text4C(f.Vm).Contains("IsThreeState=\"True\""),
+                "Source correction was not applied.");
+            GridEditorUndo(f.Vm);
+            CheckBuffer(f.Vm, before, before);
+        });
+
         static void GenerateFour(DataGridColumnEditorWindow editor)
         {
             RequireCapability(Suggestion(editor, "Title") == null, "Advertised a row without an ItemsSource.");
             ChooseCollection(editor);
-            RequireCapability(Suggestion(editor, "Unsupported") == null && Suggestion(editor, "NullableFlag") == null &&
+            RequireCapability(Suggestion(editor, "Unsupported") == null && Suggestion(editor, "NullableFlag") is { IsChecked: false, IsEnabled: true } &&
                 Suggestion(editor, "Additional") is { IsChecked: false }, "Unselected or unsupported member.");
             Pick(editor, "Title", "Approved", "Caption", "Active");
             ApplyBinding(editor);
@@ -298,7 +605,8 @@ internal static partial class Program
             GenerateFour(OpenColumns(f));
             var complete = Text4C(vm);
             RequireCapability(complete.Contains("<!-- KEEP -->") && complete.Contains("Binding Path=Rows") &&
-                !complete.Contains("Additional") && vm.SelectedControl?.Id == grid.Id, "Incorrect generated grid.");
+                !complete.Contains("Additional") && !complete.Contains("NullableFlag") && !complete.Contains("IsThreeState") &&
+                vm.SelectedControl?.Id == grid.Id, "Incorrect generated grid.");
             GridEditorUndo(vm);
             CheckBuffer(vm, text, bare);
             GridEditorUndo(vm, redo: true);
@@ -320,7 +628,7 @@ internal static partial class Program
         try
         {
             AssertGridItemsSourceIpc(generationProject.Value.Folder,
-                (window, vm) => GenerateFour(OpenVsColumns(window, vm, "DataGrid1")), text => generatedCanvas = text, generate: true);
+                (window, vm) => GenerateFour(OpenVsColumns(window, vm, "DataGrid1")), text => generatedCanvas = text, projectName: "Phase8C12");
             SaveGeneration("CANVAS", Encoding.UTF8.GetBytes(generatedCanvas!));
             Console.WriteLine("PASS Phase8C_GenerateVsHostIpc");
             passed++;
@@ -3595,7 +3903,7 @@ internal static partial class Program
         }
         catch (Exception ex) { Console.WriteLine("FAIL Phase8C_VsHostRemoveBindingIpc: " + ex); failed++; }
 
-        Console.WriteLine($"Phase 8C.12 checks: {passed}/{passed + failed}");
+        Console.WriteLine($"Phase 8C.13 checks: {passed}/{passed + failed}");
         return failed == 0 ? 0 : 1;
 
         static string MoveDocument(string a, string b, string c) => $"""

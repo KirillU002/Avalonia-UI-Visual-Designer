@@ -106,6 +106,9 @@ public sealed class PropertyExpressionEditorWindow : Window
             var known = schema.Fields.Any(f => f.Name == path);
             notice.Text = schema.Notice + (choices.Length == 0 ? " Нет подтверждённых полей для этой колонки." : "") +
                 (known || path.Length == 0 && choices.Length > 0 ? "" : " Для ручного пути проверяется только синтаксис.");
+            if (checkBox && schema.ThreeStateFor(path) is { } threeState)
+                notice.Text += threeState ? " Для bool? будет задано IsThreeState=True (включая null)."
+                    : " Для bool используется флажок с двумя состояниями.";
             var error = schema.Error(path, mode, checkBox);
             var valid = AxamlStyleValues.TryEditColumnBinding(original, path, mode, out var expression) && error == null;
             ErrorText.Text = valid ? "" : error ?? "Укажите путь к свойству строки и выберите режим привязки.";

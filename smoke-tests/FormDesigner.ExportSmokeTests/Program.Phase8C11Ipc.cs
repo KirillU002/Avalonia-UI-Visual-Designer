@@ -4,6 +4,7 @@ using Avalonia.Threading;
 using Avalonia.VisualTree;
 using AvaloniaDesigner.Host.Protocol;
 using AvaloniaDesigner.VsHost;
+using FormDesigner.DesignerSystem.AxamlRoundTrip;
 using FormDesigner.DesignerSystem.Metadata;
 using FormDesigner.ViewModels;
 
@@ -12,12 +13,23 @@ namespace FormDesigner.ExportSmokeTests;
 internal static partial class Program
 {
     private static void AssertGridItemsSourceIpc(string projectFolder, Action<VsHostWindow, MainWindowViewModel> configure,
-        Action<string> save, bool generate = false)
+        Action<string> save, string projectName = "Phase8C10")
     {
         const string document = "insert-grid-and-bind";
         const string sourceAttribute = " ItemsSource=\"{Binding Path=Rows}\"";
-        var projectName = generate ? "Phase8C12" : "Phase8C10";
-        var paths = generate ? new[] { "Active", "Approved", "Caption", "Title" } : new[] { "Title", "Approved" };
+        (string Path, Type FieldType, bool ReadOnly)[] expectedColumns = projectName switch
+        {
+            "Phase8C10" => [("Title", typeof(string), false), ("Approved", typeof(bool), false)],
+            "Phase8C12" => [
+                ("Active", typeof(bool), true), ("Approved", typeof(bool), false),
+                ("Caption", typeof(string), true), ("Title", typeof(string), false)
+            ],
+            "Phase8C13" => [
+                ("Approved", typeof(bool), false), ("Optional", typeof(bool?), false),
+                ("ReadOnlyFlag", typeof(bool?), true), ("Title", typeof(string), false)
+            ],
+            _ => throw new ArgumentOutOfRangeException(nameof(projectName))
+        };
         var original = $"""
             <Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
                     xmlns:local="using:{projectName}" x:Class="{projectName}.MainWindow" x:DataType="local:ScreenModel"
@@ -74,7 +86,7 @@ internal static partial class Program
             using var connection = new NamedPipeProtocolConnection(client);
             Barrier();
             Request4F(connection, DesignerHostMessageTypes.OpenDocument, document, buffer, token, DesignerHostMessageTypes.DocumentOpened);
-            var (ownerId, bindingIds, complete, inserted) = await Dispatcher.UIThread.InvokeAsync(() =>
+            var (ownerId, bindingIds, stateFields, complete, inserted) = await Dispatcher.UIThread.InvokeAsync(() =>
             {
                 var (bare, droppedId) = DropVsGrid(window, vm);
                 configure(window, vm);
@@ -85,30 +97,34 @@ internal static partial class Program
                 var fields = source.StyleCatalog.Fields.Where(f => f.DataGridOwner == "DataGrid1" && f.Property == "Binding").ToArray();
                 var columns = grid.Children.Single(c => c.LocalName == "DataGrid.Columns" && c.NamespaceUri == grid.NamespaceUri).Children;
                 RequireCapability(vm.SelectedControl?.Id == id && grid.GetAttributeValue("ItemsSource") == "{Binding Path=Rows}" &&
-                    text.Contains(sourceAttribute) && columns.Count == paths.Length && fields.Length == paths.Length &&
-                    fields.Select(f => f.Id).Distinct().Count() == paths.Length,
+                    text.Contains(sourceAttribute) && columns.Count == expectedColumns.Length && fields.Length == columns.Count &&
+                    fields.Select(f => f.Id).Distinct().Count() == columns.Count,
                     "The Toolbox grid did not get Rows and distinct column bindings in one edit.");
-                for (var i = 0; i < paths.Length; i++)
+                var states = new List<(string Id, AxamlTextSpan Span)>();
+                for (var i = 0; i < expectedColumns.Length; i++)
                 {
-                    var path = paths[i];
+                    var (path, fieldType, readOnly) = expectedColumns[i];
                     var column = columns[i];
-                    var checkBox = path is "Active" or "Approved";
-                    var readOnly = path is "Active" or "Caption";
+                    var threeState = fieldType == typeof(bool?);
+                    var checkBox = threeState || fieldType == typeof(bool);
                     RequireCapability(column.NamespaceUri == grid.NamespaceUri &&
                         column.LocalName == (checkBox ? "DataGridCheckBoxColumn" : "DataGridTextColumn") &&
+                        column.GetAttributeValue("IsThreeState") == (threeState ? "True" : null) &&
                         fields[i].Id.StartsWith("column/DataGrid1/" + (checkBox ? "C" : "T"), StringComparison.Ordinal) &&
                         column.GetAttributeValue("Binding") == fields[i].Value &&
                         PropertyExpressions.TryParseBinding(fields[i].Value, out var binding) &&
                         binding.Path == path && binding.Mode == (readOnly ? "OneWay" : "TwoWay"),
-                        $"Incorrect column type, ID or binding at index {i} for {path}.");
-                    if (generate)
+                        $"Incorrect column type, IsThreeState, ID or binding at index {i} for {path}.");
+                    if (threeState)
+                        states.Add((fields[i].Id[..^"Binding".Length] + "IsThreeState", column.FindAttribute("IsThreeState")!.ValueSpan));
+                    if (projectName != "Phase8C10")
                         RequireCapability(column.GetAttributeValue("Header") == path &&
                             column.GetAttributeValue("IsReadOnly") == (readOnly ? "True" : null) &&
                             PropertyExpressionProjection.XamlAttribute(column, "CompileBindings") == "False",
                             $"Incorrect generated header, write access or binding scope for {path}.");
                 }
                 RequireCapability(id == droppedId, "Adding the collection replaced the grid.");
-                return (id, fields.Select(f => f.Id).ToArray(), text, bare);
+                return (id, fields.Select(f => f.Id).ToArray(), states, text, bare);
             });
 
             var first = await Send(complete);
@@ -149,6 +165,12 @@ internal static partial class Program
                 var patch = vm.CreateActiveAxamlPatch(buffer.Text);
                 var source = vm.ActiveAxamlSourceDocument!;
                 var fields = source.StyleCatalog.Fields.Where(f => f.DataGridOwner == "DataGrid1" && f.Property == "Binding").ToArray();
+                // Both nullable columns contain the same literal. Check its
+                // exact span against the corresponding column's Binding ID.
+                var states = source.StyleCatalog.Fields.Where(f => f.DataGridOwner == "DataGrid1" && f.Property == "IsThreeState").ToArray();
+                RequireCapability(expected == complete
+                    ? states.Select(f => (f.Id, f.Span)).SequenceEqual(stateFields) && states.All(f => f.Value == "True")
+                    : states.Length == 0, $"Incorrect IsThreeState projection at version {buffer.Version}.");
                 RequireCapability(patch.CanApply && patch.PatchedText == expected && patch.HasChanges == (expected != buffer.Text) &&
                     source.OriginalText == expected && source.SourceMap.ByControlId.ContainsKey(ownerId) == (expected != original) &&
                     (expected == original || Named4C(vm, "DataGrid1").Id == ownerId) &&

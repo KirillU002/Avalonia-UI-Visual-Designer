@@ -44,6 +44,7 @@ public static class AxamlPhase4Projection
                         case "CanUserResize": column.CanUserResize = (bool)value!; break;
                         case "CanUserReorder": column.CanUserReorder = (bool)value!; break;
                         case "IsReadOnly" when type != typeof(DataGridTemplateColumn): column.IsReadOnly = (bool)value!; break;
+                        case "IsThreeState" when column is DataGridCheckBoxColumn check: check.IsThreeState = (bool)value!; break;
                         case "IsVisible": column.IsVisible = (bool)value!; break;
                         case "MinWidth": column.MinWidth = (double)value!; break;
                         case "MaxWidth": column.MaxWidth = (double)value!; break;

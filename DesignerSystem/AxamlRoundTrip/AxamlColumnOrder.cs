@@ -15,7 +15,7 @@ namespace FormDesigner.DesignerSystem.AxamlRoundTrip;
 // Physical slots keep comments and whitespace at their original offsets relative
 // to adjacent slots. A deleted tag leaves a hole, not a renumbered sibling.
 internal sealed record AxamlColumnSlot(int Gap, int Segment, string? ProtectedReason, ColumnBindingScope MissingBindingScope,
-    AxamlColumnBinding? OriginalBinding, string? Tag, int Start, int AttributeEnd, AxamlAttributeSyntax[] Attributes);
+    AxamlColumnBinding? OriginalBinding, string? Tag, int Start, int AttributeEnd, AxamlAttributeSyntax[] Attributes, bool CheckBox);
 
 // Keep the separator, spelling of the assignment and quote even for a
 // column with opaque neighbours that cannot itself be deleted.
@@ -54,20 +54,37 @@ internal sealed class AxamlColumnOrder
     internal bool CanAddBinding => BindingScope != ColumnBindingScope.Blocked;
     internal bool ReadOnlyGrid { get; }
 
-    internal void ValidateRowBinding(StyleSourceValue field, string value, AxamlDataGridRowSchema? selected = null)
+    internal void ValidateRowBinding(StyleSourceValue field, IReadOnlyDictionary<string, string> values,
+        AxamlDataGridRowSchema? selected = null)
     {
         // The text box can also edit existing bindings with options such as
-        // FallbackValue. The write guard must not depend on fx availability.
-        if (field.Property != "Binding" ||
-            !AxamlStyleValues.TryReadDataGridColumnValue(field.Property, value, out var parsed) ||
+        // FallbackValue. Check the final pair, independent of attribute order.
+        if (field.Property is not ("Binding" or "IsThreeState")) return;
+        var prefix = field.Id[..(field.Id.LastIndexOf('/') + 1)];
+        if (!values.TryGetValue(prefix + "Binding", out var value) ||
+            !AxamlStyleValues.TryReadDataGridColumnValue("Binding", value, out var parsed) ||
             parsed is not BindingEditorValue binding) return;
         var id = field.Id.Split('/')[2];
         var index = Array.IndexOf(Origins.Ids, id);
         if (!IsAdded(id) && index < 0) throw new InvalidOperationException("Состав колонок изменился.");
         var type = IsAdded(id) ? TypeName(id) : Elements[index].LocalName;
         if (type is not ("DataGridTextColumn" or "DataGridCheckBoxColumn")) return;
-        if ((selected ?? RowSchema).Error(binding.Path, binding.Mode, type == "DataGridCheckBoxColumn") is { } error)
+        ValidateBinding(selected ?? RowSchema, binding, type, index < 0 ? null : Elements[index], values, prefix);
+    }
+
+    private static void ValidateBinding(AxamlDataGridRowSchema schema, BindingEditorValue binding, string type,
+        AxamlElementSyntax? element, IReadOnlyDictionary<string, string> values, string prefix)
+    {
+        var checkBox = type == nameof(DataGridCheckBoxColumn);
+        if (schema.Error(binding.Path, binding.Mode, checkBox) is { } error)
             throw new InvalidOperationException(error);
+        if (!checkBox || schema.ThreeStateFor(binding.Path) is not { } required) return;
+        var state = values.GetValueOrDefault(prefix + "IsThreeState");
+        if (element != null && (AxamlStyleValues.OtherAssignment(element, "IsThreeState") ||
+            state == null && element.FindAttribute("IsThreeState") != null))
+            throw new InvalidOperationException("Режим IsThreeState задан выражением или в разметке. Проверьте колонку в AXAML.");
+        if (!bool.TryParse(state ?? "False", out var actual) || actual != required)
+            throw new InvalidOperationException($"Для поля {binding.Path} нужен IsThreeState={required}. Откройте редактор колонок.");
     }
 
     // A source change also affects unchanged columns. Inspect the final draft,
@@ -97,8 +114,7 @@ internal sealed class AxamlColumnOrder
             if (!AxamlStyleValues.TrySimpleColumnBinding(expression, out var binding) ||
                 !schema.Fields.Any(f => f.Name == binding.Path))
                 throw new InvalidOperationException("Не удалось подтвердить привязку колонки для выбранной коллекции. Проверьте путь к полю.");
-            if (schema.Error(binding.Path, binding.Mode, type == "DataGridCheckBoxColumn") is { } error)
-                throw new InvalidOperationException(error);
+            ValidateBinding(schema, binding, type, element, values, $"column/{Origins.Owner}/{id}/");
         }
     }
 
@@ -158,7 +174,7 @@ internal sealed class AxamlColumnOrder
                 !barrier ? AxamlStyleValues.ReadOriginalBinding(syntax, column) : null,
                 reason == null ? syntax.Text.Substring(span.Start, span.Length) : null, span.Start,
                 column.Attributes.LastOrDefault()?.FullSpan.End ?? span.Start + 1 + column.Name.Length,
-                !barrier ? column.Attributes.ToArray() : Array.Empty<AxamlAttributeSyntax>());
+                !barrier ? column.Attributes.ToArray() : Array.Empty<AxamlAttributeSyntax>(), type == typeof(DataGridCheckBoxColumn));
             if (barrier) segment++;
             cursor = span.End;
         }

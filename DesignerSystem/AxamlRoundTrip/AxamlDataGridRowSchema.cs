@@ -13,11 +13,21 @@ internal sealed record AxamlDataGridRowSchema(string Notice, IReadOnlyList<Axaml
 {
     internal static AxamlDataGridRowSchema Unknown(string reason) => new(reason, Array.Empty<AxamlRowProperty>());
 
-    internal static bool Compatible(AxamlRowProperty field, bool checkBox) =>
-        field.AssemblyName == "System.Private.CoreLib" && (checkBox
-            ? field.TypeName is "System.Boolean" or "System.Nullable<System.Boolean>"
-            : field.TypeName is "System.String" or "System.Byte" or "System.Int16" or "System.Int32" or "System.Int64"
-                or "System.Single" or "System.Double" or "System.Decimal" or "System.DateTime");
+    // Unknown metadata must not change an authored checkbox setting.
+    internal static bool? ThreeState(AxamlRowProperty? field) => field switch
+    {
+        { AssemblyName: "System.Private.CoreLib", TypeName: "System.Boolean" } => false,
+        { AssemblyName: "System.Private.CoreLib", TypeName: "System.Nullable<System.Boolean>" } => true,
+        _ => null
+    };
+
+    internal bool? ThreeStateFor(string path) => ThreeState(Fields.FirstOrDefault(f => f.Name == path));
+
+    internal static bool Compatible(AxamlRowProperty field, bool checkBox) => checkBox
+        ? ThreeState(field).HasValue
+        : field.AssemblyName == "System.Private.CoreLib" && field.TypeName is
+            "System.String" or "System.Byte" or "System.Int16" or "System.Int32" or "System.Int64"
+            or "System.Single" or "System.Double" or "System.Decimal" or "System.DateTime";
 
     // Conversion from typed values to text is useful for display. Do not
     // promise conversion of edited strings back to arbitrary CLR types.

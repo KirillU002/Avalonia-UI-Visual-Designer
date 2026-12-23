@@ -1,0 +1,246 @@
+// Use the saved picker AXAML. --oneway exercises an editable checkbox with explicit OneWay.
+#nullable enable
+using System;
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Linq;
+using System.Reflection;
+using Avalonia;
+using Avalonia.Automation.Peers;
+using Avalonia.Automation.Provider;
+using Avalonia.Controls;
+using Avalonia.Data;
+using Avalonia.Markup.Xaml.Styling;
+using Avalonia.Themes.Fluent;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
+
+namespace Phase8C13;
+
+public class App : Application
+{
+    public override void Initialize()
+    {
+        Styles.Add(new FluentTheme());
+        Styles.Add(new StyleInclude(new Uri("avares://Phase8C13/"))
+        {
+            Source = new Uri("avares://Avalonia.Controls.DataGrid/Themes/Fluent.xaml")
+        });
+    }
+}
+
+public partial class MainWindow : Window
+{
+    public MainWindow()
+    {
+        InitializeComponent();
+        DataContext = new ScreenModel();
+    }
+
+    public DataGrid Grid => DataGrid1;
+}
+
+public sealed class ScreenModel
+{
+    static ScreenModel() => Program.RequireFixtureProcess();
+
+    public ObservableCollection<Row> Rows { get; } = new()
+    {
+        new("Alice", true, null, false),
+        new("Bob", false, true, null),
+        new("Carol", true, false, true)
+    };
+}
+
+public sealed class Row(string title, bool approved, bool? optional, bool? flag) : INotifyPropertyChanged
+{
+    static Row() => Program.RequireFixtureProcess();
+
+    public string Title
+    {
+        get => title;
+        set { title = value; PropertyChanged?.Invoke(this, new(nameof(Title))); }
+    }
+
+    public bool Approved
+    {
+        get => approved;
+        set { approved = value; PropertyChanged?.Invoke(this, new(nameof(Approved))); }
+    }
+
+    public bool? Optional
+    {
+        get => optional;
+        set { optional = value; PropertyChanged?.Invoke(this, new(nameof(Optional))); }
+    }
+
+    public bool? ReadOnlyFlag => flag;
+    public event PropertyChangedEventHandler? PropertyChanged;
+
+    public void RefreshFlag(bool? value)
+    {
+        flag = value;
+        PropertyChanged?.Invoke(this, new(nameof(ReadOnlyFlag)));
+    }
+}
+
+public static class Program
+{
+    internal static void RequireFixtureProcess()
+    {
+        if (Assembly.GetEntryAssembly() != typeof(Program).Assembly)
+            throw new InvalidOperationException("The designer must never activate the fixture model.");
+    }
+
+    [STAThread]
+    public static int Main(string[] args)
+    {
+        var oneWay = args is ["--oneway"];
+        if (args.Length != 0 && !oneWay) throw new ArgumentException("Expected no arguments or --oneway.");
+        AppBuilder.Configure<App>().UsePlatformDetect().SetupWithoutStarting();
+        var window = new MainWindow { ShowInTaskbar = false, ShowActivated = false, Position = new PixelPoint(-3000, -3000) };
+        try
+        {
+            var grid = window.Grid;
+            var rows = ((ScreenModel)window.DataContext!).Rows;
+            var originals = rows.ToArray();
+            window.Show();
+            Layout();
+
+            if (!ReferenceEquals(grid.ItemsSource, rows) || grid.IsReadOnly || grid.AutoGenerateColumns || grid.Columns.Count != 4)
+                throw new InvalidOperationException("Expected four explicit columns on editable Rows.");
+            var approved = Column<DataGridCheckBoxColumn>(0, nameof(Row.Approved), BindingMode.TwoWay);
+            var optional = Column<DataGridCheckBoxColumn>(1, nameof(Row.Optional), oneWay ? BindingMode.OneWay : BindingMode.TwoWay);
+            var flag = Column<DataGridCheckBoxColumn>(2, nameof(Row.ReadOnlyFlag), BindingMode.OneWay, readOnly: true);
+            var title = Column<DataGridTextColumn>(3, nameof(Row.Title), BindingMode.TwoWay);
+            if (approved.IsThreeState || !optional.IsThreeState || !flag.IsThreeState)
+                throw new InvalidOperationException("Incorrect checkbox column state modes.");
+
+            string[] names = ["Alice", "Bob", "Carol"];
+            bool[] expectedApproved = [true, false, true];
+            bool?[] expectedOptional = [null, true, false];
+            bool?[] expectedFlag = [false, null, true];
+            Verify();
+            expectedOptional = [false, null, true];
+            expectedFlag = [true, false, null];
+            for (var i = 0; i < rows.Count; i++)
+            {
+                rows[i].Optional = expectedOptional[i];
+                rows[i].RefreshFlag(expectedFlag[i]);
+            }
+            Verify();
+            Console.WriteLine("PASS INPC true/false/null -> realized Optional and ReadOnlyFlag cells");
+
+            int writes = 0, unexpected = 0;
+            Row? target = null;
+            string? property = null;
+            foreach (var row in rows)
+                row.PropertyChanged += (sender, e) =>
+                {
+                    if (ReferenceEquals(sender, target) && e.PropertyName == property) writes++;
+                    else unexpected++;
+                };
+
+            foreach (var row in rows)
+            {
+                Select(row, flag);
+                if (grid.BeginEdit()) throw new InvalidOperationException("Entered a read-only cell.");
+            }
+            Verify();
+            if (unexpected != 0) throw new InvalidOperationException("Read-only edit mutated a row.");
+            Console.WriteLine("PASS ReadOnlyFlag rejects BeginEdit");
+
+            // Cover all three directed transitions on distinct real row objects.
+            bool?[] next = [true, false, null];
+            for (var i = 0; i < rows.Count; i++)
+            {
+                var old = expectedOptional[i];
+                if (!oneWay) expectedOptional[i] = next[i];
+                Toggle(rows[i], optional, old, next[i], write: !oneWay);
+            }
+            Console.WriteLine(oneWay ? "PASS OneWay Optional left all rows unchanged" :
+                "PASS TwoWay Optional false->true null->false true->null on intended rows only");
+
+            expectedApproved[1] = true;
+            Toggle(rows[1], approved, false, true, write: true);
+            Console.WriteLine("PASS two-state Approved -> Bob only");
+            return 0;
+
+            T Column<T>(int index, string path, BindingMode mode, bool readOnly = false) where T : DataGridBoundColumn
+            {
+                if (grid.Columns[index] is not T column || column.DisplayIndex != index || !Equals(column.Header, path) ||
+                    column.IsReadOnly != readOnly || column.Binding is not Binding binding || binding.Path != path || binding.Mode != mode)
+                    throw new InvalidOperationException($"Unexpected column at {index}, expected {path}, {mode}.");
+                return column;
+            }
+
+            void Layout()
+            {
+                window.UpdateLayout();
+                Dispatcher.UIThread.RunJobs();
+                window.UpdateLayout();
+            }
+
+            T Cell<T>(Row row, DataGridColumn column) where T : Control
+            {
+                if (column.GetCellContent(row) is not T cell || !ReferenceEquals(cell.DataContext, row) ||
+                    cell.FindAncestorOfType<DataGridCell>() == null || !cell.IsEffectivelyVisible ||
+                    cell.Bounds.Width <= 0 || cell.Bounds.Height <= 0)
+                    throw new InvalidOperationException($"Missing realized {typeof(T).Name} for {row.Title}.{column.Header}.");
+                return cell;
+            }
+
+            void Verify()
+            {
+                Layout();
+                if (!rows.SequenceEqual(originals)) throw new InvalidOperationException("Changed row identity or order.");
+                for (var i = 0; i < rows.Count; i++)
+                {
+                    var row = rows[i];
+                    grid.ScrollIntoView(row, approved);
+                    Layout();
+                    if (row.Title != names[i] || row.Approved != expectedApproved[i] || row.Optional != expectedOptional[i] ||
+                        row.ReadOnlyFlag != expectedFlag[i])
+                        throw new InvalidOperationException($"Unexpected object state for {names[i]}.");
+                    if (Cell<TextBlock>(row, title).Text != names[i] || Cell<CheckBox>(row, approved).IsChecked != expectedApproved[i] ||
+                        Cell<CheckBox>(row, optional).IsChecked != expectedOptional[i] || Cell<CheckBox>(row, flag).IsChecked != expectedFlag[i])
+                        throw new InvalidOperationException($"Unexpected displayed values for {names[i]}.");
+                }
+            }
+
+            void Select(Row row, DataGridColumn column)
+            {
+                grid.ScrollIntoView(row, column);
+                grid.SelectedItem = row;
+                grid.CurrentColumn = column;
+                Layout();
+                if (!ReferenceEquals(grid.SelectedItem, row) || !ReferenceEquals(grid.CurrentColumn, column))
+                    throw new InvalidOperationException($"Could not select {row.Title}.{column.Header}.");
+            }
+
+            void Toggle(Row row, DataGridCheckBoxColumn column, bool? old, bool? nextValue, bool write)
+            {
+                Select(row, column);
+                if (!grid.BeginEdit()) throw new InvalidOperationException($"Could not begin edit of {column.Header}.");
+                Layout();
+                var check = Cell<CheckBox>(row, column);
+                if (check.IsThreeState != column.IsThreeState || check.IsChecked != old || !check.IsEffectivelyEnabled ||
+                    ControlAutomationPeer.CreatePeerForElement(check) is not IToggleProvider toggle)
+                    throw new InvalidOperationException($"Unexpected checkbox editor for {row.Title}.{column.Header}.");
+                target = write ? row : null;
+                property = column.Header.ToString();
+                toggle.Toggle();
+                Layout();
+                if (check.IsChecked != nextValue || !grid.CommitEdit())
+                    throw new InvalidOperationException($"Incorrect toggle or commit for {row.Title}.{column.Header}.");
+                Verify();
+                if (unexpected != 0 || write != (writes > 0))
+                    throw new InvalidOperationException($"Unexpected setter for {row.Title}.{column.Header}.");
+                target = null;
+                writes = 0;
+            }
+        }
+        catch (Exception ex) { Console.WriteLine("FAIL " + ex); return 1; }
+        finally { window.Close(); }
+    }
+}

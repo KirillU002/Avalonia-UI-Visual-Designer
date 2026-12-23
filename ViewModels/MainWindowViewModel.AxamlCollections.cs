@@ -156,9 +156,10 @@ public partial class MainWindowViewModel
             // Validate against the live dialog even when the last ACK still
             // has an existing binding and would accept a wider expression.
             if (field.IsNewSourceBinding) AxamlStyleValues.ValidateColumnLiteral(field, value, fromEditor: true);
-            original.ValidateRowBinding(field, value, collection?.Schema);
             values[field.Id] = value;
         }
+        foreach (var (field, _) in changes)
+            original.ValidateRowBinding(field, values, collection?.Schema);
         if (collection != null)
         {
             original.ValidateSourceChange(collection.Schema, order ?? original.Origins.Ids, values, detach);
