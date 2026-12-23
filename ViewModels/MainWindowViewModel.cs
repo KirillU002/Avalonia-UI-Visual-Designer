@@ -9560,7 +9560,7 @@ public partial class MainWindowViewModel : ObservableObject
         if (axaml.SourceMap.TryGet(control.Id, out var reference))
         {
             if (reference.Element.LocalName == "DataGrid" && key.StartsWith("column/", StringComparison.Ordinal))
-                return axaml.StyleCatalog.Fields.Any(field => field.Id == key && field.DataGridOwner == control.Name);
+                return SourceColumnInspectorFields(control).Any(field => field.Id == key);
             var nativeKey = NativeInspectorKey(key, reference.Element.LocalName);
             if (FormDesigner.DesignerSystem.Metadata.PropertyExpressions.TryRead(control.CustomProperties,nativeKey,out var expression)
                 && expression.Kind != FormDesigner.DesignerSystem.Metadata.PropertyValueKind.Literal) return false;

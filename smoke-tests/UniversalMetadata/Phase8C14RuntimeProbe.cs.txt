@@ -1,0 +1,257 @@
+// Build against the saved two-grid AXAML with NameGenerator enabled.
+#nullable enable
+using System;
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Linq;
+using System.Reflection;
+using Avalonia;
+using Avalonia.Automation.Peers;
+using Avalonia.Automation.Provider;
+using Avalonia.Controls;
+using Avalonia.Data;
+using Avalonia.Markup.Xaml.Styling;
+using Avalonia.Themes.Fluent;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
+
+namespace Phase8C14;
+
+public class App : Application
+{
+    public override void Initialize()
+    {
+        Styles.Add(new FluentTheme());
+        Styles.Add(new StyleInclude(new Uri("avares://Phase8C14/"))
+        {
+            Source = new Uri("avares://Avalonia.Controls.DataGrid/Themes/Fluent.xaml")
+        });
+    }
+}
+
+public partial class MainWindow : Window
+{
+    public MainWindow()
+    {
+        InitializeComponent();
+        DataContext = new ScreenModel();
+    }
+
+    public DataGrid LeftTable => LeftGrid;
+    public DataGrid RightTable => RightGrid;
+}
+
+public sealed class ScreenModel
+{
+    static ScreenModel() => Program.RequireFixtureProcess();
+
+    public ObservableCollection<Row> Rows { get; } = new() { new("Alice", true), new("Bob", false) };
+}
+
+public sealed class Row(string title, bool approved) : INotifyPropertyChanged
+{
+    static Row() => Program.RequireFixtureProcess();
+
+    public string Title
+    {
+        get => title;
+        set
+        {
+            title = value;
+            PropertyChanged?.Invoke(this, new(nameof(Title)));
+            PropertyChanged?.Invoke(this, new(nameof(Caption)));
+        }
+    }
+
+    public string Caption => "Row " + Title;
+
+    public bool Approved
+    {
+        get => approved;
+        set { approved = value; PropertyChanged?.Invoke(this, new(nameof(Approved))); }
+    }
+
+    public event PropertyChangedEventHandler? PropertyChanged;
+}
+
+public static class Program
+{
+    internal static void RequireFixtureProcess()
+    {
+        if (Assembly.GetEntryAssembly() != typeof(Program).Assembly)
+            throw new InvalidOperationException("The designer must never activate the fixture model.");
+    }
+
+    [STAThread]
+    public static int Main()
+    {
+        AppBuilder.Configure<App>().UsePlatformDetect().SetupWithoutStarting();
+        var window = new MainWindow { ShowInTaskbar = false, ShowActivated = false, Position = new PixelPoint(-3000, -3000) };
+        try
+        {
+            var left = window.LeftTable;
+            var right = window.RightTable;
+            var rows = ((ScreenModel)window.DataContext!).Rows;
+            var alice = rows[0];
+            var bob = rows[1];
+            window.Show();
+            Layout();
+
+            if (left.Columns.Count != 2 || right.Columns.Count != 3 ||
+                left.Columns.Concat(right.Columns).Distinct().Count() != 5)
+                throw new InvalidOperationException("Expected independent column instances.");
+            var edit = Column<DataGridTextColumn>(left, 0, nameof(Row.Title), "Редактор", width: 180);
+            var firstCheck = Column<DataGridCheckBoxColumn>(left, 1, nameof(Row.Approved), "Approved");
+            var secondCheck = Column<DataGridCheckBoxColumn>(right, 0, nameof(Row.Approved), "Approved", width: 135);
+            var caption = Column<DataGridTextColumn>(right, 1, nameof(Row.Caption), "Caption", readOnly: true);
+            var view = Column<DataGridTextColumn>(right, 2, nameof(Row.Title), "Просмотр", readOnly: true);
+            VerifyRows(alice, bob);
+            VerifyCells(alice, "Alice", true);
+            VerifyCells(bob, "Bob", false);
+            Console.WriteLine("PASS shared Rows with independent columns, order, widths and realized values");
+
+            Select(left, alice, edit);
+            Select(right, bob, secondCheck);
+            alice.Title = "Updated";
+            alice.Approved = false;
+            VerifyBoth("Updated", false);
+            Console.WriteLine("PASS INPC -> both grids with independent selections");
+
+            int titleWrites = 0, checkWrites = 0, unexpected = 0;
+            alice.PropertyChanged += (_, e) =>
+            {
+                if (e.PropertyName == nameof(Row.Title)) titleWrites++;
+                else if (e.PropertyName != nameof(Row.Caption)) unexpected++;
+            };
+            bob.PropertyChanged += (_, e) =>
+            {
+                if (e.PropertyName == nameof(Row.Approved)) checkWrites++;
+                else unexpected++;
+            };
+
+            if (!left.BeginEdit()) throw new InvalidOperationException("Could not edit Alice.Title.");
+            Layout();
+            var text = Cell<TextBox>(left, alice, edit);
+            if (text.Text != "Updated") throw new InvalidOperationException("Unexpected text before editing.");
+            text.SetCurrentValue(TextBox.TextProperty, "Edited");
+            if (!left.CommitEdit()) throw new InvalidOperationException("Could not commit Alice.Title.");
+            VerifyBoth("Edited", false);
+            if (titleWrites == 0 || checkWrites != 0 || unexpected != 0)
+                throw new InvalidOperationException("Expected Alice.Title setter only.");
+            Console.WriteLine("PASS left TextBox -> Alice.Title -> right Title and Caption");
+
+            var writes = titleWrites;
+            if (!right.BeginEdit()) throw new InvalidOperationException("Could not edit Bob.Approved.");
+            Layout();
+            var check = Cell<CheckBox>(right, bob, secondCheck);
+            if (check.IsChecked != false || check.IsThreeState || !check.IsEffectivelyEnabled ||
+                ControlAutomationPeer.CreatePeerForElement(check) is not IToggleProvider toggle)
+                throw new InvalidOperationException("Unexpected checkbox editor for Bob.Approved.");
+            toggle.Toggle();
+            Layout();
+            if (check.IsChecked != true || !right.CommitEdit())
+                throw new InvalidOperationException("Could not toggle and commit Bob.Approved.");
+            VerifyBoth("Edited", true);
+            if (checkWrites == 0 || titleWrites != writes || unexpected != 0)
+                throw new InvalidOperationException("Expected Bob.Approved setter only.");
+            Console.WriteLine("PASS right IToggleProvider -> Bob.Approved -> left CheckBox");
+
+            writes = checkWrites + titleWrites;
+            foreach (var column in new[] { caption, view })
+            {
+                Select(right, bob, column);
+                if (right.BeginEdit()) throw new InvalidOperationException($"Entered read-only {column.Header}.");
+                VerifyBoth("Edited", true, column);
+            }
+            if (unexpected != 0 || checkWrites + titleWrites != writes)
+                throw new InvalidOperationException("Read-only edit mutated a row.");
+            Console.WriteLine("PASS right Caption and Title reject BeginEdit");
+
+            var carol = new Row("Carol", false);
+            rows.Add(carol);
+            VerifyRows(alice, bob, carol);
+            VerifyCells(carol, "Carol", false);
+            VerifyBoth("Edited", true, view);
+            rows.Remove(carol);
+            VerifyRows(alice, bob);
+            VerifyBoth("Edited", true, view);
+            Console.WriteLine("PASS shared collection Add and Remove update both grids");
+            return 0;
+
+            void Layout()
+            {
+                window.UpdateLayout();
+                Dispatcher.UIThread.RunJobs();
+                window.UpdateLayout();
+            }
+
+            void VerifyRows(params Row[] expected)
+            {
+                Layout();
+                foreach (var grid in new[] { left, right })
+                {
+                    var visible = grid.GetVisualDescendants().OfType<DataGridRow>()
+                        .Where(r => r.IsEffectivelyVisible && r.Bounds.Height > 0)
+                        .OrderBy(r => r.Bounds.Y).Select(r => r.DataContext);
+                    if (!ReferenceEquals(grid.ItemsSource, rows) || grid.IsReadOnly || grid.AutoGenerateColumns ||
+                        grid.Width != 480 || grid.Height != 240 || !rows.SequenceEqual(expected) || !visible.SequenceEqual(expected))
+                        throw new InvalidOperationException($"Unexpected row identity, order or grid settings in {grid.Name}.");
+                }
+            }
+
+            void VerifyBoth(string title, bool approved, DataGridColumn? current = null)
+            {
+                Layout();
+                if (left.SelectedItem != alice || left.CurrentColumn != edit ||
+                    right.SelectedItem != bob || right.CurrentColumn != (current ?? secondCheck))
+                    throw new InvalidOperationException("Selection or current column migrated between grids.");
+                VerifyCells(alice, title, false);
+                VerifyCells(bob, "Bob", approved);
+            }
+
+            void VerifyCells(Row row, string expected, bool approved)
+            {
+                if (row.Title != expected || row.Approved != approved ||
+                    Cell<TextBlock>(left, row, edit).Text != expected ||
+                    Cell<TextBlock>(right, row, view).Text != expected ||
+                    Cell<TextBlock>(right, row, caption).Text != "Row " + expected ||
+                    Cell<CheckBox>(left, row, firstCheck).IsChecked != approved ||
+                    Cell<CheckBox>(right, row, secondCheck).IsChecked != approved)
+                    throw new InvalidOperationException($"Unexpected object or displayed values for {expected}.");
+            }
+
+            void Select(DataGrid grid, Row row, DataGridColumn column)
+            {
+                grid.ScrollIntoView(row, column);
+                grid.SelectedItem = row;
+                grid.CurrentColumn = column;
+                Layout();
+                if (grid.SelectedItem != row || grid.CurrentColumn != column)
+                    throw new InvalidOperationException($"Could not select {grid.Name}.{row.Title}.{column.Header}.");
+            }
+        }
+        catch (Exception ex) { Console.WriteLine("FAIL " + ex); return 1; }
+        finally { window.Close(); }
+    }
+
+    private static T Column<T>(DataGrid grid, int index, string path, string header, bool readOnly = false, double? width = null)
+        where T : DataGridBoundColumn
+    {
+        if (grid.Columns[index] is not T column || column.DisplayIndex != index || !Equals(column.Header, header) ||
+            column.IsReadOnly != readOnly || column.Binding is not Binding binding || binding.Path != path ||
+            binding.Mode != (readOnly ? BindingMode.OneWay : BindingMode.TwoWay) ||
+            column.Width.IsAbsolute != width.HasValue ||
+            width.HasValue && (column.Width.Value != width || Math.Abs(column.ActualWidth - width.Value) > 1))
+            throw new InvalidOperationException($"Unexpected {grid.Name} column {index}, expected {path}.");
+        return column;
+    }
+
+    private static T Cell<T>(DataGrid grid, Row row, DataGridColumn column) where T : Control
+    {
+        if (column.GetCellContent(row) is not T cell || !ReferenceEquals(cell.DataContext, row) ||
+            cell.FindAncestorOfType<DataGridCell>() == null || cell.FindAncestorOfType<DataGrid>() != grid ||
+            !cell.IsEffectivelyVisible || cell.Bounds.Width <= 0 || cell.Bounds.Height <= 0)
+            throw new InvalidOperationException($"Missing realized {typeof(T).Name} for {grid.Name}.{row.Title}.{column.Header}.");
+        return cell;
+    }
+}

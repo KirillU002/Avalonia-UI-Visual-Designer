@@ -428,10 +428,17 @@ public sealed class AxamlImportService
 
         if (string.IsNullOrWhiteSpace(control.Name))
             control.Name = controlType;
-        var identity = PropertyExpressionProjection.XamlAttribute(element, "Name") ?? element.GetAttributeValue("Name")
-            ?? "@path:" + AxamlImportStructureReport.PathOf(element);
-        if (knownControlIdsByName is not null && knownControlIdsByName.TryGetValue(identity, out var existingId))
-            control.Id = existingId;
+        if (knownControlIdsByName is not null)
+        {
+            // An unnamed grid's display name can equal a sibling's explicit x:Name.
+            // The patch writer also maps the exact XML location after the edit.
+            var name = PropertyExpressionProjection.XamlAttribute(element, "Name") ?? element.GetAttributeValue("Name");
+            if ((name is null || controlType == "DataGrid") &&
+                knownControlIdsByName.TryGetValue("@path:" + AxamlImportStructureReport.PathOf(element), out var existingId))
+                control.Id = existingId;
+            else if (name != null && knownControlIdsByName.TryGetValue(name, out existingId))
+                control.Id = existingId;
+        }
 
         var knownAttributeNames = AxamlRoundTripPropertyMap.AttributeNamesFor(controlType);
         foreach (var attribute in element.Attributes.Where(attribute => !knownAttributeNames.Contains(attribute.Name) && !IsNamespace(attribute)))

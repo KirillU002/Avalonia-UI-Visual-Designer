@@ -49,7 +49,10 @@ public partial class MainWindowViewModel
         if (field.DataGridOwner is { } owner && field.Property is "Binding" or "IsThreeState" && field.Value != value)
             _activeAxamlRoundTripDocument!.StyleCatalog.ColumnOrders
                 .Single(c => AxamlStyleValues.DataGridName(c.Key) == owner).Value.ValidateRowBinding(field, document.StyleSourceValues);
-        if (!CommitAxamlStructure(document,SelectedControl?.Id)) throw new InvalidOperationException(StatusText);
+        if (field.DataGridOwner != null)
+            CommitSourceColumnChanges(document);
+        else if (!CommitAxamlStructure(document,SelectedControl?.Id))
+            throw new InvalidOperationException(StatusText);
     }
 
     public void SaveAppearance(string documentId, FormAppearance candidate)

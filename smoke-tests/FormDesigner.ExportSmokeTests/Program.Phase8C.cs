@@ -228,11 +228,11 @@ internal static partial class Program
             noCollection[(noCollection.IndexOf("</DataGrid.Columns>", StringComparison.Ordinal) + "</DataGrid.Columns>".Length)..];
         var blank = rowSource[..rowSource.IndexOf("<Grid>", StringComparison.Ordinal)] + "<!-- KEEP -->\r\n  <Grid x:Name=\"Host\" />\r\n</Window>";
 
-        Lazy<(string Folder, AxamlTypeRecognition Catalog)> GenerationProject(string phase) => new(() =>
+        Lazy<(string Folder, AxamlTypeRecognition Catalog)> GenerationProject(string phase, string? markup = null) => new(() =>
         {
             var folder = RowFolder("universal-" + phase.ToLowerInvariant());
             PrepareColumnBindingRuntime(folder, true, phase);
-            File.WriteAllText(Path.Combine(folder, "MainWindow.axaml"), noColumns.Replace("Phase8C10", phase));
+            File.WriteAllText(Path.Combine(folder, "MainWindow.axaml"), markup ?? noColumns.Replace("Phase8C10", phase));
             return BuildRowProject(folder, phase);
         });
 
@@ -263,6 +263,280 @@ internal static partial class Program
                 field.IsChecked = true;
             }
         }
+
+        const string leftGrid = "LeftGrid", rightGrid = "RightGrid";
+        var pairSource = """
+            <Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:ava="https://github.com/avaloniaui" xmlns:q="urn:fixture">
+              <Grid>
+                <DataGrid x:Name="LeftGrid" ItemsSource="{Binding Rows}">
+                  <DataGrid.Columns>
+                    <DataGridTextColumn Header='Name' Width="91" Binding="{Binding Title}"/>
+                  </DataGrid.Columns>
+                </DataGrid>
+                <!-- KEEP -->
+                <ava:DataGrid x:Name="RightGrid" ItemsSource="{Binding Rows}">
+                  <ava:DataGrid.Columns>
+                    <ava:DataGridTextColumn Header='Name' Width="93" Binding="{Binding Title, Converter={StaticResource Label}}" q:Hint='A &amp; B'/>
+                    <ava:DataGridTemplateColumn Header="Name">
+                      <ava:DataGridTemplateColumn.CellTemplate>
+                        <DataTemplate><TextBlock Text="{CompiledBinding Caption}"/></DataTemplate>
+                      </ava:DataGridTemplateColumn.CellTemplate>
+                    </ava:DataGridTemplateColumn>
+                  </ava:DataGrid.Columns>
+                </ava:DataGrid>
+              </Grid>
+            </Window>
+            """.ReplaceLineEndings("\r\n");
+
+        static void OpenPair(PointerFixture f, string text)
+        {
+            f.Vm.LoadAxamlImportedDocument(new AxamlImportService().Import(text, path), path);
+            f.Vm.SelectSingleControl(Named4C(f.Vm, leftGrid));
+        }
+
+        Check("SharedRowsKeepInspectorOwner", f =>
+        {
+            OpenPair(f, pairSource);
+            var vm = f.Vm;
+            var editor = OpenColumns(f);
+            Field(editor, 0, "Width", leftGrid).Text = "190";
+            var right = Named4C(vm, rightGrid).Id;
+            vm.SelectSingleControl(Named4C(vm, rightGrid));
+            f.Refresh();
+            ApplyBinding(editor);
+            var changed = pairSource.Replace("Width=\"91\"", "Width=\"190\"");
+            CheckBuffer(vm, pairSource, changed);
+            RequireCapability(vm.SelectedControl?.Id == right, "Applying the left dialog stole the right selection.");
+            void CommitRight(string property, string input)
+            {
+                var row = vm.PropertyGridCategories.SelectMany(c => c.Rows).Single(r => r.Key == "column/RightGrid/0/" + property);
+                vm.CommitPropertyGridTextEdit(row, input);
+                Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+                RequireCapability(!row.HasValidationError && vm.SelectedControl?.Id == right,
+                    property + " failed: " + row.ValidationMessage);
+            }
+            CommitRight("Width", "230");
+            var resized = changed.Replace("Width=\"93\"", "Width=\"230\"");
+            CheckBuffer(vm, pairSource, resized);
+            CommitRight("Header", "Second");
+            CheckBuffer(vm, pairSource, resized.Replace("Header='Name' Width=\"230\"", "Header='Second' Width=\"230\""));
+            GridEditorUndo(vm);
+            CheckBuffer(vm, pairSource, resized);
+            GridEditorUndo(vm);
+            CheckBuffer(vm, pairSource, changed);
+            GridEditorUndo(vm);
+            CheckBuffer(vm, pairSource, pairSource);
+            RequireCapability(vm.SelectedControl?.Id == right, "Undo selected the other DataGrid.");
+        });
+
+        foreach (var unnamedFirst in new[] { true, false })
+        Check("SharedRowsUnnamedOwner" + (unnamedFirst ? "First" : "Last"), f =>
+        {
+            var text = pairSource.Replace(unnamedFirst ? "x:Name=\"LeftGrid\" " : "x:Name=\"RightGrid\" ", "")
+                .Replace(unnamedFirst ? "RightGrid" : "LeftGrid", "DataGrid");
+            var vm = f.Vm;
+            vm.LoadAxamlImportedDocument(new AxamlImportService().Import(text, path), path);
+            var grids = vm.Controls.Where(c => vm.ActiveAxamlSourceDocument!.SourceMap.ByControlId[c.Id].Element.LocalName == "DataGrid").ToArray();
+            var unnamed = grids[unnamedFirst ? 0 : 1];
+            var named = grids[unnamedFirst ? 1 : 0];
+            vm.SelectSingleControl(unnamed);
+            f.Refresh();
+            const string key = "column/DataGrid/0/Width";
+            RequireCapability(!vm.CanEditAxamlProperty(unnamed, key) &&
+                !vm.PropertyGridCategories.SelectMany(c => c.Rows).Any(r => r.Key.StartsWith("column/")),
+                "The unnamed grid exposed its sibling's columns.");
+            // A plain save and a structural ACK use different source-map refresh paths.
+            vm.MarkAxamlRoundTripSaved(path, text);
+            RequireCapability(vm.ActiveAxamlSourceDocument!.SourceMap.ByControlId[unnamed.Id].Element.FindAttribute("x:Name") == null &&
+                vm.ActiveAxamlSourceDocument.SourceMap.ByControlId[named.Id].Element.GetAttributeValue("x:Name") == "DataGrid",
+                "A plain save merged the grid identities.");
+            vm.SelectSingleControl(named);
+            var editor = OpenColumns(f);
+            Field(editor, 0, "Width", "DataGrid").Text = "177";
+            ApplyBinding(editor);
+            var changed = text.Replace(unnamedFirst ? "Width=\"93\"" : "Width=\"91\"", "Width=\"177\"");
+            CheckBuffer(vm, text, changed);
+            vm.MarkAxamlRoundTripSaved(path, changed);
+            RequireCapability(vm.SelectedControl?.Id == named.Id && vm.CanEditAxamlProperty(vm.SelectedControl, key) &&
+                !vm.CanEditAxamlProperty(vm.Controls.Single(c => c.Id == unnamed.Id), key),
+                "An ACK confused the explicit name with the display name.");
+            GridEditorUndo(vm);
+            CheckBuffer(vm, changed, text);
+        });
+
+        Check("SharedRowsMultipleSelection", f =>
+        {
+            OpenPair(f, pairSource);
+            var vm = f.Vm;
+            var editor = OpenColumns(f);
+            Field(editor, 0, "Header", leftGrid).Text = "Name & Title";
+            var left = Named4C(vm, leftGrid);
+            var right = Named4C(vm, rightGrid);
+            vm.SelectControls([left, right], right);
+            f.Refresh();
+            ApplyBinding(editor);
+            var changed = pairSource.Replace("Header='Name' Width=\"91\"", "Header='Name &amp; Title' Width=\"91\"");
+            CheckBuffer(vm, pairSource, changed);
+            vm.MarkAxamlRoundTripSaved(path, changed);
+            RequireCapability(vm.SelectedControl?.Id == right.Id && vm.SelectedControlIds.ToHashSet().SetEquals([left.Id, right.Id]),
+                "Saving a column collapsed the current multi-selection.");
+        });
+
+        Check("SharedRowsStaleDialog", f =>
+        {
+            OpenPair(f, pairSource);
+            var vm = f.Vm;
+            var old = OpenColumns(f);
+            Field(old, 0, "Header", leftGrid).Text = "discard this edit";
+            vm.SelectSingleControl(Named4C(vm, rightGrid));
+            var current = OpenColumns(f);
+            Field(current, 0, "Width", rightGrid).Text = "207";
+            ApplyBinding(current);
+            var changed = pairSource.Replace("Width=\"93\"", "Width=\"207\"");
+            CheckBuffer(vm, pairSource, changed);
+            vm.MarkAxamlRoundTripSaved(path, changed);
+            ClickAction(old, "Применить");
+            RequireCapability(old.IsVisible && vm.SelectedControl?.Name == rightGrid && !vm.HasUnsavedChanges &&
+                old.GetVisualDescendants().OfType<TextBlock>().Any(b => b.Text?.Contains("изменился") == true),
+                "A stale editor applied across two grids or the conflict was silent.");
+            ClickAction(old, "Отмена");
+            CheckBuffer(vm, changed, changed);
+            GridEditorUndo(vm);
+            CheckBuffer(vm, changed, pairSource);
+        });
+
+        static string EmptyPair(bool canvas)
+        {
+            var layout = canvas ? "Canvas" : "Grid";
+            var tracks = canvas ? "" : " ColumnDefinitions=\"*,*\"";
+            var location = canvas ? "Canvas.Left=\"510\"" : "Grid.Column=\"1\"";
+            return $"""
+                <Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                        xmlns:ava="https://github.com/avaloniaui" xmlns:local="using:Phase8C14"
+                        x:Class="Phase8C14.MainWindow" x:DataType="local:ScreenModel" Width="1020" Height="360">
+                  <{layout}{tracks}>
+                    <DataGrid x:Name="LeftGrid" Width="480" Height="240" AutoGenerateColumns="False" />
+                    <!-- KEEP -->
+                    <ava:DataGrid x:Name="RightGrid" Width="480" Height="240" {location} AutoGenerateColumns="False" />
+                  </{layout}>
+                </Window>
+                """.ReplaceLineEndings("\r\n");
+        }
+
+        var sharedProject = GenerationProject("Phase8C14", EmptyPair(false));
+
+        static void ConfigurePair(DataGridColumnEditorWindow editor, string name)
+        {
+            ChooseCollection(editor);
+            if (name == leftGrid) Pick(editor, "Title", "Approved");
+            else Pick(editor, "Title", "Approved", "Caption");
+            ApplyBinding(editor);
+        }
+
+        string? sharedCanvas = null;
+        try
+        {
+            AssertSharedGridIpc(sharedProject.Value.Folder, EmptyPair(true),
+                (window, vm, owner) => ConfigurePair(OpenVsColumns(window, vm, owner), owner),
+                text => sharedCanvas = text);
+            Console.WriteLine("PASS Phase8C_SharedRowsVsHostIpc");
+            passed++;
+        }
+        catch (Exception ex) { Console.WriteLine("FAIL Phase8C_SharedRowsVsHostIpc: " + ex); failed++; }
+
+        foreach (var canvas in new[] { false, true })
+        Check("SharedRows" + (canvas ? "Canvas" : "Grid"), f =>
+        {
+            var vm = f.Vm;
+            var original = canvas ? sharedCanvas ?? throw new Exception("Missing two-grid ACK.") : EmptyPair(false);
+            var file = Path.Combine(RowFolder("universal-phase8c14"), "MainWindow.axaml");
+            File.WriteAllText(file, original, new UTF8Encoding(true));
+            var initial = File.ReadAllBytes(file);
+            void Reopen()
+            {
+                var result = new AxamlImportService().Import(File.ReadAllText(file), file, recognition: sharedProject.Value.Catalog);
+                result.RoundTripDocument.SetTextEncoding(new UTF8Encoding(true));
+                vm.LoadAxamlImportedDocument(result, file);
+            }
+
+            DataGridColumnEditorWindow Edit(string owner)
+            {
+                vm.SelectSingleControl(Named4C(vm, owner));
+                return OpenColumns(f);
+            }
+
+            Reopen();
+            var owners = new[] { leftGrid, rightGrid }.ToDictionary(name => name, name => Named4C(vm, name).Id);
+            var states = new List<string> { original };
+            if (!canvas)
+            {
+                foreach (var name in owners.Keys)
+                {
+                    ConfigurePair(Edit(name), name);
+                    states.Add(Text4C(vm));
+                }
+            }
+            var editor = Edit(leftGrid);
+            var title = VisibleColumnId(editor, leftGrid, 1);
+            var flag = VisibleColumnId(editor, leftGrid, 0);
+            Field(editor, title, "Width", leftGrid).Text = "180";
+            Field(editor, title, "Header", leftGrid).Text = "Редактор";
+            Click(ColumnAction(editor, title, "MoveUp", leftGrid));
+            ApplyBinding(editor);
+            states.Add(Text4C(vm));
+
+            editor = Edit(rightGrid);
+            var check = VisibleColumnId(editor, rightGrid, 0);
+            var view = VisibleColumnId(editor, rightGrid, 2);
+            Field(editor, check, "Width", rightGrid).Text = "135";
+            Field(editor, view, "Header", rightGrid).Text = "Просмотр";
+            SetBinding(editor, view, "Title", "OneWay", rightGrid);
+            Field(editor, view, "IsReadOnly", rightGrid).Text = "True";
+            ApplyBinding(editor);
+            states.Add(Text4C(vm));
+            RequireCapability(Save(f.Window, file) && File.ReadAllText(file) == states[^1], vm.StatusText);
+            var saved = File.ReadAllBytes(file);
+
+            foreach (var expected in states.AsEnumerable().Reverse().Skip(1))
+            {
+                GridEditorUndo(vm);
+                CheckBuffer(vm, states[^1], expected);
+            }
+            RequireCapability(Save(f.Window, file) && File.ReadAllBytes(file).SequenceEqual(initial), "Two-grid Undo changed bytes.");
+            foreach (var expected in states.Skip(1))
+            {
+                GridEditorUndo(vm, redo: true);
+                CheckBuffer(vm, original, expected);
+            }
+            RequireCapability(Save(f.Window, file) && saved.SequenceEqual(File.ReadAllBytes(file)) &&
+                owners.All(pair => Named4C(vm, pair.Key).Id == pair.Value), "Two-grid Redo lost IDs or bytes.");
+            editor = Edit(leftGrid);
+            RequireCapability(VisibleColumnId(editor, leftGrid, 0) == title && VisibleColumnId(editor, leftGrid, 1) == flag,
+                "Reordered column IDs migrated.");
+            ClickAction(editor, "Отмена");
+            editor = Edit(rightGrid);
+            RequireCapability(VisibleColumnId(editor, rightGrid, 0) == check && VisibleColumnId(editor, rightGrid, 2) == view,
+                "Unmoved column IDs migrated.");
+            ClickAction(editor, "Отмена");
+
+            Reopen();
+            foreach (var name in owners.Keys)
+            {
+                editor = Edit(name);
+                var left = name == leftGrid;
+                RequireCapability(Suggestion(editor, "Caption")?.IsEnabled == left &&
+                    Suggestion(editor, "Title") is { IsEnabled: false } && Suggestion(editor, "Approved") is { IsEnabled: false } &&
+                    Field(editor, 0, "Width", name).Text == (left ? "180" : "135") &&
+                    Field(editor, left ? 0 : 2, "Header", name).Text == (left ? "Редактор" : "Просмотр"),
+                    "Reopen mixed up the schema or presentation of " + name);
+                ApplyBinding(editor);
+            }
+            RequireCapability(!vm.HasUnsavedChanges && Text4C(vm) == states[^1] && states[^1].Contains("<!-- KEEP -->") &&
+                states[^1].Contains("<ava:DataGrid ") && !AppDomain.CurrentDomain.GetAssemblies().Any(a => a.GetName().Name == "Phase8C14"),
+                "No-op reopen changed the source, lost markup or loaded the application.");
+            SaveGeneration(canvas ? "CANVAS" : "GRID", saved, "Phase8C14");
+        });
 
         const string triOwner = "DataGrid1";
         var checkSource = rowSource.Replace("Phase8C10", "Phase8C13");
@@ -3903,7 +4177,7 @@ internal static partial class Program
         }
         catch (Exception ex) { Console.WriteLine("FAIL Phase8C_VsHostRemoveBindingIpc: " + ex); failed++; }
 
-        Console.WriteLine($"Phase 8C.13 checks: {passed}/{passed + failed}");
+        Console.WriteLine($"Phase 8C.14 checks: {passed}/{passed + failed}");
         return failed == 0 ? 0 : 1;
 
         static string MoveDocument(string a, string b, string c) => $"""

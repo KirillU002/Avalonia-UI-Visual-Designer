@@ -63,7 +63,7 @@ public partial class MainWindowViewModel
             var documentId = ActiveDocumentId;
             yield return CreateActionRow(PropertyGridCategoryData, SourceDataGridColumnsKey, "Columns", "",
                 "Источник данных и колонки исходного AXAML.", "Изменить колонки…", PropertyGridEditorKind.ColumnCollection);
-            foreach (var field in StyleFields.Where(field => field.DataGridOwner == control.Name))
+            foreach (var field in SourceColumnInspectorFields(control))
                 yield return CreateTextRow(PropertyGridCategoryData, field.Id, field.Label, field.Value,
                     "Точечное изменение поддерживаемого свойства колонки AXAML.", value => SaveSourceStyleValue(documentId, field, value));
         }
@@ -72,6 +72,14 @@ public partial class MainWindowViewModel
         yield return reason.Length==0?CreateActionRow(PropertyGridCategoryData,"Items","Items","",
             "Точечное добавление, удаление и перемещение простых элементов Items.", "Изменить коллекцию…")
             :CreateReadOnlyRow(PropertyGridCategoryData,"Items","Items","Source collection",reason);
+    }
+
+    private IEnumerable<StyleSourceValue> SourceColumnInspectorFields(DesignControlModel grid)
+    {
+        if (_activeAxamlRoundTripDocument is not { } source || !source.SourceMap.TryGet(grid.Id, out var reference) ||
+            AxamlStyleValues.DataGridName(reference.Element) != grid.Name)
+            return Array.Empty<StyleSourceValue>();
+        return source.StyleCatalog.Fields.Where(field => field.DataGridOwner == grid.Name);
     }
 
     internal AxamlColumnOrder? SourceDataGridColumnOrder(DesignControlModel grid)
@@ -188,6 +196,14 @@ public partial class MainWindowViewModel
                 throw new InvalidOperationException("Колонки совпадают в AXAML. Измените свойства, чтобы различать их.");
         }
         if (candidate.StyleSourceValues.Count == 0) candidate.StyleSourceValues = null;
-        if (!CommitAxamlStructure(candidate, grid.Id)) throw new InvalidOperationException(StatusText);
+        CommitSourceColumnChanges(candidate);
+    }
+
+    private void CommitSourceColumnChanges(DesignerDocumentFileModel candidate)
+    {
+        // The non-modal Columns window may belong to a different grid.
+        // Preserve selection and replace inline callbacks bound to the old syntax.
+        if (!CommitAxamlStructure(candidate, null)) throw new InvalidOperationException(StatusText);
+        if (IsSourceDataGrid(SelectedControl)) RebuildPropertyGrid("DataGridColumns");
     }
 }
