@@ -9,17 +9,20 @@ namespace FormDesigner.DesignerSystem.AxamlRoundTrip;
 
 // Original columns (including opaque ones) keep their source ordinals. A new
 // column needs a fresh identity even after Undo branches at the same ordinal.
-internal sealed record AxamlColumnOrigins(string Owner, string[] Ids, int OriginalCount, bool WasSelfClosing);
+// A non-null BlockPrefix records that the entire property element was created
+// by this session, including precisely the whitespace introduced before it.
+internal sealed record AxamlColumnOrigins(string Owner, string[] Ids, int OriginalCount, bool WasSelfClosing, string? BlockPrefix);
 
 internal sealed class AxamlColumnOrder
 {
     private readonly int[] _segments;
-    private readonly AxamlElementSyntax _slot;
+    private readonly AxamlElementSyntax _container;
     private readonly int _lastSegment;
     internal AxamlColumnOrigins Origins { get; }
     internal IReadOnlyList<AxamlElementSyntax> Elements { get; }
-    internal bool HasDisplayIndex { get; }
-    internal bool CanAppend { get; }
+    internal bool NeedsBlock => _container.LocalName == "DataGrid";
+    internal string? AppendBlockReason { get; }
+    internal bool CanAppend => AppendBlockReason == null;
     internal string? BindingScope { get; }
     internal bool CanAddBinding => BindingScope != null;
 
@@ -29,27 +32,39 @@ internal sealed class AxamlColumnOrder
     private static string[] OriginalIds(int count) =>
         Enumerable.Range(0, count).Select(i => i.ToString(CultureInfo.InvariantCulture)).ToArray();
 
-    internal AxamlColumnOrder(AxamlElementSyntax slot, string owner, AxamlColumnOrigins? origins, AxamlTypeRecognition? recognition)
+    internal AxamlColumnOrder(AxamlSyntaxDocument syntax, AxamlElementSyntax grid, AxamlElementSyntax? slot,
+        string owner, AxamlColumnOrigins? origins, AxamlTypeRecognition? recognition)
     {
-        _slot = slot;
-        Elements = slot.Children;
-        Origins = origins ?? new(owner, OriginalIds(Elements.Count), Elements.Count, slot.IsSelfClosing);
+        _container = slot ?? grid;
+        // XamlX rejects attributes on property elements (AXN0002), even xmlns="".
+        // Keep the entire spelling untouched instead of silently moving namespaces.
+        var opaqueSlot = slot is { Attributes.Count: > 0 };
+        Elements = slot == null || opaqueSlot ? Array.Empty<AxamlElementSyntax>() : slot.Children;
+        Origins = origins ?? new(owner, OriginalIds(Elements.Count), Elements.Count, _container.IsSelfClosing,
+            slot == null ? BlockPrefix(syntax, grid) : null);
         if (Origins.Ids.Length != Elements.Count) throw new InvalidOperationException("Состав колонок DataGrid изменился.");
-        HasDisplayIndex = Elements.Any(c => AxamlControlMetadata.HasSourceValue(c, "DisplayIndex"));
-        CanAppend = !HasDisplayIndex && recognition != null &&
-            recognition.Resolve(slot.NamespaceUri, nameof(DataGrid))?.FrameworkType == typeof(DataGrid) &&
-            recognition.Resolve(slot.NamespaceUri, nameof(DataGridTextColumn))?.FrameworkType == typeof(DataGridTextColumn) &&
-            recognition.Resolve(slot.NamespaceUri, nameof(DataGridCheckBoxColumn))?.FrameworkType == typeof(DataGridCheckBoxColumn);
-        BindingScope = AxamlStyleValues.NewColumnBindingScope(slot);
+        var hasDisplayIndex = Elements.Any(c => AxamlControlMetadata.HasSourceValue(c, "DisplayIndex"));
+        var uri = _container.NamespaceUri;
+        if (opaqueSlot)
+            AppendBlockReason = "Атрибуты на DataGrid.Columns не поддерживаются компилятором AXAML (AXN0002). Проверьте этот блок в исходном файле.";
+        else if (hasDisplayIndex)
+            AppendBlockReason = "Порядок задан через DisplayIndex. Добавляйте и перемещайте колонки в AXAML.";
+        else if (!AllowsExplicitColumns(grid))
+            AppendBlockReason = "Автогенерация колонок включена или задана выражением. Для добавления вручную задайте AutoGenerateColumns=\"False\" в AXAML.";
+        else if (recognition == null || recognition.Resolve(uri, nameof(DataGrid))?.FrameworkType != typeof(DataGrid) ||
+            recognition.Resolve(uri, nameof(DataGridTextColumn))?.FrameworkType != typeof(DataGridTextColumn) ||
+            recognition.Resolve(uri, nameof(DataGridCheckBoxColumn))?.FrameworkType != typeof(DataGridCheckBoxColumn))
+            AppendBlockReason = "Не удалось однозначно определить типы колонок DataGrid в этом пространстве имён.";
+        BindingScope = AxamlStyleValues.NewColumnBindingScope(_container);
         _segments = new int[Elements.Count];
         var segment = 0;
         for (var i = 0; i < Elements.Count; i++)
         {
             var column = Elements[i];
             var type = AxamlTypeRecognition.FrameworkType(column.NamespaceUri, column.LocalName);
-            if (IsAdded(Origins.Ids[i]) && (column.LocalName != TypeName(Origins.Ids[i]) || column.NamespaceUri != slot.NamespaceUri))
+            if (IsAdded(Origins.Ids[i]) && (column.LocalName != TypeName(Origins.Ids[i]) || column.NamespaceUri != uri))
                 throw new InvalidOperationException("Тип добавленной колонки не соответствует подтверждённому AXAML.");
-            if (HasDisplayIndex || column.NamespaceUri.Length == 0 && !column.LegacyUnqualified ||
+            if (hasDisplayIndex || column.NamespaceUri.Length == 0 && !column.LegacyUnqualified ||
                 type != typeof(DataGridTextColumn) && type != typeof(DataGridCheckBoxColumn))
             {
                 _segments[i] = -1;
@@ -59,6 +74,28 @@ internal sealed class AxamlColumnOrder
         }
         _lastSegment = segment;
     }
+
+    private static bool AllowsExplicitColumns(AxamlElementSyntax grid)
+    {
+        const string key = nameof(DataGrid.AutoGenerateColumns);
+        if (grid.Children.Any(c => c.LocalName.EndsWith("." + key, StringComparison.Ordinal))) return false;
+        foreach (var attribute in grid.Attributes)
+        {
+            if (attribute.Name.StartsWith("xmlns:", StringComparison.Ordinal)) continue;
+            if (attribute.Name == key)
+            {
+                if (!bool.TryParse(attribute.Value, out var enabled) || enabled) return false;
+            }
+            else if (attribute.Name.EndsWith("." + key, StringComparison.Ordinal) ||
+                AxamlSyntaxDocument.GetLocalName(attribute.Name) == key) return false;
+        }
+        return true;
+    }
+
+    private static string BlockPrefix(AxamlSyntaxDocument syntax, AxamlElementSyntax grid) =>
+        !grid.IsSelfClosing && syntax.Text.AsSpan(grid.ContentStart, grid.EndTagSpan.Start - grid.ContentStart).Contains('\n')
+            ? syntax.NewLine + AxamlSyntaxDocument.GetLineIndent(syntax.Text, grid.OpeningTagSpan.Start) + syntax.IndentUnit
+            : "";
 
     private int Segment(int position) => position < _segments.Length ? _segments[position] : _lastSegment;
 
@@ -145,15 +182,27 @@ internal sealed class AxamlColumnOrder
         // their contents with original columns. Never remove an original slot.
         if (append.Length > 0)
         {
-            if (_slot.IsSelfClosing)
-                edits.Add(new(_slot.ContentStart - 2, 2, $">{append}</{_slot.Name}>"));
+            if (NeedsBlock)
+            {
+                var name = _container.Name + ".Columns";
+                var prefix = Origins.BlockPrefix ?? throw new InvalidOperationException("Исходный блок DataGrid.Columns изменился.");
+                append.Insert(0, prefix + "<" + name + ">").Append(prefix).Append("</").Append(name).Append('>');
+            }
+            if (_container.IsSelfClosing)
+                edits.Add(new(_container.ContentStart - 2, 2, $">{append}</{_container.Name}>"));
             else
-                edits.Add(new(AfterContent(source, _slot.EndTagSpan.Start), 0, append.ToString()));
+            {
+                var end = _container.EndTagSpan.Start;
+                var start = NeedsBlock && Origins.BlockPrefix == "" ? end : AfterContent(source, end);
+                edits.Add(new(start, 0, append.ToString()));
+            }
         }
         else if (target.Length < Elements.Count)
         {
-            if (Origins.WasSelfClosing && target.Length == 0)
-                edits.Add(new(_slot.ContentStart - 1, _slot.ElementSpan.End - _slot.ContentStart + 1, "/>"));
+            if (target.Length == 0 && Origins.BlockPrefix != null)
+                edits.Add(RemoveGeneratedBlock(source, Origins.BlockPrefix));
+            else if (Origins.WasSelfClosing && target.Length == 0)
+                edits.Add(new(_container.ContentStart - 1, _container.ElementSpan.End - _container.ContentStart + 1, "/>"));
             else
             {
                 var start = AfterContent(source, Elements[target.Length].ElementSpan.Start);
@@ -162,22 +211,38 @@ internal sealed class AxamlColumnOrder
         }
     }
 
+    private AxamlTextEdit RemoveGeneratedBlock(string source, string prefix)
+    {
+        var grid = _container.Parent;
+        var span = _container.ElementSpan;
+        var start = span.Start - prefix.Length;
+        if (grid == null || _container.Name != grid.Name + ".Columns" || start < grid.ContentStart ||
+            !source.AsSpan(start, prefix.Length).SequenceEqual(prefix) || !Origins.Ids.All(IsAdded))
+            throw new InvalidOperationException("Не удалось подтвердить границы добавленного блока DataGrid.Columns.");
+        if (!Origins.WasSelfClosing) return new(start, span.End - start, "");
+        if (grid.Children.Count != 1 || start != grid.ContentStart || span.End != grid.EndTagSpan.Start)
+            throw new InvalidOperationException("Внутри DataGrid есть другие данные. Свернуть тег без потерь нельзя.");
+        return new(grid.ContentStart - 1, grid.ElementSpan.End - grid.ContentStart + 1, "/>");
+    }
+
     private int AfterContent(string source, int end)
     {
-        while (end > _slot.ContentStart && source[end - 1] is ' ' or '\t' or '\n' or '\r') end--;
+        while (end > _container.ContentStart && source[end - 1] is ' ' or '\t' or '\n' or '\r') end--;
         return end;
     }
 
     private string Separator(AxamlSyntaxDocument syntax)
     {
         var text = syntax.Text;
-        if (_slot.IsSelfClosing || !text.AsSpan(_slot.ContentStart, _slot.EndTagSpan.Start - _slot.ContentStart).Contains('\n'))
+        if (NeedsBlock)
+            return Origins.BlockPrefix is { Length: > 0 } prefix ? prefix + syntax.IndentUnit : "";
+        if (_container.IsSelfClosing || !text.AsSpan(_container.ContentStart, _container.EndTagSpan.Start - _container.ContentStart).Contains('\n'))
             return "";
         var indent = Elements.Count == 0
-            ? AxamlSyntaxDocument.GetLineIndent(text, _slot.OpeningTagSpan.Start) + syntax.IndentUnit
+            ? AxamlSyntaxDocument.GetLineIndent(text, _container.OpeningTagSpan.Start) + syntax.IndentUnit
             : AxamlSyntaxDocument.GetLineIndent(text, Elements[^1].ElementSpan.Start);
         return syntax.NewLine + indent;
     }
 
-    internal string QualifiedName(string id) => _slot.Name[..^_slot.LocalName.Length] + TypeName(id);
+    internal string QualifiedName(string id) => _container.Name[..^_container.LocalName.Length] + TypeName(id);
 }

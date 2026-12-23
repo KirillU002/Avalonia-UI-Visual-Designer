@@ -32,15 +32,19 @@ public sealed partial class AxamlStyleValues
         foreach (var owner in namedGrids.Where(group => group.Count() == 1))
         {
             var grid = owner.Single().Node;
-            var slots = grid.Children.Where(node => node.LocalName == "DataGrid.Columns" &&
-                (node.NamespaceUri.Length != 0 || node.LegacyUnqualified) &&
-                AxamlTypeRecognition.FrameworkType(node.NamespaceUri, "DataGrid") == typeof(DataGrid)).ToArray();
-            if (slots.Length != 1) continue;
-            var order = new AxamlColumnOrder(slots[0], owner.Key!, columnOwners?.GetValueOrDefault(grid), recognition);
+            // A foreign, duplicate or attribute-based Columns is not an empty slot.
+            var slots = grid.Children.Where(node => node.LocalName.EndsWith(".Columns", StringComparison.Ordinal)).ToArray();
+            if (slots.Length > 1 || grid.Attributes.Any(a => !a.Name.StartsWith("xmlns:", StringComparison.Ordinal) &&
+                (AxamlSyntaxDocument.GetLocalName(a.Name) == "Columns" || a.Name.EndsWith(".Columns", StringComparison.Ordinal)))) continue;
+            var slot = slots.SingleOrDefault();
+            if (slot != null && (slot.LocalName != "DataGrid.Columns" ||
+                slot.NamespaceUri.Length == 0 && !slot.LegacyUnqualified ||
+                AxamlTypeRecognition.FrameworkType(slot.NamespaceUri, "DataGrid") != typeof(DataGrid))) continue;
+            var order = new AxamlColumnOrder(syntax, grid, slot, owner.Key!, columnOwners?.GetValueOrDefault(grid), recognition);
             ColumnOrders.Add(grid, order);
-            for (var index = 0; index < slots[0].Children.Count; index++)
+            for (var index = 0; index < order.Elements.Count; index++)
             {
-                var column = slots[0].Children[index];
+                var column = order.Elements[index];
                 if (column.NamespaceUri.Length == 0 && !column.LegacyUnqualified) continue;
                 var type = AxamlTypeRecognition.FrameworkType(column.NamespaceUri, column.LocalName);
                 if (type != typeof(DataGridTextColumn) && type != typeof(DataGridCheckBoxColumn)

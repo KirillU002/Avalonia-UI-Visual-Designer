@@ -202,6 +202,343 @@ internal static partial class Program
             RequireCapability(Text4C(f.Vm) == source, "One Undo did not reverse both columns.");
         });
 
+        const string missingColumns = "<Window xmlns='https://github.com/avaloniaui' xmlns:custom='urn:fixture'><!-- KEEP -->" +
+            "<DataGrid Name='Customers' AutoGenerateColumns='False'  custom:Unknown=\"KEEP\"/></Window>";
+        const string firstColumns = "<DataGrid.Columns><DataGridTextColumn /></DataGrid.Columns>";
+        var createdGrid = missingColumns.Replace("/></Window>", ">" + firstColumns + "</DataGrid></Window>");
+        Check("CreateColumnsOnSelfClosingGrid", f =>
+        {
+            Load(f, missingColumns);
+            var vm = f.Vm;
+            var owner = vm.SelectedControl!.Id;
+            var editor = OpenColumns(f);
+            var id = AddDraft(editor, "AddText");
+            RequireCapability(!vm.HasUnsavedChanges && Text4C(vm) == missingColumns, "The draft expanded the source grid before Apply.");
+            ClickAction(editor, "Применить");
+            var patch = vm.CreateActiveAxamlPatch(missingColumns);
+            RequireCapability(!editor.IsVisible && patch.CanApply && patch.PatchedText == createdGrid &&
+                patch.Edits.Single().Start == missingColumns.IndexOf("/>", StringComparison.Ordinal),
+                "Creating DataGrid.Columns rewrote the owner's opening attributes or added unrelated XML.");
+            vm.MarkAxamlRoundTripSaved(path, createdGrid);
+            var native = (DataGrid)AxamlPhase4Projection.Create(vm.ActiveAxamlSourceDocument!.SourceMap.ByControlId[owner],
+                vm.SelectedControl!, isDesignMode: true)!;
+            RequireCapability(vm.SelectedControl?.Id == owner && native.Columns.Single() is DataGridTextColumn,
+                "The first native column or owner selection was lost after ACK.");
+            editor = OpenColumns(f);
+            Field(editor, id, "Width").Text = "120";
+            ClickAction(editor, "Применить");
+            var edited = createdGrid.Replace("TextColumn />", "TextColumn Width=\"120\" />");
+            RequireCapability(Text4C(vm) == edited, "Editing the first column after ACK created a duplicate block or lost its ID.");
+            vm.MarkAxamlRoundTripSaved(path, edited);
+            GridEditorUndo(vm);
+            RequireCapability(Text4C(vm) == createdGrid, "Undo of an attribute removed the block.");
+            GridEditorUndo(vm);
+            RequireCapability(Text4C(vm) == missingColumns, "Undo left an empty block or expanded the original self-closing grid.");
+            vm.MarkAxamlRoundTripSaved(path, missingColumns);
+            GridEditorUndo(vm, redo: true);
+            RequireCapability(Text4C(vm) == createdGrid, "Redo after the Undo ACK failed to recreate the first column.");
+            GridEditorUndo(vm, redo: true);
+            RequireCapability(Text4C(vm) == edited, "Redo lost the follow-up field on the recreated column.");
+        });
+        Check("CreateColumnsBesideResources", f =>
+        {
+            var original = """
+                <UserControl xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+                  <DataGrid x:Name='Customers' AutoGenerateColumns='False' ItemsSource='{Binding Rows}'>
+                    <!-- Preserve resources and the trailing comment -->
+                    <DataGrid.Resources>
+                      <SolidColorBrush x:Key="Accent" Color="Red"/>
+                    </DataGrid.Resources>
+
+                    <!-- KEEP -->
+                  </DataGrid>
+                </UserControl>
+                """.ReplaceLineEndings("\r\n");
+            Load(f, original);
+            var vm = f.Vm;
+            var editor = OpenColumns(f);
+            var text = AddDraft(editor, "AddText");
+            Field(editor, text, "Binding").Text = "{Binding Title}";
+            var flag = AddDraft(editor, "AddCheckBox");
+            Field(editor, flag, "Binding").Text = "{Binding Active}";
+            ClickAction(editor, "Применить");
+            var patch = vm.CreateActiveAxamlPatch(original);
+            var edit = patch.Edits.Single();
+            RequireCapability(!editor.IsVisible && patch.CanApply && edit.Length == 0 &&
+                patch.PatchedText.Remove(edit.Start, edit.NewText.Length) == original,
+                "Creating the block changed existing Resources, Binding, comments or whitespace.");
+            XNamespace avalonia = "https://github.com/avaloniaui";
+            var grid = XElement.Parse(patch.PatchedText).Element(avalonia + "DataGrid")!;
+            var columns = grid.Elements(avalonia + "DataGrid.Columns").Single().Elements().ToArray();
+            RequireCapability(columns.Length == 2 && columns[0].Name == avalonia + "DataGridTextColumn" &&
+                columns[1].Name == avalonia + "DataGridCheckBoxColumn" && columns[0].Attribute("Binding")?.Value == "{Binding Title}" &&
+                columns[1].Attribute("Binding")?.Value == "{Binding Active}", "The created block lost its namespace, order or bindings.");
+            vm.MarkAxamlRoundTripSaved(path, patch.PatchedText);
+            GridEditorUndo(vm);
+            RequireCapability(Text4C(vm) == original, "One Undo did not restore the paired grid and its resources exactly.");
+            vm.MarkAxamlRoundTripSaved(path, original);
+            GridEditorUndo(vm, redo: true);
+            RequireCapability(Text4C(vm) == patch.PatchedText, "Redo changed the new block alongside Resources.");
+        });
+        Check("CreateColumnsInvalidAndCancel", f =>
+        {
+            var paired = missingColumns.Replace("/></Window>", ">  <!-- kept -->  </DataGrid></Window>");
+            Load(f, paired);
+            var vm = f.Vm;
+            var before = vm.ActiveSession.CurrentSnapshot;
+            var editor = OpenColumns(f);
+            var id = AddDraft(editor, "AddCheckBox");
+            Field(editor, id, "Width").Text = "-2";
+            ClickAction(editor, "Применить");
+            RequireCapability(editor.IsVisible && vm.ActiveSession.CurrentSnapshot == before && Text4C(vm) == paired &&
+                !vm.HasUnsavedChanges, "An invalid first column created an empty block or modified history.");
+            Field(editor, id, "Width").Text = "90";
+            ClickAction(editor, "Отмена");
+            RequireCapability(!editor.IsVisible && vm.ActiveSession.CurrentSnapshot == before && Text4C(vm) == paired &&
+                !vm.HasUnsavedChanges, "Cancel created DataGrid.Columns.");
+            editor = OpenColumns(f);
+            AddDraft(editor, "AddText");
+            ClickAction(editor, "Применить");
+            var changed = paired.Replace("</DataGrid>", firstColumns + "</DataGrid>");
+            RequireCapability(Text4C(vm) == changed, "The compact grid lost whitespace, comments or retained the cancelled draft.");
+            vm.MarkAxamlRoundTripSaved(path, changed);
+            GridEditorUndo(vm);
+            RequireCapability(Text4C(vm) == paired, "Undo did not restore the compact grid.");
+        });
+        Check("CreateColumnsStaleEditor", f =>
+        {
+            Load(f, missingColumns);
+            var vm = f.Vm;
+            var stale = OpenColumns(f);
+            AddDraft(stale, "AddCheckBox");
+            var current = OpenColumns(f);
+            AddDraft(current, "AddText");
+            ClickAction(current, "Применить");
+            RequireCapability(Text4C(vm) == createdGrid, "The current editor did not create its column.");
+            vm.MarkAxamlRoundTripSaved(path, createdGrid);
+            ClickAction(stale, "Применить");
+            RequireCapability(stale.IsVisible && Text4C(vm) == createdGrid && !vm.HasUnsavedChanges,
+                "A stale editor added a second block or altered the acknowledged column.");
+            ClickAction(stale, "Отмена");
+        });
+
+        Check("CreateColumnsAutoGenerationGuard", f =>
+        {
+            foreach (var value in new[] { "True", "{Binding Generate}", "{DynamicResource Auto}" })
+            {
+                var original = missingColumns.Replace("'False'", $"'{value}'");
+                Load(f, original);
+                var editor = OpenColumns(f);
+                RequireCapability(!AddButton(editor, "AddText").IsEnabled && !AddButton(editor, "AddCheckBox").IsEnabled &&
+                    editor.GetVisualDescendants().OfType<TextBlock>().Any(t => t.Text?.Contains("AutoGenerateColumns") == true),
+                    "Unexpected manual columns with AutoGenerateColumns=" + value);
+                ClickAction(editor, "Отмена");
+                RequireCapability(!f.Vm.HasUnsavedChanges && Text4C(f.Vm) == original, "AutoGenerateColumns was overwritten.");
+            }
+        });
+        Check("CreateColumnsWithPendingOwnerSize", f =>
+        {
+            Load(f, missingColumns.Replace("Name=", "Width='200' Name="));
+            f.Vm.SelectedControl!.Width = 333;
+            var minimum = AxamlControlMetadata.Find("DataGrid")!.LiteralProperties.Single(p => p.Key == "MinWidth");
+            RequireCapability(minimum.Write(f.Vm.SelectedControl!, "100"), "Cannot set minimum width.");
+            var before = Text4C(f.Vm);
+            RequireCapability(before.Contains("Width='333'") && before.Contains("MinWidth=\"100\""), "The owner edits were not staged.");
+            var editor = OpenColumns(f);
+            AddDraft(editor, "AddText");
+            ClickAction(editor, "Применить");
+            var changed = Text4C(f.Vm);
+            RequireCapability(!editor.IsVisible && changed == before.Replace("/></Window>", ">" + firstColumns + "</DataGrid></Window>") &&
+                f.Vm.CreateActiveAxamlPatch().Edits.Count == 2, "Overlapping owner attribute and /> edits. " + f.Vm.StatusText);
+            f.Vm.MarkAxamlRoundTripSaved(path, changed);
+            GridEditorUndo(f.Vm);
+            RequireCapability(Text4C(f.Vm) == before, "Undo of Columns affected Width.");
+        });
+        Check("CreateColumnsWithUnrelatedNamespaceAliases", f =>
+        {
+            var original = missingColumns.Replace("Name=", "xmlns:Columns='urn:fixture' xmlns:AutoGenerateColumns='urn:fixture' Name=");
+            Load(f, original);
+            var editor = OpenColumns(f);
+            AddDraft(editor, "AddText");
+            ClickAction(editor, "Применить");
+            RequireCapability(Text4C(f.Vm) == original.Replace("/></Window>", ">" + firstColumns + "</DataGrid></Window>"),
+                "Unrelated namespace declarations confused the Columns property guard.");
+        });
+        Check("CreateColumnsAcrossOwnerReorder", f =>
+        {
+            const string original = "<Window xmlns='https://github.com/avaloniaui'><StackPanel><Button Name='First'/>" +
+                "<DataGrid Name='Customers' AutoGenerateColumns='False'/></StackPanel></Window>";
+            Load(f, original);
+            var vm = f.Vm;
+            var id = vm.SelectedControl!.Id;
+            RequireCapability(vm.ReorderAxamlControl(id, 0), vm.StatusText);
+            var swapped = Text4C(vm);
+            RequireCapability(swapped.IndexOf("Customers") < swapped.IndexOf("First"), "Owner not moved.");
+            vm.MarkAxamlRoundTripSaved(path, swapped);
+            var editor = OpenColumns(f);
+            AddDraft(editor, "AddText");
+            ClickAction(editor, "Применить");
+            var sent = Text4C(vm);
+            RequireCapability(sent.Contains(firstColumns), "First column was not created after reorder.");
+            vm.MarkAxamlRoundTripSaved(path, sent);
+            GridEditorUndo(vm);
+            GridEditorUndo(vm);
+            RequireCapability(Text4C(vm) == original, "Undo before the previous ACK lost the owner position or Columns.");
+            vm.MarkAxamlRoundTripSaved(path, original);
+            GridEditorUndo(vm, redo: true);
+            GridEditorUndo(vm, redo: true);
+            RequireCapability(Text4C(vm) == sent, "Redo before the previous ACK lost the owner position or Columns.");
+        });
+        Check("CreateColumnsOnInsertedOwnerAfterReopen", f =>
+        {
+            const string original = "<Window xmlns='https://github.com/avaloniaui'><Canvas Name='Host'><!--keep--></Canvas></Window>";
+            var recognition = ProjectAssemblyDiscovery.Discover(new ProjectAssemblyContext(
+                Path.Combine(FindRepositoryRoot(), "FormDesigner.csproj"), typeof(MainWindow).Assembly.Location,
+                "", "FormDesigner", "net8.0", "obj/project.assets.json"));
+            var vm = f.Vm;
+            vm.LoadAxamlImportedDocument(new AxamlImportService().Import(original, path, recognition: recognition), path);
+            var grid = vm.InsertAxamlControl("DataGrid", null, 0, 0) ?? throw new Exception(vm.StatusText);
+            var inserted = Text4C(vm);
+            vm.SelectSingleControl(grid);
+            CheckPendingOwner();
+            vm.MarkAxamlRoundTripSaved(path, inserted);
+            CheckPendingOwner();
+            GridEditorUndo(vm);
+            RequireCapability(Text4C(vm) == original, "The guarded draft affected owner Undo.");
+            GridEditorUndo(vm, redo: true);
+            RequireCapability(Text4C(vm) == inserted, "The guarded draft affected owner Redo.");
+            vm.LoadAxamlImportedDocument(new AxamlImportService().Import(inserted, path, recognition: recognition), path);
+            vm.SelectSingleControl(vm.Controls.Single(c => c.Name == grid.Name));
+            var editor = OpenColumns(f);
+            Click(editor.GetVisualDescendants().OfType<Button>().Single(b => Equals(b.Content, "+ Текст")));
+            ClickAction(editor, "Применить");
+            var sent = Text4C(vm);
+            RequireCapability(sent.Contains(firstColumns), "First column was not created after reopening the owner.");
+            vm.MarkAxamlRoundTripSaved(path, sent);
+            GridEditorUndo(vm);
+            RequireCapability(Text4C(vm) == inserted, "Undo did not restore the imported owner.");
+            GridEditorUndo(vm, redo: true);
+            RequireCapability(Text4C(vm) == sent, "Redo lost created DataGrid.Columns.");
+
+            void CheckPendingOwner()
+            {
+                var dialog = OpenColumns(f);
+                RequireCapability(dialog.GetVisualDescendants().OfType<Button>().Single(b => Equals(b.Content, "+ Текст")).IsEnabled == false &&
+                    dialog.GetVisualDescendants().OfType<TextBlock>().Any(t => t.Text?.Contains("откройте его заново") == true),
+                    "The owner can still be removed by Undo. Appending must explicitly require a fresh import.");
+                ClickAction(dialog, "Отмена");
+                RequireCapability(Text4C(vm) == inserted, "A pending owner was modified.");
+            }
+        });
+        Check("CreateColumnsUndoDuringAck", f =>
+        {
+            Load(f, missingColumns);
+            var editor = OpenColumns(f);
+            AddDraft(editor, "AddText");
+            ClickAction(editor, "Применить");
+            var vm = f.Vm;
+            var sent = Text4C(vm);
+            var snapshot = vm.ActiveSession.CurrentSnapshot;
+            RequireCapability(sent == createdGrid && vm.CreateActiveAxamlPatch(missingColumns.Replace("False", "True")) is
+                { CanApply: false, ExternalChangeDetected: true, Edits.Count: 0 }, "A conflicting source was overwritten.");
+            GridEditorUndo(vm);
+            vm.MarkAxamlRoundTripSaved(path, sent, snapshot);
+            RequireCapability(Text4C(vm) == missingColumns && vm.HasUnsavedChanges, "An in-flight ACK overwrote block Undo.");
+            vm.MarkAxamlRoundTripSaved(path, missingColumns);
+            GridEditorUndo(vm, redo: true);
+            RequireCapability(Text4C(vm) == sent, "Redo after the delayed ACK changed the new block.");
+        });
+        Check("CreateColumnsSaveAndReopen", f =>
+        {
+            var original = """
+                <Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                        xmlns:ava="https://github.com/avaloniaui" x:Class="Phase8C4.MainWindow" Width="560" Height="300">
+                  <ava:DataGrid x:Name="Customers" />
+                </Window>
+                """.ReplaceLineEndings("\r\n");
+            var file = OpenFixture(f, original);
+            var editor = OpenColumns(f);
+            var text = AddDraft(editor, "AddText");
+            Field(editor, text, "Header").Text = "Title";
+            Field(editor, text, "Binding").Text = "{Binding Title}";
+            var flag = AddDraft(editor, "AddCheckBox");
+            Field(editor, flag, "Header").Text = "Approved";
+            Field(editor, flag, "Binding").Text = "{Binding Approved}";
+            ClickAction(editor, "Применить");
+            var sent = Text4C(f.Vm);
+            RequireCapability(!editor.IsVisible && sent.Contains("<ava:DataGrid.Columns><ava:DataGridTextColumn ") &&
+                sent.Contains("<ava:DataGridCheckBoxColumn ") && !sent.Contains("AutoGenerateColumns"), "Changed prefix or default.");
+            VerifySavedBlock(f, file, sent);
+            Console.WriteLine("PHASE8C4_FIXTURE " + Path.GetFileName(Path.GetDirectoryName(file)));
+        });
+        Check("ColumnsLocalNamespaceReset", f =>
+        {
+            var original = """
+                <Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                        xmlns:ava="https://github.com/avaloniaui" x:Class="Phase8C4.MainWindow" Width="560" Height="300">
+                  <DataGrid x:Name="Customers" AutoGenerateColumns="False">
+                    <ava:DataGrid.Columns xmlns="">
+                      <!-- Keep the existing column -->
+                      <ava:DataGridTextColumn Header="Name" />
+                    </ava:DataGrid.Columns>
+                  </DataGrid>
+                </Window>
+                """.ReplaceLineEndings("\r\n");
+            var file = OpenFixture(f, original);
+            var before = File.ReadAllBytes(file);
+            var editor = OpenColumns(f);
+            RequireCapability(!AddButton(editor, "AddText").IsEnabled && !AddButton(editor, "AddCheckBox").IsEnabled &&
+                editor.GetVisualDescendants().OfType<TextBlock>().Any(t => t.Text?.Contains("AXN0002") == true),
+                "A property element with attributes must be guarded explicitly.");
+            ClickAction(editor, "Отмена");
+            RequireCapability(!f.Vm.HasUnsavedChanges && f.Vm.CreateActiveAxamlPatch(original) is { CanApply: true, Edits.Count: 0 } &&
+                Save(f.Window, file) && File.ReadAllBytes(file).SequenceEqual(before), "Read-only property element mutated.");
+
+            var supported = original.Replace(" xmlns=\"\"", "");
+            file = OpenFixture(f, supported);
+            editor = OpenColumns(f);
+            var flag = AddDraft(editor, "AddCheckBox");
+            Field(editor, flag, "Header").Text = "Active";
+            ClickAction(editor, "Применить");
+            var edit = f.Vm.CreateActiveAxamlPatch(supported).Edits.Single();
+            var sent = Text4C(f.Vm);
+            RequireCapability(!editor.IsVisible && edit.Length == 0 && edit.NewText.Trim() == "<ava:DataGridCheckBoxColumn Header=\"Active\" />" &&
+                sent.Remove(edit.Start, edit.NewText.Length) == supported, "An alias, existing column or comment changed.");
+            VerifySavedBlock(f, file, sent);
+            Console.WriteLine("PHASE8C4_EDGE " + Path.GetFileName(Path.GetDirectoryName(file)));
+        });
+
+        static string OpenFixture(PointerFixture f, string original)
+        {
+            var folder = Path.Combine(FindRepositoryRoot(), "artifacts", "universal-phase8c4", Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            var file = Path.Combine(folder, "MainWindow.axaml");
+            var encoding = new UTF8Encoding(true);
+            File.WriteAllText(file, original, encoding);
+            var imported = new AxamlImportService().Import(original, file);
+            imported.RoundTripDocument.SetTextEncoding(encoding);
+            f.Vm.LoadAxamlImportedDocument(imported, file);
+            f.Vm.SelectSingleControl(f.Vm.Controls.Single(c => c.Name == "Customers"));
+            return file;
+        }
+
+        static void VerifySavedBlock(PointerFixture f, string file, string expected)
+        {
+            var original = File.ReadAllBytes(file);
+            var vm = f.Vm;
+            RequireCapability(Save(f.Window, file) && !vm.HasUnsavedChanges && File.ReadAllText(file) == expected, "Failed to save Columns.");
+            var changed = File.ReadAllBytes(file);
+            GridEditorUndo(vm);
+            RequireCapability(Save(f.Window, file) && File.ReadAllBytes(file).SequenceEqual(original), "Undo changed BOM, whitespace or CRLF.");
+            GridEditorUndo(vm, redo: true);
+            RequireCapability(Save(f.Window, file) && File.ReadAllBytes(file).SequenceEqual(changed), "Redo changed saved bytes.");
+            Load(f, File.ReadAllText(file));
+            var grid = (DataGrid)AxamlPhase4Projection.Create(vm.ActiveAxamlSourceDocument!.SourceMap.ByControlId[vm.SelectedControl!.Id],
+                vm.SelectedControl!, isDesignMode: true)!;
+            RequireCapability(grid.Columns.Count == 2 && grid.Columns[0] is DataGridTextColumn && grid.Columns[1] is DataGridCheckBoxColumn,
+                "Reopening changed the type, namespace or order of native columns.");
+        }
+
         Check("AppendTwoColumnsAndUndo", f =>
         {
             const string header = "А & Б \"итог\"";
@@ -836,7 +1173,27 @@ internal static partial class Program
         }
         catch (Exception ex) { Console.WriteLine("FAIL Phase8C_VsHostAppendIpc: " + ex); failed++; }
 
-        Console.WriteLine($"Phase 8C.3 checks: {passed}/{passed + failed}");
+        try
+        {
+            var vm = GridFirstVm();
+            try
+            {
+                AssertAxamlIpcEdits(vm, missingColumns, new[] { ("Customers", "AddText", "") },
+                    (window, name, action, _) =>
+                    {
+                        var editor = OpenVsColumns(window, vm, name);
+                        AddDraft(editor, action);
+                        ClickAction(editor, "Применить");
+                        RequireCapability(!editor.IsVisible, "VsHost rejected creation of DataGrid.Columns.");
+                    }, createdGrid);
+            }
+            finally { Dispose5AProfileVm(vm); }
+            Console.WriteLine("PASS Phase8C_VsHostCreateColumnsIpc");
+            passed++;
+        }
+        catch (Exception ex) { Console.WriteLine("FAIL Phase8C_VsHostCreateColumnsIpc: " + ex); failed++; }
+
+        Console.WriteLine($"Phase 8C.4 checks: {passed}/{passed + failed}");
         return failed == 0 ? 0 : 1;
 
         static string MoveDocument(string a, string b, string c) => $"""

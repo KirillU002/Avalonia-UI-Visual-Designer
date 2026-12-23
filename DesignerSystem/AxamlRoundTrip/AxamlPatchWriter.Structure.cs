@@ -34,6 +34,8 @@ public sealed partial class AxamlPatchWriter
             var entries=source.RemovedSources.ToDictionary(p=>p.Key,p=>new SourceEntry(p.Value.Text,p.Value.Reference,p.Value.References),StringComparer.Ordinal);
             foreach(var r in source.SourceMap.Controls)entries[r.ControlId]=new(source.OriginalText,r,source.SourceMap.ByControlId);
             var children=models.Values.ToLookup(c=>c.ParentId??"");
+            var styleEdits = AxamlStyleValues.Edits(source, document)
+                .Select(e => new StructuralEdit(e.Start, e.Length, new(e.NewText, new()))).ToList();
             var sourceChildren=new Dictionary<IReadOnlyDictionary<string,AxamlSourceReference>,ILookup<string,AxamlSourceReference>>(ReferenceEqualityComparer.Instance);
             string[] Desired(string id)=>children[id].OrderBy(c=>c.StackOrder).Select(c=>c.Id).ToArray();
             var visited=new HashSet<string>();
@@ -68,6 +70,18 @@ public sealed partial class AxamlPatchWriter
                     var scalar=new List<AxamlTextEdit>();AppendPropertyEdits(text,reference,runtime,scalar,moved);
                     edits.AddRange(scalar.Select(e=>new StructuralEdit(e.Start,e.Length,new(e.NewText,new()))));
                     if(moved)AppendPlacement(edits,element,file,Destination(file.ParentId??""));
+                    // Pending edits inside DataGrid move with the owner's fragment.
+                    // Applying them at the old offsets would overlap the reorder.
+                    if (element.LocalName == "DataGrid" && ReferenceEquals(references, source.SourceMap.ByControlId))
+                    {
+                        for (var i = styleEdits.Count - 1; i >= 0; i--)
+                        {
+                            var edit = styleEdits[i];
+                            if (edit.Start <= element.ElementSpan.Start || edit.End > element.ElementSpan.End) continue;
+                            edits.Add(edit);
+                            styleEdits.RemoveAt(i);
+                        }
+                    }
                 }
                 var host=AxamlStructuralPolicy.Host(element)??element;
                 if(!sourceChildren.TryGetValue(references,out var indexed))sourceChildren[references]=indexed=references.Values.OrderBy(r=>r.Element.ElementSpan.Start).ToLookup(r=>r.ParentId??"");
@@ -183,7 +197,6 @@ public sealed partial class AxamlPatchWriter
             }
             var root=source.SourceMap.CanvasElement??source.Syntax.Root;
             // The Window content root cannot be duplicated/reparented. Descend through its original slots.
-            var styleEdits = AxamlStyleValues.Edits(source,document).Select(e => new StructuralEdit(e.Start,e.Length,new(e.NewText,new())));
             var edits=Plan("",null,root).Concat(styleEdits).ToList();
             if (namespacePlan.Added.Count > 0)
                 edits.Add(new(source.Syntax.Root.OpeningTagSpan.Start + source.Syntax.Root.Name.Length + 1, 0,

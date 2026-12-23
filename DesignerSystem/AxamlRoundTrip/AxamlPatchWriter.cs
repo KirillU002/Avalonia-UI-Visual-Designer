@@ -139,7 +139,18 @@ public sealed partial class AxamlPatchWriter
             AppendNewControlInsert(source, roundTripDocument, addedControls, edits);
         }
 
-        try { edits.AddRange(AxamlStyleValues.Edits(roundTripDocument,document)); }
+        try
+        {
+            foreach (var edit in AxamlStyleValues.Edits(roundTripDocument, document))
+            {
+                // A new owner attribute and expansion of its '/>' share one
+                // offset. The VS text buffer requires one edit at this point.
+                var insertion = edit.Length > 0 && source[edit.Start] is '/' or '>'
+                    ? edits.FindIndex(e => e.Start == edit.Start && e.Length == 0) : -1;
+                if (insertion < 0) edits.Add(edit);
+                else edits[insertion] = edit with { NewText = edits[insertion].NewText + edit.NewText };
+            }
+        }
         catch (Exception ex) when (ex is InvalidOperationException or ArgumentException or FormatException or System.Xml.XmlException or OverflowException)
         {
             diagnostics.Add(new("AXAML_STYLE_PATCH_BLOCKED",AxamlDiagnosticSeverity.Warning,ex.Message));

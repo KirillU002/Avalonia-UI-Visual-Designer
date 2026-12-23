@@ -112,6 +112,7 @@ public sealed class AxamlSourceReference
     public Dictionary<string, FormDesigner.DesignerSystem.Metadata.PropertyExpressionValue> ExpressionValues { get; } = new(StringComparer.Ordinal);
     public Dictionary<string, AxamlPropertyElementInfo> PropertyElements { get; } = new(StringComparer.Ordinal);
     internal Dictionary<string, (string Value, string? RawAttributeValue)>? GridEditOrigins { get; set; }
+    internal bool IsInsertedDataGrid { get; set; }
     public AxamlElementCapability Capability { get; }
     public IEnumerable<string> EditableProperties => Capability.Properties
         .Where(p => p.Mode == AxamlPropertyCapabilityMode.Editable).Select(p => p.Key);
@@ -186,8 +187,16 @@ public sealed class AxamlRoundTripDocument
         // this exact snapshot, even when VS acknowledges an older permutation.
         foreach (var current in SourceMap.Controls)
         {
-            if (current.Element.LocalName != "DataGrid" || !baseline.SourceMap.TryGet(current.ControlId, out var previous) ||
-                !baseline.StyleCatalog.ColumnOrders.TryGetValue(previous.Element, out var columns)) continue;
+            if (current.Element.LocalName != "DataGrid") continue;
+            // Undo of an insertion can still remove the whole owner. That path
+            // cannot archive and restore an opaque Columns subtree across ACKs.
+            if (!baseline.SourceMap.TryGet(current.ControlId, out var previous))
+            {
+                current.IsInsertedDataGrid = baseline.RemovedSources.GetValueOrDefault(current.ControlId)?.Reference.IsInsertedDataGrid ?? true;
+                continue;
+            }
+            current.IsInsertedDataGrid = previous.IsInsertedDataGrid;
+            if (!baseline.StyleCatalog.ColumnOrders.TryGetValue(previous.Element, out var columns)) continue;
             var original = columns.Origins.Owner;
             var order = model.StyleSourceValues?.GetValueOrDefault(AxamlColumnOrder.HistoryKey(current.ControlId));
             if (order is null && original == AxamlStyleValues.DataGridName(current.Element)) continue;
