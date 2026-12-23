@@ -153,6 +153,7 @@ public partial class MainWindowViewModel
             // Validate against the live dialog even when the last ACK still
             // has an existing binding and would accept a wider expression.
             if (field.IsNewSourceBinding) AxamlStyleValues.ValidateColumnLiteral(field, value, fromEditor: true);
+            original.ValidateRowBinding(field, value);
             values[field.Id] = value;
         }
         // Re-entering a removed binding before its ACK must recover its

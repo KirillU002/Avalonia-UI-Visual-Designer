@@ -1,0 +1,241 @@
+// Compile this fixture first for metadata inspection,
+// then against the actual saved AXAML. No argument checks TwoWay; --readonly checks OneWay.
+#nullable enable
+using System;
+using System.Collections.ObjectModel;
+using System.ComponentModel;
+using System.Linq;
+using System.Reflection;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Data;
+using Avalonia.Markup.Xaml.Styling;
+using Avalonia.Themes.Fluent;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
+
+namespace Phase8C10;
+
+public class App : Application
+{
+    public override void Initialize()
+    {
+        Styles.Add(new FluentTheme());
+        Styles.Add(new StyleInclude(new Uri("avares://Phase8C10/"))
+        {
+            Source = new Uri("avares://Avalonia.Controls.DataGrid/Themes/Fluent.xaml")
+        });
+    }
+}
+
+public partial class MainWindow : Window
+{
+    public MainWindow()
+    {
+        InitializeComponent();
+        DataContext = new ScreenModel();
+    }
+
+    public DataGrid Grid => DataGrid1;
+}
+
+public sealed class ScreenModel
+{
+    static ScreenModel() => Program.RequireFixtureProcess();
+
+    public ObservableCollection<Row> Rows { get; } = new() { new("Alice", true), new("Bob", false) };
+    public ValueRow[] Values => throw new InvalidOperationException("Metadata inspection must not invoke getters.");
+}
+
+public record struct ValueRow(string CopyTitle, bool CopyFlag);
+
+public class RowBase
+{
+    static RowBase() => Program.RequireFixtureProcess();
+
+    public string Inherited { get; set; } = "From base";
+}
+
+public sealed class Row(string title, bool approved) : RowBase, INotifyPropertyChanged
+{
+    static Row() => Program.RequireFixtureProcess();
+
+    private string _title = title;
+    private bool _approved = approved;
+    private string _caption = "Caption " + title;
+    private bool _active = !approved;
+    public string Title
+    {
+        get => _title;
+        set { _title = value; PropertyChanged?.Invoke(this, new(nameof(Title))); }
+    }
+    public bool Approved
+    {
+        get => _approved;
+        set { _approved = value; PropertyChanged?.Invoke(this, new(nameof(Approved))); }
+    }
+    public string Caption => _caption;
+    public bool Active => _active;
+
+    public void Refresh(string caption, bool active)
+    {
+        _caption = caption;
+        _active = active;
+        PropertyChanged?.Invoke(this, new(nameof(Caption)));
+        PropertyChanged?.Invoke(this, new(nameof(Active)));
+    }
+
+    public int Count { get; set; }
+    public string InitOnly { get; init; } = "";
+    public string PrivateSetter { get; private set; } = "";
+    public static string Global => "Static";
+    public string this[int index] => index.ToString();
+    public event PropertyChangedEventHandler? PropertyChanged;
+}
+
+public static class Program
+{
+    internal static void RequireFixtureProcess()
+    {
+        if (Assembly.GetEntryAssembly() != typeof(Program).Assembly)
+            throw new InvalidOperationException("The designer must never activate the fixture model.");
+    }
+
+    [STAThread]
+    public static int Main(string[] args)
+    {
+        var readOnly = args is ["--readonly"];
+        if (args.Length != 0 && !readOnly) throw new ArgumentException("Expected no arguments or --readonly.");
+        var textPath = readOnly ? nameof(Row.Caption) : nameof(Row.Title);
+        var flagPath = readOnly ? nameof(Row.Active) : nameof(Row.Approved);
+        var mode = readOnly ? BindingMode.OneWay : BindingMode.TwoWay;
+        AppBuilder.Configure<App>().UsePlatformDetect().SetupWithoutStarting();
+        var window = new MainWindow { ShowInTaskbar = false, ShowActivated = false, Position = new PixelPoint(-3000, -3000) };
+        try
+        {
+            var grid = window.Grid;
+            var model = (ScreenModel)window.DataContext!;
+            var alice = model.Rows[0];
+            var bob = model.Rows[1];
+            window.Show();
+            Layout();
+
+            // ItemsSource, both column bindings and their mode must all come from AXAML.
+            if (!ReferenceEquals(grid.ItemsSource, model.Rows) || grid.Columns.Count != 2 ||
+                grid.Columns[0] is not DataGridTextColumn text || grid.Columns[1] is not DataGridCheckBoxColumn flag ||
+                text.Binding is not Binding t || flag.Binding is not Binding b ||
+                t.Path != textPath || b.Path != flagPath || t.Mode != mode || b.Mode != mode)
+                throw new InvalidOperationException($"Expected Rows and {mode} {textPath}/{flagPath} on both native columns.");
+
+            var unexpectedWrites = 0;
+            Verify(alice, readOnly ? "Caption Alice" : "Alice", !readOnly);
+            Verify(bob, readOnly ? "Caption Bob" : "Bob", readOnly);
+            if (readOnly)
+            {
+                alice.Refresh("Refreshed", true);
+                bob.Refresh("Other", false);
+            }
+            else
+            {
+                alice.Title = "Refreshed";
+                alice.Approved = false;
+                bob.Title = "Other";
+                bob.Approved = true;
+            }
+            Layout();
+            Verify(alice, "Refreshed", readOnly);
+            Verify(bob, "Other", !readOnly);
+            Console.WriteLine($"PASS {mode} INPC {textPath}/{flagPath} -> realized cells");
+
+            alice.PropertyChanged += (_, e) => { if (readOnly || e.PropertyName != textPath) unexpectedWrites++; };
+            bob.PropertyChanged += (_, e) => { if (readOnly || e.PropertyName != flagPath) unexpectedWrites++; };
+            if (readOnly)
+            {
+                // Avalonia infers IsReadOnly from getter-only CLR properties even
+                // without IsReadOnly in AXAML. The native editor must not open.
+                RejectEdit(alice, text);
+                RejectEdit(bob, flag);
+                Verify(alice, "Refreshed", true);
+                Verify(bob, "Other", false);
+                if (alice.Title != "Alice" || !alice.Approved || bob.Title != "Bob" || bob.Approved)
+                    throw new InvalidOperationException("Read-only editing modified the writable fields.");
+                Console.WriteLine("PASS OneWay both read-only columns rejected BeginEdit, no writes");
+                return 0;
+            }
+
+            var input = Begin<TextBox>(alice, text);
+            if (input.Text != "Refreshed") throw new InvalidOperationException("Incorrect editor value.");
+            input.SetCurrentValue(TextBox.TextProperty, "Edited");
+            if (input.Text != "Edited") throw new InvalidOperationException("Text input failed.");
+            Commit();
+            Verify(alice, "Edited", false);
+            Verify(bob, "Other", true);
+            Console.WriteLine("PASS TextBox -> Alice.Title");
+
+            var check = Begin<CheckBox>(bob, flag);
+            if (check.IsChecked != true) throw new InvalidOperationException("Incorrect checkbox editor value.");
+            check.SetCurrentValue(CheckBox.IsCheckedProperty, (bool?)false);
+            if (check.IsChecked != false) throw new InvalidOperationException("Checkbox input failed.");
+            Commit();
+            Verify(alice, "Edited", false);
+            Verify(bob, "Other", false);
+            Console.WriteLine("PASS CheckBox -> Bob.Approved");
+            return 0;
+
+            void Layout()
+            {
+                window.UpdateLayout();
+                Dispatcher.UIThread.RunJobs();
+                window.UpdateLayout();
+            }
+
+            T Cell<T>(Row row) where T : Control
+            {
+                var cell = grid.GetVisualDescendants().OfType<T>().Single(c =>
+                    ReferenceEquals(c.DataContext, row) && c.GetVisualAncestors().OfType<DataGridCell>().Any());
+                if (!cell.IsEffectivelyVisible || cell.Bounds.Width <= 0 || cell.Bounds.Height <= 0)
+                    throw new InvalidOperationException($"Missing realized {typeof(T).Name} for {row.Title}.");
+                return cell;
+            }
+
+            void Verify(Row row, string expectedTitle, bool expectedApproved)
+            {
+                if (unexpectedWrites != 0 || (readOnly ? row.Caption : row.Title) != expectedTitle ||
+                    (readOnly ? row.Active : row.Approved) != expectedApproved)
+                    throw new InvalidOperationException($"Unexpected row mutation for {row.Title}.");
+                if (Cell<TextBlock>(row).Text != expectedTitle || Cell<CheckBox>(row).IsChecked != expectedApproved)
+                    throw new InvalidOperationException($"Incorrect cells for {row.Title}.");
+            }
+
+            void RejectEdit(Row row, DataGridColumn column)
+            {
+                grid.SelectedItem = row;
+                grid.CurrentColumn = column;
+                Layout();
+                if (!ReferenceEquals(grid.SelectedItem, row) || !ReferenceEquals(grid.CurrentColumn, column) ||
+                    grid.IsReadOnly || !column.IsReadOnly || grid.BeginEdit())
+                    throw new InvalidOperationException($"Unexpected read-only state for {column.Header}.");
+                Layout();
+            }
+
+            T Begin<T>(Row row, DataGridColumn column) where T : Control
+            {
+                grid.SelectedItem = row;
+                grid.CurrentColumn = column;
+                if (!grid.BeginEdit()) throw new InvalidOperationException($"BeginEdit failed for {column.Header}.");
+                Layout();
+                if (!ReferenceEquals(grid.SelectedItem, row) || !ReferenceEquals(grid.CurrentColumn, column))
+                    throw new InvalidOperationException("Unexpected editing target.");
+                return Cell<T>(row);
+            }
+
+            void Commit()
+            {
+                if (!grid.CommitEdit()) throw new InvalidOperationException("DataGrid rejected cell commit.");
+                Layout();
+            }
+        }
+        catch (Exception ex) { Console.WriteLine("FAIL " + ex); return 1; }
+        finally { window.Close(); }
+    }
+}

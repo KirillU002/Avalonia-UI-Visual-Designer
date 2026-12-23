@@ -8,6 +8,7 @@ using FormDesigner.DesignerSystem.AxamlRoundTrip;
 using FormDesigner.DesignerSystem.Metadata;
 using FormDesigner.ViewModels;
 using System;
+using System.Linq;
 
 namespace FormDesigner.Views;
 
@@ -43,12 +44,13 @@ public sealed class PropertyExpressionEditorWindow : Window
 
     // Columns use the same editors and binding codec, but their transaction
     // belongs to the parent dialog. Never commit the selected DataGrid row.
-    internal PropertyExpressionEditorWindow(string original, BindingEditorValue initial)
+    internal PropertyExpressionEditorWindow(string original, BindingEditorValue initial,
+        AxamlDataGridRowSchema schema, bool checkBox)
     {
         CreationCount++;
         Title = "Привязка колонки DataGrid";
         Width = 540;
-        Height = 410;
+        Height = 520;
         MinWidth = 390;
         MinHeight = 340;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
@@ -58,6 +60,29 @@ public sealed class PropertyExpressionEditorWindow : Window
         BindingModeEditor.ItemsSource = new[] { "Default", "OneWay", "TwoWay", "OneTime" };
         BindingModeEditor.SelectedItem = initial.Mode;
         BindingModeEditor.HorizontalAlignment = HorizontalAlignment.Stretch;
+        var choices = schema.Fields.Where(f => AxamlDataGridRowSchema.Compatible(f, checkBox)).ToArray();
+        var picker = new ComboBox
+        {
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            PlaceholderText = "Выберите свойство строки",
+            ItemsSource = choices.Select(field => field.Name + " · " + field.TypeName + " · " +
+                (AxamlDataGridRowSchema.CanWrite(field, checkBox) ? "чтение и запись" : "только чтение")).ToArray(),
+            SelectedIndex = Array.FindIndex(choices, f => f.Name == initial.Path)
+        };
+        AutomationProperties.SetAutomationId(picker, "ColumnBinding.RowFields");
+        AutomationProperties.SetName(picker, "Свойства строки");
+        var notice = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = 12 };
+        AutomationProperties.SetAutomationId(notice, "ColumnBinding.Schema");
+        body.Children.Add(notice);
+        if (choices.Length > 0) body.Children.Add(picker);
+        picker.SelectionChanged += (_, _) =>
+        {
+            if (picker.SelectedIndex < 0) return;
+            var field = choices[picker.SelectedIndex];
+            PathEditor.Text = field.Name;
+            if (!AxamlDataGridRowSchema.CanWrite(field, checkBox) && BindingModeEditor.SelectedItem is not "OneTime")
+                BindingModeEditor.SelectedItem = "OneWay";
+        };
         Field(body, "Путь к свойству строки (Path)", PathEditor);
         Field(body, "Режим привязки (Mode)", BindingModeEditor);
         Field(body, "Предпросмотр AXAML", ExpressionPreview);
@@ -66,7 +91,7 @@ public sealed class PropertyExpressionEditorWindow : Window
         body.Children.Add(ErrorText);
         body.Children.Add(new TextBlock
         {
-            Text = "Проверяется синтаксис пути. Изменения попадут в документ после применения настроек колонок.",
+            Text = "Изменения попадут в документ после применения настроек колонок.",
             TextWrapping = TextWrapping.Wrap, FontSize = 12
         });
         var apply = new Button { Content = "Применить" };
@@ -75,9 +100,15 @@ public sealed class PropertyExpressionEditorWindow : Window
         Content = new ScrollViewer { Content = body };
         bool Refresh()
         {
-            var valid = AxamlStyleValues.TryEditColumnBinding(original, PathEditor.Text ?? "",
-                BindingModeEditor.SelectedItem as string, out var expression);
-            ErrorText.Text = valid ? "" : "Укажите путь к свойству строки и выберите режим привязки.";
+            var path = PathEditor.Text ?? "";
+            var mode = BindingModeEditor.SelectedItem as string;
+            if (picker.SelectedIndex >= 0 && choices[picker.SelectedIndex].Name != path) picker.SelectedIndex = -1;
+            var known = schema.Fields.Any(f => f.Name == path);
+            notice.Text = schema.Notice + (choices.Length == 0 ? " Нет подтверждённых полей для этой колонки." : "") +
+                (known || path.Length == 0 && choices.Length > 0 ? "" : " Для ручного пути проверяется только синтаксис.");
+            var error = schema.Error(path, mode, checkBox);
+            var valid = AxamlStyleValues.TryEditColumnBinding(original, path, mode, out var expression) && error == null;
+            ErrorText.Text = valid ? "" : error ?? "Укажите путь к свойству строки и выберите режим привязки.";
             ExpressionPreview.Text = valid ? expression : "";
             apply.IsEnabled = valid;
             return valid;

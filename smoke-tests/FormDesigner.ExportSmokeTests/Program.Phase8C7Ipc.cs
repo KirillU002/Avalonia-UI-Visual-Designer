@@ -12,11 +12,11 @@ internal static partial class Program
 {
     // Keep compiler/runtime verification reproducible outside the Designer.
     // Both paths use the untouched buffer saved by the corresponding UI test.
-    private static void PrepareColumnBindingRuntime(string folder, bool compiledByDefault)
+    private static void PrepareColumnBindingRuntime(string folder, bool compiledByDefault, string phase = "Phase8C7")
     {
-        var source = Path.Combine(FindRepositoryRoot(), "smoke-tests", "UniversalMetadata", "Phase8C7RuntimeProbe.cs.txt");
+        var source = Path.Combine(FindRepositoryRoot(), "smoke-tests", "UniversalMetadata", phase + "RuntimeProbe.cs.txt");
         File.Copy(source, Path.Combine(folder, "Program.cs"));
-        File.WriteAllText(Path.Combine(folder, "Phase8C7.csproj"), $"""
+        File.WriteAllText(Path.Combine(folder, phase + ".csproj"), $"""
             <Project Sdk="Microsoft.NET.Sdk">
               <PropertyGroup>
                 <TargetFramework>net8.0</TargetFramework>

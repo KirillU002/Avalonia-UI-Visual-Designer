@@ -117,7 +117,8 @@ public partial class DataGridColumnEditorWindow : Window
                     {
                         if (!ReadDraft(out var binding)) return;
                         var original = input.Text ?? "";
-                        var dialog = new PropertyExpressionEditorWindow(original, binding);
+                        var dialog = new PropertyExpressionEditorWindow(original, binding, columns.RowSchema,
+                            AxamlSyntaxDocument.GetLocalName(type) == "DataGridCheckBoxColumn");
                         var result = await dialog.ShowDialog<string?>(this);
                         if (result != null && IsVisible && (input.Text ?? "") == original && input.IsEnabled)
                             input.Text = result;

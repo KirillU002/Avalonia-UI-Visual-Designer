@@ -13,7 +13,6 @@ internal static partial class Program
     private static void AssertVisualBindingIpc(Action<VsHostWindow, MainWindowViewModel, string> edit,
         Action<string, string> save)
     {
-        const string document = "edit-column-binding";
         var original = """
             <Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
                     x:Class="Phase8C7.MainWindow" Width="620" Height="360">
@@ -31,6 +30,17 @@ internal static partial class Program
         var twoWay = original.Replace("{Binding Title,", "{Binding DisplayTitle,")
             .Replace("{Binding Approved,", "{Binding Confirmed,");
         var oneWay = twoWay.Replace("Mode=TwoWay", "Mode=OneWay");
+        AssertColumnBindingIpc(CreateVsHostOpenDocumentPayload(original, 1), oneWay, twoWay, edit,
+            text => save("CANVAS_ONEWAY", text), text => save("CANVAS_TWOWAY", text),
+            text => save("CANVAS_RESTORED", text));
+    }
+
+    private static void AssertColumnBindingIpc(OpenDocumentPayload buffer, string oneWay, string twoWay,
+        Action<VsHostWindow, MainWindowViewModel, string> edit, Action<string> saveOneWay,
+        Action<string> saveTwoWay, Action<string>? saveRestored = null)
+    {
+        const string document = "edit-column-binding";
+        var original = buffer.Text;
         var vm = GridFirstVm();
         var window = new VsHostWindow(new TestDesignerHostServices()) { DataContext = vm, ShowActivated = false, ShowInTaskbar = false };
         var pipe = $"{DesignerHostProtocol.PipePrefix}.visualbinding.{Guid.NewGuid():N}";
@@ -57,7 +67,6 @@ internal static partial class Program
             await client.ConnectAsync(token);
             using var connection = new NamedPipeProtocolConnection(client);
             Barrier();
-            var buffer = CreateVsHostOpenDocumentPayload(original, 1);
             Request4F(connection, DesignerHostMessageTypes.OpenDocument, document, buffer, token, DesignerHostMessageTypes.DocumentOpened);
             var ownerId = await Dispatcher.UIThread.InvokeAsync(() =>
             {
@@ -72,18 +81,18 @@ internal static partial class Program
             var first = await Send(oneWay);
             await Dispatcher.UIThread.InvokeAsync(() => edit(window, vm, "TwoWay"));
             await Accept(first, twoWay);
-            save("CANVAS_ONEWAY", buffer.Text);
+            saveOneWay(buffer.Text);
             var second = await Send(twoWay);
             await Ack(first.Id, first.Text, buffer.Version + 1);
             await Accept(second, twoWay);
-            save("CANVAS_TWOWAY", buffer.Text);
+            saveTwoWay(buffer.Text);
 
             foreach (var (redo, expected) in new[] {
                 (false, oneWay), (false, original), (true, oneWay), (true, twoWay) })
             {
                 await Dispatcher.UIThread.InvokeAsync(() => GridEditorUndo(vm, redo));
                 await Accept(await Send(expected), expected);
-                if (expected == original) save("CANVAS_RESTORED", buffer.Text);
+                if (!redo && expected == original) saveRestored?.Invoke(buffer.Text);
             }
 
             // An ACK that contains a concurrent external edit has a valid

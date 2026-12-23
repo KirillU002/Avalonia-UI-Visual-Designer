@@ -44,6 +44,9 @@ public partial class MainWindowViewModel
     {
         if (ActiveDocumentId != documentId || IsBusy || !StyleFields.Any(f => ReferenceEquals(f,field)))
             throw new InvalidOperationException("Документ изменился. Откройте редактор повторно.");
+        if (field.DataGridOwner is { } owner && field.Property == "Binding" && field.Value != value)
+            _activeAxamlRoundTripDocument!.StyleCatalog.ColumnOrders
+                .Single(c => AxamlStyleValues.DataGridName(c.Key) == owner).Value.ValidateRowBinding(field, value);
         var document = CreateDocumentFileModel();
         document.StyleSourceValues = new(document.StyleSourceValues ?? new()) { [field.Id] = value };
         if (!CommitAxamlStructure(document,SelectedControl?.Id)) throw new InvalidOperationException(StatusText);

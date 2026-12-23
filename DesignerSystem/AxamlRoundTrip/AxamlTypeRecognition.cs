@@ -20,6 +20,8 @@ public sealed record AxamlTypeIdentity(string Name, string Namespace, string Ass
     public bool IsAbstract { get; init; }
     public bool HasPublicDefaultConstructor { get; init; }
     public IReadOnlyList<string> PropertyFields { get; init; } = Array.Empty<string>();
+    internal IReadOnlyList<AxamlRowProperty> RowProperties { get; init; } = Array.Empty<AxamlRowProperty>();
+    internal bool HasTopLevelBase { get; init; }
     public IEnumerable<string> Properties => FrameworkType is not {} type ? DeclaredProperties :
         typeof(Control).IsAssignableFrom(type) ? AvaloniaMetadataCatalog.Get(type).Properties.Select(p => p.Key + " · " + p.PropertyType.Name) :
         type.GetProperties(BindingFlags.Public | BindingFlags.Instance).Select(p => p.Name + " · " + p.PropertyType.Name);
@@ -38,7 +40,7 @@ public sealed record AxamlRecognitionCapabilities(AxamlTypeIdentity? Identity, b
 }
 
 // XML identity is separate from the smaller set of reviewed native projection and patch adapters.
-public sealed class AxamlTypeRecognition
+public sealed partial class AxamlTypeRecognition
 {
     internal const string FrameworkUri = "https://github.com/avaloniaui";
     private const string XamlUri = "http://schemas.microsoft.com/winfx/2006/xaml";

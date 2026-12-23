@@ -1,4 +1,5 @@
 using Avalonia.Controls;
+using FormDesigner.DesignerSystem.Metadata;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
@@ -40,6 +41,8 @@ internal sealed class AxamlColumnOrder
     internal const string Hole = "-";
     private readonly AxamlElementSyntax _container;
     private readonly string? _deleteGuard;
+    private readonly Lazy<AxamlDataGridRowSchema> _rowSchema;
+    internal AxamlDataGridRowSchema RowSchema => _rowSchema.Value;
     internal AxamlColumnOrigins Origins { get; }
     internal IReadOnlyList<AxamlElementSyntax> Elements { get; }
     internal bool NeedsBlock => _container.LocalName == "DataGrid";
@@ -47,6 +50,22 @@ internal sealed class AxamlColumnOrder
     internal bool CanAppend => AppendBlockReason == null;
     internal ColumnBindingScope BindingScope { get; }
     internal bool CanAddBinding => BindingScope != ColumnBindingScope.Blocked;
+
+    internal void ValidateRowBinding(StyleSourceValue field, string value)
+    {
+        // The text box can also edit existing bindings with options such as
+        // FallbackValue. The write guard must not depend on fx availability.
+        if (field.Property != "Binding" ||
+            !AxamlStyleValues.TryReadDataGridColumnValue(field.Property, value, out var parsed) ||
+            parsed is not BindingEditorValue binding) return;
+        var id = field.Id.Split('/')[2];
+        var index = Array.IndexOf(Origins.Ids, id);
+        if (!IsAdded(id) && index < 0) throw new InvalidOperationException("Состав колонок изменился.");
+        var type = IsAdded(id) ? TypeName(id) : Elements[index].LocalName;
+        if (type is not ("DataGridTextColumn" or "DataGridCheckBoxColumn")) return;
+        if (RowSchema.Error(binding.Path, binding.Mode, type == "DataGridCheckBoxColumn") is { } error)
+            throw new InvalidOperationException(error);
+    }
 
     internal static string NewId(bool checkBox) => (checkBox ? "C" : "T") + Guid.NewGuid().ToString("N");
     internal static bool IsAdded(string id) => id.Length == 33 && id[0] is 'C' or 'T' && Guid.TryParseExact(id.AsSpan(1), "N", out _);
@@ -58,6 +77,8 @@ internal sealed class AxamlColumnOrder
         string owner, AxamlColumnOrigins? origins, AxamlTypeRecognition? recognition)
     {
         _container = slot ?? grid;
+        _rowSchema = new(() => recognition?.DataGridRowSchema(grid) ??
+            AxamlDataGridRowSchema.Unknown("Метаданные проекта недоступны."));
         // XamlX rejects attributes on property elements (AXN0002), even xmlns="".
         // Keep the entire spelling untouched instead of silently moving namespaces.
         var opaqueSlot = slot is { Attributes.Count: > 0 };

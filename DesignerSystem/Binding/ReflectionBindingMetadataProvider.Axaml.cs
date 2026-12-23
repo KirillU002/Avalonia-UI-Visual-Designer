@@ -37,11 +37,15 @@ public sealed partial class ReflectionBindingMetadataProvider
             if ((type.Attributes & TypeAttributes.VisibilityMask) != TypeAttributes.Public || type.GetGenericParameters().Count != 0) continue;
             var ns = reader.GetString(type.Namespace);
             var props = new List<string>();
+            var rowProperties = new List<AxamlRowProperty>();
             var fields = new List<string>();
             foreach (var property in type.GetProperties())
             {
-                var getter = reader.GetPropertyDefinition(property).GetAccessors().Getter;
-                if (getter.IsNil || (reader.GetMethodDefinition(getter).Attributes & (MethodAttributes.MemberAccessMask | MethodAttributes.Static)) != MethodAttributes.Public) continue;
+                var definition = reader.GetPropertyDefinition(property);
+                var accessors = definition.GetAccessors();
+                var readable = PublicInstanceMethod(reader, accessors.Getter);
+                rowProperties.Add(ReadRowProperty(reader, name, definition, accessors, readable));
+                if (!readable) continue;
                 var info = ReadPortableMetadataProperty(reader,property);
                 if (info.IsPublicReadable) props.Add(info.Name + " · " + info.TypeName);
             }
@@ -62,9 +66,18 @@ public sealed partial class ReflectionBindingMetadataProvider
                 aliases.Where(a=>a.Clr==ns).Select(a=>a.Xml).ToArray(),null,props)
             {
                 BaseAssemblyName = BaseAssemblyName(reader, type.BaseType, name),
+                // Display names omit declaring types. A nested base is not
+                // interchangeable with a top-level class of the same name.
+                HasTopLevelBase = !type.BaseType.IsNil && type.BaseType.Kind switch
+                {
+                    HandleKind.TypeDefinition => reader.GetTypeDefinition((TypeDefinitionHandle)type.BaseType).GetDeclaringType().IsNil,
+                    HandleKind.TypeReference => reader.GetTypeReference((TypeReferenceHandle)type.BaseType).ResolutionScope.Kind == HandleKind.AssemblyReference,
+                    _ => false
+                },
                 IsAbstract = (type.Attributes & (TypeAttributes.Abstract | TypeAttributes.Interface)) != 0,
                 HasPublicDefaultConstructor = type.GetMethods().Any(m => IsPublicDefaultConstructor(reader, m)),
-                PropertyFields = fields
+                PropertyFields = fields,
+                RowProperties = rowProperties
             });
         }
         return (name, assembly.Version, target, result);
