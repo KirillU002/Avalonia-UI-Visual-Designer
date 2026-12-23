@@ -184,9 +184,8 @@ internal sealed class AxamlColumnOrder
         {
             if (NeedsBlock)
             {
-                var name = _container.Name + ".Columns";
                 var prefix = Origins.BlockPrefix ?? throw new InvalidOperationException("Исходный блок DataGrid.Columns изменился.");
-                append.Insert(0, prefix + "<" + name + ">").Append(prefix).Append("</").Append(name).Append('>');
+                WrapBlock(append, _container.Name, prefix);
             }
             if (_container.IsSelfClosing)
                 edits.Add(new(_container.ContentStart - 2, 2, $">{append}</{_container.Name}>"));
@@ -209,6 +208,51 @@ internal sealed class AxamlColumnOrder
                 edits.Add(new(start, Elements[^1].ElementSpan.End - start, ""));
             }
         }
+    }
+
+    private static void WrapBlock(StringBuilder body, string gridName, string prefix)
+    {
+        var name = gridName + ".Columns";
+        body.Insert(0, prefix + "<" + name + ">").Append(prefix).Append("</").Append(name).Append('>');
+    }
+
+    // Only a Toolbox owner that started as '/>' can own this entire compact
+    // subtree. Reject any other children, property elements or interleaved XML.
+    internal bool OwnsInsertedBody(AxamlElementSyntax grid)
+    {
+        if (Origins is not { WasSelfClosing: true, OriginalCount: 0, BlockPrefix: "" }) return false;
+        if (grid.IsSelfClosing) return NeedsBlock && _container == grid && Elements.Count == 0;
+        if (_container.Parent != grid || grid.Children.Count != 1 || _container.Name != grid.Name + ".Columns" ||
+            _container.Attributes.Count != 0 || _container.ElementSpan.Start != grid.ContentStart ||
+            _container.ElementSpan.End != grid.EndTagSpan.Start || !Origins.Ids.All(IsAdded)) return false;
+        var cursor = _container.ContentStart;
+        foreach (var column in Elements)
+        {
+            if (!column.IsSelfClosing || column.ElementSpan.Start != cursor) return false;
+            cursor = column.ElementSpan.End;
+        }
+        return cursor == _container.EndTagSpan.Start;
+    }
+
+    // A pending insertion or Redo may have been archived at a different
+    // revision than the requested snapshot. Keep the actual owner start tag.
+    internal AxamlTextEdit? RestoreInsertedBody(AxamlArchivedSource archive, string? encoded, Func<string, string> createColumn)
+    {
+        var grid = archive.Reference.Element;
+        if (!OwnsInsertedBody(grid)) throw new InvalidOperationException("Содержимое вставленного DataGrid изменилось.");
+        var ids = ReadOrder(encoded).Ids;
+        var body = new StringBuilder();
+        foreach (var id in ids) body.Append(createColumn(id));
+        if (ids.Length == 0) body.Append("/>");
+        else
+        {
+            WrapBlock(body, grid.Name, "");
+            body.Insert(0, '>').Append("</").Append(grid.Name).Append('>');
+        }
+        var start = grid.ContentStart - (grid.IsSelfClosing ? 2 : 1);
+        var length = grid.ElementSpan.End - start;
+        var text = body.ToString();
+        return archive.Text.AsSpan(start, length).SequenceEqual(text) ? null : new(start, length, text);
     }
 
     private AxamlTextEdit RemoveGeneratedBlock(string source, string prefix)

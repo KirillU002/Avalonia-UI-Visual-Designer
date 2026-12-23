@@ -125,7 +125,7 @@ public partial class MainWindowViewModel
             baseline.GeneratedNamespaces.TryAdd(declaration.Key, declaration.Value);
         // Pending fragments are also undo evidence before the first VS acknowledgement.
         foreach(var r in projection.SourceMap.Controls.Where(r=>!baseline.SourceMap.ByControlId.ContainsKey(r.ControlId)))
-            baseline.RemovedSources.TryAdd(r.ControlId,new(projection.OriginalText,r,projection.SourceMap.ByControlId));
+            baseline.RemovedSources.TryAdd(r.ControlId, projection.Archive(r));
         BeginGridEditorUndoBatch();
         var suspended=_isHistorySuspended;_isHistorySuspended=true;_isStructureTreeRefreshSuspended=true;
         try
@@ -358,7 +358,7 @@ public partial class MainWindowViewModel
         // Keep only evidence absent from the acknowledged map. Present entries are
         // always rendered from that map, so retaining older whole maps is redundant.
         foreach(var r in baseline.SourceMap.Controls.Where(r=>!updated.SourceMap.ByControlId.ContainsKey(r.ControlId)))
-            updated.RemovedSources[r.ControlId]=new(baseline.OriginalText,r,baseline.SourceMap.ByControlId);
+            updated.RemovedSources[r.ControlId] = baseline.Archive(r);
         foreach(var pair in baseline.RemovedSources)
             if(!updated.SourceMap.ByControlId.ContainsKey(pair.Key))updated.RemovedSources[pair.Key]=pair.Value;
         foreach(var pair in baseline.PendingTypes)

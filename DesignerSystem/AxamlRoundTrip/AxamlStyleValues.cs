@@ -211,11 +211,16 @@ public sealed partial class AxamlStyleValues
         { Notices.Add(node.Name+" "+selector+" — селектор или содержимое доступны только для чтения."); }
     }
 
-    public static List<AxamlTextEdit> Edits(AxamlRoundTripDocument source, DesignerDocumentFileModel document)
+    public static List<AxamlTextEdit> Edits(AxamlRoundTripDocument source, DesignerDocumentFileModel document) =>
+        Edits(source, document, null);
+
+    internal static List<AxamlTextEdit> Edits(AxamlRoundTripDocument source, DesignerDocumentFileModel document,
+        Dictionary<string, AxamlTextEdit>? restoredColumns)
     {
         var edits = new List<AxamlTextEdit>();
         var values = document.StyleSourceValues;
-        if (values is null && source.GeneratedColumnAttributes.Count == 0 && !source.HasColumnOrigins) return edits;
+        if (values is null && source.GeneratedColumnAttributes.Count == 0 && !source.HasColumnOrigins &&
+            (restoredColumns == null || !source.RemovedSources.Values.Any(a => a.InsertedColumns != null))) return edits;
         values ??= new();
         var catalog = source.StyleCatalog;
         foreach (var field in catalog.Fields)
@@ -260,6 +265,21 @@ public sealed partial class AxamlStyleValues
         catalog.AppendColumnInsertions(values, edits);
         var unknown = values.Keys.Except(catalog.Fields.Select(f => f.Id)).ToHashSet(StringComparer.Ordinal);
         catalog.ApplyColumnOrders(source, values, edits, unknown);
+        if (restoredColumns != null)
+        {
+            // These offsets refer to the archived fragment, never to the VS
+            // buffer. Only Plan for the same ControlId may consume them.
+            foreach (var control in document.Controls)
+            {
+                if (!source.RemovedSources.TryGetValue(control.Id, out var archive) ||
+                    archive.InsertedColumns is not { } columns || source.SourceMap.ByControlId.ContainsKey(control.Id)) continue;
+                var key = AxamlColumnOrder.HistoryKey(control.Id);
+                unknown.Remove(key);
+                var edit = columns.RestoreInsertedBody(archive, values.GetValueOrDefault(key),
+                    id => CreateColumn(columns, id, values, unknown));
+                if (edit != null) restoredColumns.Add(control.Id, edit);
+            }
+        }
         if (unknown.Any(id => !catalog.MissingColumnAttributes.ContainsKey(id) && !IsArchivedColumnField(id, source)) ||
             catalog.Fields.Select(f=>f.Id).Distinct().Count()!=catalog.Fields.Count)
             throw new InvalidOperationException("Неоднозначное соответствие исходному стилю или ресурсу.");
@@ -270,7 +290,8 @@ public sealed partial class AxamlStyleValues
     {
         if (!id.StartsWith("column/", StringComparison.Ordinal)) return false;
         var owner = id.Split('/').ElementAtOrDefault(1);
-        return source.RemovedSources.Values.Any(archived => archived.Reference.Element.LocalName == "DataGrid" &&
+        return source.RemovedSources.Values.Any(archived => archived.InsertedColumns == null &&
+            archived.Reference.Element.LocalName == "DataGrid" &&
             (PropertyExpressionProjection.XamlAttribute(archived.Reference.Element, "Name") ??
              archived.Reference.Element.GetAttributeValue("Name")) == owner);
     }

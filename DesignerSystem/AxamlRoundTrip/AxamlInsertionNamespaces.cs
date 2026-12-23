@@ -6,7 +6,42 @@ using System.Security;
 namespace FormDesigner.DesignerSystem.AxamlRoundTrip;
 
 internal sealed record AxamlInsertionUndo(IReadOnlyList<AxamlTextEdit> Edits, AxamlInsertionUndo? Previous,
-    IReadOnlyDictionary<string, int>? RestoredStarts = null);
+    IReadOnlyDictionary<string, int>? RestoredStarts = null)
+{
+    // Keep the inverse of an insertion valid after a scalar patch inside
+    // the inserted fragment. Its original replacement (including '/>' and
+    // indentation) stays byte-for-byte identical. Never stretch an inverse
+    // over edits outside its proven bounds.
+    internal AxamlInsertionUndo? Rebase(IReadOnlyList<AxamlTextEdit> changes)
+    {
+        var chain = new Stack<AxamlTextEdit[]>();
+        AxamlInsertionUndo? step = this;
+        while (changes.Count > 0)
+        {
+            if (step == null || step.RestoredStarts != null) return null;
+            var earlier = new List<AxamlTextEdit>();
+            foreach (var change in changes)
+            {
+                if (step.Edits.Any(s => s.Start < change.Start && change.Start < s.End && change.End <= s.End)) continue;
+                if (step.Edits.Any(s => s.Start < change.End && change.Start < s.End)) return null;
+                // Editing an earlier sibling shifts the newer insertion. Map
+                // the same change into the document before that insertion.
+                var shift = step.Edits.Where(s => s.End <= change.Start).Sum(s => s.NewText.Length - s.Length);
+                earlier.Add(change with { Start = change.Start + shift });
+            }
+            chain.Push(step.Edits.Select(span => span with
+            {
+                Start = span.Start + changes.Where(c => c.End <= span.Start).Sum(c => c.NewText.Length - c.Length),
+                Length = span.Length + changes.Where(c => c.Start > span.Start && c.Start < span.End && c.End <= span.End)
+                    .Sum(c => c.NewText.Length - c.Length)
+            }).ToArray());
+            changes = earlier;
+            step = step.Previous;
+        }
+        while (chain.TryPop(out var edits)) step = new(edits, step);
+        return step;
+    }
+}
 
 internal sealed class AxamlInsertionNamespaces(AxamlRoundTripDocument source)
 {

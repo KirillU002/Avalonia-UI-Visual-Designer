@@ -176,7 +176,12 @@ public sealed partial class AxamlPatchWriter
             {diagnostics.Add(new("AXAML_EXPRESSION_XML_BLOCKED",AxamlDiagnosticSeverity.Warning,error.Message));return AxamlPatchResult.Unsafe(source,diagnostics);}
         }
         diagnostics.Add(new AxamlRoundTripDiagnostic("AXAML_PATCH_CREATED", AxamlDiagnosticSeverity.Information, $"edits count={edits.Count}"));
-        return AxamlPatchResult.Success(patched, edits.OrderBy(edit => edit.Start).ToList(), diagnostics);
+        var result = AxamlPatchResult.Success(patched, edits.OrderBy(edit => edit.Start).ToList(), diagnostics);
+        if (result.HasChanges && roundTripDocument.InsertionUndo is { } history &&
+            result.Edits.All(edit => roundTripDocument.SourceMap.Controls.Any(r => r.IsInsertedDataGrid &&
+                r.Element.ElementSpan.Start < edit.Start && edit.End <= r.Element.ElementSpan.End)))
+            result.InsertionUndo = history.Rebase(result.Edits);
+        return result;
     }
 
     public static string ApplyEdits(string source, IEnumerable<AxamlTextEdit> edits)

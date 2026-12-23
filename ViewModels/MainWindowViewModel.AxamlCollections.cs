@@ -76,7 +76,7 @@ public partial class MainWindowViewModel
     internal AxamlColumnOrder? SourceDataGridColumnOrder(DesignControlModel grid)
     {
         if (!IsSourceDataGrid(grid) || _activeAxamlRoundTripDocument is not { } source ||
-            !source.SourceMap.TryGet(grid.Id, out var reference) || reference.IsInsertedDataGrid ||
+            !source.SourceMap.TryGet(grid.Id, out var reference) ||
             AxamlStyleValues.DataGridName(reference.Element) != grid.Name || !source.CapabilityReport.CanSafelyPatch)
             return null;
         return source.StyleCatalog.ColumnOrders.GetValueOrDefault(reference.Element);

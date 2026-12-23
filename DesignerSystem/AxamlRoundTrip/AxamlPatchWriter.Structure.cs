@@ -34,7 +34,8 @@ public sealed partial class AxamlPatchWriter
             var entries=source.RemovedSources.ToDictionary(p=>p.Key,p=>new SourceEntry(p.Value.Text,p.Value.Reference,p.Value.References),StringComparer.Ordinal);
             foreach(var r in source.SourceMap.Controls)entries[r.ControlId]=new(source.OriginalText,r,source.SourceMap.ByControlId);
             var children=models.Values.ToLookup(c=>c.ParentId??"");
-            var styleEdits = AxamlStyleValues.Edits(source, document)
+            var restoredColumns = new Dictionary<string, AxamlTextEdit>(StringComparer.Ordinal);
+            var styleEdits = AxamlStyleValues.Edits(source, document, restoredColumns)
                 .Select(e => new StructuralEdit(e.Start, e.Length, new(e.NewText, new()))).ToList();
             var sourceChildren=new Dictionary<IReadOnlyDictionary<string,AxamlSourceReference>,ILookup<string,AxamlSourceReference>>(ReferenceEqualityComparer.Instance);
             string[] Desired(string id)=>children[id].OrderBy(c=>c.StackOrder).Select(c=>c.Id).ToArray();
@@ -70,6 +71,8 @@ public sealed partial class AxamlPatchWriter
                     var scalar=new List<AxamlTextEdit>();AppendPropertyEdits(text,reference,runtime,scalar,moved);
                     edits.AddRange(scalar.Select(e=>new StructuralEdit(e.Start,e.Length,new(e.NewText,new()))));
                     if(moved)AppendPlacement(edits,element,file,Destination(file.ParentId??""));
+                    if (restoredColumns.Remove(parent, out var body))
+                        edits.Add(new(body.Start, body.Length, new(body.NewText, new())));
                     // Pending edits inside DataGrid move with the owner's fragment.
                     // Applying them at the old offsets would overlap the reorder.
                     if (element.LocalName == "DataGrid" && ReferenceEquals(references, source.SourceMap.ByControlId))
@@ -111,8 +114,18 @@ public sealed partial class AxamlPatchWriter
                         throw new InvalidOperationException(element.LocalName + " принимает только один Child или Content.");
                     if(!cap.CanAddChild&&!extraction)throw new InvalidOperationException(element.LocalName+" (parent="+parent+"): "+cap.Reason);
                     foreach(var old in original.Where(r=>!models.ContainsKey(r.ControlId)))
+                    {
+                        if (old.IsInsertedDataGrid && document.StyleSourceValues?.ContainsKey(AxamlColumnOrder.HistoryKey(old.ControlId)) != true &&
+                            source.StyleCatalog.ColumnOrders.TryGetValue(old.Element, out var columns) && columns.OwnsInsertedBody(old.Element))
+                        {
+                            // Undo can cross both column creation and owner insertion
+                            // before the next ACK. Removing the owner subsumes its body.
+                            styleEdits.RemoveAll(e => e.Start > old.Element.ElementSpan.Start && e.End <= old.Element.ElementSpan.End);
+                            continue;
+                        }
                         if(AxamlImportStructureReport.Descendants(old.Element).Any(e=>source.CapabilityReport.Elements.Any(c=>c.Element==e&&c.Mode==AxamlElementCapabilityMode.Opaque)))
                             throw new InvalidOperationException("Удаление содержит opaque subtree; требуется явное редактирование source.");
+                    }
                 }
                 for(var i=0;i<original.Length;i++)
                 {
@@ -198,6 +211,7 @@ public sealed partial class AxamlPatchWriter
             var root=source.SourceMap.CanvasElement??source.Syntax.Root;
             // The Window content root cannot be duplicated/reparented. Descend through its original slots.
             var edits=Plan("",null,root).Concat(styleEdits).ToList();
+            if (restoredColumns.Count != 0) throw new InvalidOperationException("Не найден исходный фрагмент для колонок DataGrid.");
             if (namespacePlan.Added.Count > 0)
                 edits.Add(new(source.Syntax.Root.OpeningTagSpan.Start + source.Syntax.Root.Name.Length + 1, 0,
                     new(namespacePlan.DeclarationText, new())));

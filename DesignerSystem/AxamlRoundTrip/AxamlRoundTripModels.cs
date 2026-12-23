@@ -26,7 +26,7 @@ public sealed record AxamlStructuralCapability(bool CanAddChild, bool CanRemove,
     bool CanReparent, bool CanEditContent, bool CanEditCollection, bool CanInsertSibling, bool CanModifyLayout, string Reason);
 
 internal sealed record AxamlArchivedSource(string Text, AxamlSourceReference Reference,
-    IReadOnlyDictionary<string, AxamlSourceReference> References);
+    IReadOnlyDictionary<string, AxamlSourceReference> References, AxamlColumnOrder? InsertedColumns);
 
 public sealed class AxamlElementCapability
 {
@@ -181,6 +181,10 @@ public sealed class AxamlRoundTripDocument
     internal AxamlInsertionUndo? InsertionUndo { get; set; }
     internal Dictionary<string, AxamlLayoutProjection.GridMeasurement> MeasuredGridTracks { get; } = new(StringComparer.Ordinal);
 
+    internal AxamlArchivedSource Archive(AxamlSourceReference reference) =>
+        new(OriginalText, reference, SourceMap.ByControlId,
+            reference.IsInsertedDataGrid ? StyleCatalog.ColumnOrders.GetValueOrDefault(reference.Element) : null);
+
     internal void RebaseColumnAttributes(AxamlRoundTripDocument baseline, DesignerDocumentFileModel model)
     {
         // History keys refer to the original owner and ordinal. Use the order of
@@ -188,15 +192,21 @@ public sealed class AxamlRoundTripDocument
         foreach (var current in SourceMap.Controls)
         {
             if (current.Element.LocalName != "DataGrid") continue;
-            // Undo of an insertion can still remove the whole owner. That path
-            // cannot archive and restore an opaque Columns subtree across ACKs.
-            if (!baseline.SourceMap.TryGet(current.ControlId, out var previous))
+            AxamlColumnOrder? columns;
+            if (baseline.SourceMap.TryGet(current.ControlId, out var previous))
             {
-                current.IsInsertedDataGrid = baseline.RemovedSources.GetValueOrDefault(current.ControlId)?.Reference.IsInsertedDataGrid ?? true;
-                continue;
+                current.IsInsertedDataGrid = previous.IsInsertedDataGrid;
+                columns = baseline.StyleCatalog.ColumnOrders.GetValueOrDefault(previous.Element);
             }
-            current.IsInsertedDataGrid = previous.IsInsertedDataGrid;
-            if (!baseline.StyleCatalog.ColumnOrders.TryGetValue(previous.Element, out var columns)) continue;
+            else
+            {
+                // Before the first ACK and after owner Undo the only source
+                // for this exact control ID is the archived Toolbox fragment.
+                columns = baseline.RemovedSources.GetValueOrDefault(current.ControlId)?.InsertedColumns;
+                current.IsInsertedDataGrid = columns != null || current.Element.IsSelfClosing &&
+                    baseline.PendingTypes.GetValueOrDefault(current.ControlId) == "DataGrid";
+            }
+            if (columns == null) continue;
             var original = columns.Origins.Owner;
             var order = model.StyleSourceValues?.GetValueOrDefault(AxamlColumnOrder.HistoryKey(current.ControlId));
             if (order is null && original == AxamlStyleValues.DataGridName(current.Element)) continue;

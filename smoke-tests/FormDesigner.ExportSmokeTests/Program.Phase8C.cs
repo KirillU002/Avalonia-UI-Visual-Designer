@@ -400,9 +400,9 @@ internal static partial class Program
             var grid = vm.InsertAxamlControl("DataGrid", null, 0, 0) ?? throw new Exception(vm.StatusText);
             var inserted = Text4C(vm);
             vm.SelectSingleControl(grid);
-            CheckPendingOwner();
+            CancelPendingDraft();
             vm.MarkAxamlRoundTripSaved(path, inserted);
-            CheckPendingOwner();
+            CancelPendingDraft();
             GridEditorUndo(vm);
             RequireCapability(Text4C(vm) == original, "The guarded draft affected owner Undo.");
             GridEditorUndo(vm, redo: true);
@@ -420,16 +420,250 @@ internal static partial class Program
             GridEditorUndo(vm, redo: true);
             RequireCapability(Text4C(vm) == sent, "Redo lost created DataGrid.Columns.");
 
-            void CheckPendingOwner()
+            void CancelPendingDraft()
             {
                 var dialog = OpenColumns(f);
-                RequireCapability(dialog.GetVisualDescendants().OfType<Button>().Single(b => Equals(b.Content, "+ Текст")).IsEnabled == false &&
-                    dialog.GetVisualDescendants().OfType<TextBlock>().Any(t => t.Text?.Contains("откройте его заново") == true),
-                    "The owner can still be removed by Undo. Appending must explicitly require a fresh import.");
+                var before = vm.ActiveSession.CurrentSnapshot;
+                AddDraft(dialog, "AddText", grid.Name);
                 ClickAction(dialog, "Отмена");
-                RequireCapability(Text4C(vm) == inserted, "A pending owner was modified.");
+                RequireCapability(Text4C(vm) == inserted && vm.ActiveSession.CurrentSnapshot == before,
+                    "Cancelling changed the inserted owner or its history.");
             }
         });
+        var gridProject = new Lazy<AxamlTypeRecognition>(() => ProjectAssemblyDiscovery.Discover(new ProjectAssemblyContext(
+            Path.Combine(FindRepositoryRoot(), "FormDesigner.csproj"), typeof(MainWindow).Assembly.Location,
+            "", "FormDesigner", "net8.0", "obj/project.assets.json")));
+        const string emptyCanvas = "<Window xmlns='https://github.com/avaloniaui'><Canvas Name='Host'><!--keep--></Canvas></Window>";
+        void OpenGridProject(PointerFixture f, string text, string file = path)
+        {
+            var imported = new AxamlImportService().Import(text, file, recognition: gridProject.Value);
+            imported.RoundTripDocument.SetTextEncoding(new UTF8Encoding(true));
+            f.Vm.LoadAxamlImportedDocument(imported, file);
+        }
+
+        static FormDesigner.Models.DesignControlModel DropGrid(MainWindowViewModel vm, string? parent = null)
+        {
+            var grid = vm.TryCreateControlFromToolboxDrop("DataGrid", 8, 12, parent, false, vm.ActiveDocumentId)
+                ?? throw new Exception(vm.StatusText);
+            RequireCapability(vm.SelectedControl?.Id == grid.Id, "The dropped DataGrid is not selected.");
+            return grid;
+        }
+
+        static string AddBoundColumns(DataGridColumnEditorWindow editor, string owner)
+        {
+            var text = AddDraft(editor, "AddText", owner);
+            Field(editor, text, "Header", owner).Text = "Title";
+            Field(editor, text, "Binding", owner).Text = "{Binding Title}";
+            var flag = AddDraft(editor, "AddCheckBox", owner);
+            Field(editor, flag, "Header", owner).Text = "Approved";
+            Field(editor, flag, "Binding", owner).Text = "{Binding Approved}";
+            ClickAction(editor, "Применить");
+            if (editor.IsVisible) throw new InvalidOperationException(string.Join(" ", editor.GetVisualDescendants().OfType<TextBlock>().Select(t => t.Text)));
+            return flag;
+        }
+
+        foreach (var ack in new[] { "Pending", "OwnerAck", "DelayedOwnerAck" })
+        Check("ToolboxColumns_" + ack, f =>
+        {
+            OpenGridProject(f, emptyCanvas);
+            var vm = f.Vm;
+            var grid = DropGrid(vm);
+            var empty = Text4C(vm);
+            var ownerSnapshot = vm.ActiveSession.CurrentSnapshot;
+            if (ack == "OwnerAck") vm.MarkAxamlRoundTripSaved(path, empty);
+            var flag = AddBoundColumns(OpenColumns(f), grid.Name);
+            var full = Text4C(vm);
+            RequireCapability(full.Contains("Binding=\"{Binding Title}\"") && full.Contains("Binding=\"{Binding Approved}\"") &&
+                full.Contains("<!--keep-->") && full.Contains("AutoGenerateColumns=\"False\"") && vm.SelectedControl?.Id == grid.Id,
+                "The pending owner lost selection, bindings, attributes or source.");
+            if (ack == "DelayedOwnerAck")
+            {
+                vm.MarkAxamlRoundTripSaved(path, empty, ownerSnapshot);
+                RequireCapability(vm.HasUnsavedChanges && Text4C(vm) == full, "A delayed owner ACK discarded the pending columns.");
+            }
+            var buffer = ack == "Pending" ? emptyCanvas : empty;
+            RequireCapability(vm.CreateActiveAxamlPatch(buffer.Replace("keep", "EDIT")) is
+                { CanApply: false, ExternalChangeDetected: true, Edits.Count: 0 }, "A conflicting buffer was modified.");
+            vm.MarkAxamlRoundTripSaved(path, full);
+            RequireCapability(!vm.HasUnsavedChanges && !vm.CreateActiveAxamlPatch().HasChanges, "Phantom edits after ACK.");
+            GridEditorUndo(vm);
+            RequireCapability(Text4C(vm) == empty, "Column Undo changed the owner.");
+            GridEditorUndo(vm);
+            RequireCapability(Text4C(vm) == emptyCanvas, "Undo before the previous ACK failed to restore the complete original.");
+            vm.MarkAxamlRoundTripSaved(path, emptyCanvas);
+            GridEditorUndo(vm, redo: true);
+            RequireCapability(Text4C(vm) == empty, "Redo resurrected columns too early.");
+            GridEditorUndo(vm, redo: true);
+            RequireCapability(Text4C(vm) == full, "Redo with pending owner changed AXAML.");
+            vm.MarkAxamlRoundTripSaved(path, full);
+            vm.SelectSingleControl(vm.Controls.Single(c => c.Id == grid.Id));
+            var editor = OpenColumns(f);
+            Field(editor, flag, "Header", grid.Name).Text = "Revised";
+            ClickAction(editor, "Применить");
+            RequireCapability(Text4C(vm) == full.Replace("Approved\"", "Revised\""), "Column identity changed after owner Redo.");
+        });
+        Check("ToolboxColumnsGridSaveAndRuntime", f =>
+        {
+            var original = """
+                <Window xmlns="https://github.com/avaloniaui" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                        x:Class="Phase8C5.MainWindow" Width="560" Height="300">
+                  <!-- KEEP -->
+                  <Grid x:Name="Host" />
+                </Window>
+                """.ReplaceLineEndings("\r\n");
+            var folder = Path.Combine(FindRepositoryRoot(), "artifacts", "universal-phase8c5", Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(folder);
+            var file = Path.Combine(folder, "MainWindow.axaml");
+            File.WriteAllText(file, original, new UTF8Encoding(true));
+            var bytes = File.ReadAllBytes(file);
+            OpenGridProject(f, original, file);
+            var vm = f.Vm;
+            var grid = DropGrid(vm, vm.Controls.Single(c => c.Name == "Host").Id);
+            var empty = Text4C(vm);
+            RequireCapability(Save(f.Window, file), vm.StatusText);
+            AddBoundColumns(OpenColumns(f), grid.Name);
+            var full = Text4C(vm);
+            RequireCapability(Save(f.Window, file) && File.ReadAllText(file) == full, vm.StatusText);
+            var saved = File.ReadAllBytes(file);
+            GridEditorUndo(vm);
+            RequireCapability(Save(f.Window, file) && File.ReadAllText(file) == empty, "First Undo did not restore the empty grid.");
+            GridEditorUndo(vm);
+            RequireCapability(Save(f.Window, file) && File.ReadAllBytes(file).SequenceEqual(bytes), "Owner Undo lost BOM, CRLF or parent />.");
+            GridEditorUndo(vm, redo: true);
+            RequireCapability(Save(f.Window, file) && File.ReadAllText(file) == empty, "Grid Redo with Save failed.");
+            GridEditorUndo(vm, redo: true);
+            RequireCapability(Save(f.Window, file) && File.ReadAllBytes(file).SequenceEqual(saved), "Redo changed saved bytes.");
+            OpenGridProject(f, File.ReadAllText(file), file);
+            var reopened = vm.Controls.Single(c => c.Name == grid.Name);
+            var live = (DataGrid)AxamlPhase4Projection.Create(vm.ActiveAxamlSourceDocument!.SourceMap.ByControlId[reopened.Id],
+                reopened, isDesignMode: true)!;
+            RequireCapability(live.Columns.Count == 2 && live.Columns[0] is DataGridTextColumn && live.Columns[1] is DataGridCheckBoxColumn &&
+                !vm.HasUnsavedChanges, "Reopen did not recover native columns.");
+            Console.WriteLine("PHASE8C5_FIXTURE " + Path.GetFileName(folder));
+        });
+
+        Check("ToolboxColumnsLateCombinedAck", f =>
+        {
+            var vm = f.Vm;
+            OpenGridProject(f, emptyCanvas);
+            var grid = DropGrid(vm);
+            var empty = Text4C(vm);
+            var flag = AddBoundColumns(OpenColumns(f), grid.Name);
+            var full = Text4C(vm);
+            var sent = vm.ActiveSession.CurrentSnapshot;
+            GridEditorUndo(vm);
+            GridEditorUndo(vm);
+            RequireCapability(Text4C(vm) == emptyCanvas, "Undo before a combined ACK left an insertion.");
+            vm.MarkAxamlRoundTripSaved(path, full, sent);
+            RequireCapability(vm.HasUnsavedChanges && Text4C(vm) == emptyCanvas, "Late combined ACK resurrected the grid.");
+            var removed = vm.ActiveSession.CurrentSnapshot;
+            GridEditorUndo(vm, redo: true);
+            RequireCapability(Text4C(vm) == empty, "Partial Redo before removal ACK restored extra columns.");
+            GridEditorUndo(vm, redo: true);
+            vm.MarkAxamlRoundTripSaved(path, emptyCanvas, removed);
+            RequireCapability(vm.HasUnsavedChanges && Text4C(vm) == full, "Removal ACK lost pending Redo.");
+            vm.SelectSingleControl(vm.Controls.Single(c => c.Id == grid.Id));
+            var dialog = OpenColumns(f);
+            RequireCapability(Field(dialog, flag, "Binding", grid.Name).Text == "{Binding Approved}", "Rebased column lost identity.");
+            ClickAction(dialog, "Отмена");
+        });
+
+        Check("ToolboxColumnsStaleOwnerWithSameName", f =>
+        {
+            var vm = f.Vm;
+            OpenGridProject(f, emptyCanvas);
+            var first = DropGrid(vm);
+            var inFlight = Text4C(vm);
+            var sentSnapshot = vm.ActiveSession.CurrentSnapshot;
+            var stale = OpenColumns(f);
+            AddDraft(stale, "AddText", first.Name);
+            GridEditorUndo(vm);
+            var second = DropGrid(vm);
+            RequireCapability(first.Name == second.Name && first.Id != second.Id, "The fixture must reuse only the source name.");
+            var original = Text4C(vm);
+            ClickAction(stale, "Применить");
+            RequireCapability(stale.IsVisible && Text4C(vm) == original, "A stale dialog modified a different owner.");
+            ClickAction(stale, "Отмена");
+            AddBoundColumns(OpenColumns(f), second.Name);
+            var full = Text4C(vm);
+            vm.MarkAxamlRoundTripSaved(path, inFlight, sentSnapshot);
+            RequireCapability(vm.HasUnsavedChanges && vm.SelectedControl?.Id == second.Id && Text4C(vm) == full,
+                "The old owner's delayed ACK was associated with its replacement by name.");
+            vm.MarkAxamlRoundTripSaved(path, full);
+            RequireCapability(vm.SelectedControl?.Id == second.Id && full.Contains("{Binding Approved}") &&
+                !vm.CreateActiveAxamlPatch().HasChanges, "The new owner inherited stale state.");
+        });
+
+        Check("ToolboxColumnsAliasedOwnerAndMetadata", f =>
+        {
+            const string original = "<Window xmlns='https://github.com/avaloniaui' xmlns:x='urn:occupied' " +
+                "xmlns:q='http://schemas.microsoft.com/winfx/2006/xaml'><Canvas Name='Host'><!-- KEEP --></Canvas></Window>";
+            var vm = f.Vm;
+            OpenGridProject(f, original);
+            var grid = DropGrid(vm);
+            var minimum = AxamlControlMetadata.Find("DataGrid")!.LiteralProperties.Single(p => p.Key == "MinWidth");
+            RequireCapability(minimum.Write(grid, "120"), "Width edit failed.");
+            var before = Text4C(vm);
+            AddBoundColumns(OpenColumns(f), grid.Name);
+            var full = Text4C(vm);
+            RequireCapability(full.Contains("q:Name=") && full.Contains("q:CompileBindings=\"False\"") &&
+                full.Contains("MinWidth=\"120\"") && full.Contains("xmlns:x='urn:occupied'"), "Lost a local owner edit or namespace alias.");
+            vm.MarkAxamlRoundTripSaved(path, full);
+            GridEditorUndo(vm);
+            RequireCapability(Text4C(vm) == before, "Column Undo lost the owner's other attributes.");
+        });
+
+        Check("ToolboxColumnsEarlierOwner", f =>
+        {
+            const string original = "<Window xmlns='https://github.com/avaloniaui'><Grid Name='Host' /></Window>";
+            OpenGridProject(f, original);
+            var vm = f.Vm;
+            var parent = vm.Controls.Single(c => c.Name == "Host").Id;
+            var first = DropGrid(vm, parent);
+            var one = Text4C(vm);
+            vm.MarkAxamlRoundTripSaved(path, one);
+            var second = DropGrid(vm, parent);
+            var two = Text4C(vm);
+            vm.MarkAxamlRoundTripSaved(path, two);
+            vm.SelectSingleControl(first);
+            AddBoundColumns(OpenColumns(f), first.Name);
+            var full = Text4C(vm);
+            var grids = XElement.Parse(full).Descendants().Where(g => g.Name.LocalName == "DataGrid").ToArray();
+            RequireCapability(first.Id != second.Id && grids.Length == 2 && grids[0].HasElements && !grids[1].HasElements,
+                "The column batch was applied to the wrong DataGrid.");
+            vm.MarkAxamlRoundTripSaved(path, full);
+            foreach (var expected in new[] { two, one, original })
+            {
+                GridEditorUndo(vm);
+                RequireCapability(Text4C(vm) == expected, "Undo of sibling DataGrids lost original whitespace or parent />.");
+                vm.MarkAxamlRoundTripSaved(path, expected);
+            }
+            foreach (var expected in new[] { one, two, full })
+            {
+                GridEditorUndo(vm, redo: true);
+                RequireCapability(Text4C(vm) == expected, "Sibling DataGrid Redo changed its source.");
+                vm.MarkAxamlRoundTripSaved(path, expected);
+            }
+        });
+        Check("ToolboxColumnsPreserveImportedNeighbour", f =>
+        {
+            const string original = "<Window xmlns='https://github.com/avaloniaui' xmlns:app='urn:app'><Canvas>" +
+                "<DataGrid Name='DataGrid1'><DataGrid.Columns><!--KEEP--><DataGridTemplateColumn app:Flag='opaque'/>" +
+                "</DataGrid.Columns></DataGrid></Canvas></Window>";
+            OpenGridProject(f, original);
+            var vm = f.Vm;
+            var importedId = vm.Controls.Single(c => c.Name == "DataGrid1").Id;
+            var grid = DropGrid(vm);
+            AddBoundColumns(OpenColumns(f), grid.Name);
+            var full = Text4C(vm);
+            vm.MarkAxamlRoundTripSaved(path, full);
+            RequireCapability(!vm.RemoveAxamlControls(new[] { importedId }) && Text4C(vm) == full,
+                "Undo permission leaked to an imported template subtree.");
+            GridEditorUndo(vm);
+            GridEditorUndo(vm);
+            RequireCapability(Text4C(vm) == original, "The imported neighbour or its XML changed.");
+        });
+
         Check("CreateColumnsUndoDuringAck", f =>
         {
             Load(f, missingColumns);
@@ -1193,7 +1427,19 @@ internal static partial class Program
         }
         catch (Exception ex) { Console.WriteLine("FAIL Phase8C_VsHostCreateColumnsIpc: " + ex); failed++; }
 
-        Console.WriteLine($"Phase 8C.4 checks: {passed}/{passed + failed}");
+        try
+        {
+            AssertInsertedGridColumnsIpc((window, vm) =>
+            {
+                var name = vm.SelectedControl!.Name;
+                AddBoundColumns(OpenVsColumns(window, vm, name), name);
+            });
+            Console.WriteLine("PASS Phase8C_VsHostToolboxColumnsIpc");
+            passed++;
+        }
+        catch (Exception ex) { Console.WriteLine("FAIL Phase8C_VsHostToolboxColumnsIpc: " + ex); failed++; }
+
+        Console.WriteLine($"Phase 8C.5 checks: {passed}/{passed + failed}");
         return failed == 0 ? 0 : 1;
 
         static string MoveDocument(string a, string b, string c) => $"""
@@ -1316,28 +1562,28 @@ internal static partial class Program
             return editor;
         }
 
-        static string AddDraft(DataGridColumnEditorWindow editor, string action)
+        static string AddDraft(DataGridColumnEditorWindow editor, string action, string owner = "Customers")
         {
-            static IEnumerable<string> Keys(DataGridColumnEditorWindow window) =>
+            IEnumerable<string> Keys(DataGridColumnEditorWindow window) =>
                 window.GetVisualDescendants().OfType<TextBox>().Select(AutomationProperties.GetAutomationId)
-                    .OfType<string>().Where(k => k.StartsWith("column/Customers/") && k.EndsWith("/Header"))
+                    .OfType<string>().Where(k => k.StartsWith($"column/{owner}/") && k.EndsWith("/Header"))
                     .Select(k => k.Split('/')[2]);
             var before = Keys(editor).ToArray();
-            Click(AddButton(editor, action));
+            Click(AddButton(editor, action, owner));
             return Keys(editor).Except(before).Single();
         }
 
-        static TextBox Field(DataGridColumnEditorWindow editor, object index, string property) =>
+        static TextBox Field(DataGridColumnEditorWindow editor, object index, string property, string owner = "Customers") =>
             editor.GetVisualDescendants().OfType<TextBox>().Single(b =>
-                AutomationProperties.GetAutomationId(b) == $"column/Customers/{index}/{property}");
+                AutomationProperties.GetAutomationId(b) == $"column/{owner}/{index}/{property}");
 
         static Button MoveButton(DataGridColumnEditorWindow editor, object index, bool up) =>
             editor.GetVisualDescendants().OfType<Button>().Single(b =>
                 AutomationProperties.GetAutomationId(b) == $"column/Customers/{index}/" + (up ? "MoveUp" : "MoveDown"));
 
-        static Button AddButton(DataGridColumnEditorWindow editor, string action) =>
+        static Button AddButton(DataGridColumnEditorWindow editor, string action, string owner = "Customers") =>
             editor.GetVisualDescendants().OfType<Button>().Single(b =>
-                AutomationProperties.GetAutomationId(b) == "column/Customers/" + action);
+                AutomationProperties.GetAutomationId(b) == $"column/{owner}/{action}");
 
         static void ClickAction(DataGridColumnEditorWindow editor, string caption) =>
             Click(editor.GetVisualDescendants().OfType<Button>().Single(b => Equals(b.Content, caption)));

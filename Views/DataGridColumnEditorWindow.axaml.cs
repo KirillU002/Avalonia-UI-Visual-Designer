@@ -110,9 +110,7 @@ public partial class DataGridColumnEditorWindow : Window
         var error = new TextBlock { TextWrapping = Avalonia.Media.TextWrapping.Wrap };
         var help = new TextBlock
         {
-            Text = owner.ActiveAxamlSourceDocument?.SourceMap.ByControlId.GetValueOrDefault(dataGrid.Id)?.IsInsertedDataGrid == true
-                ? "Сохраните AXAML и откройте его заново, чтобы добавить колонки во вновь вставленный DataGrid."
-                : columns == null ? "Для добавления нужен именованный DataGrid без конфликтующих объявлений Columns."
+            Text = columns == null ? "Для добавления нужен именованный DataGrid без конфликтующих объявлений Columns."
                 : columns.AppendBlockReason ?? (columns.NeedsBlock
                     ? "При применении первой колонки будет создан блок DataGrid.Columns."
                     : "Шаблоны и неизвестные колонки остаются на месте. Пустые поля «Не задано» не добавляются в AXAML.")
