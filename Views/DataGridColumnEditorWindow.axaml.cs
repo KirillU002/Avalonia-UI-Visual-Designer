@@ -35,10 +35,56 @@ public partial class DataGridColumnEditorWindow : Window
     {
         _editor = new DataGridColumnEditorViewModel(owner, dataGrid, bindingSource);
         DataContext = _editor;
+        if (_editor.CanEditInitialSort) BindSortPickers(_editor);
         Title = dataGrid.Type == "Demo.TreeList"
             ? "Редактор колонок TreeList"
             : "Редактор колонок DataGrid";
         Closed += (_, _) => _editor.Dispose();
+    }
+
+    private void BindSortPickers(DataGridColumnEditorViewModel editor)
+    {
+        var first = this.FindControl<ComboBox>("InitialSortPicker")!;
+        var level = this.FindControl<ComboBox>("SortLevelPicker")!;
+        var key = this.FindControl<ComboBox>("SortKeyPicker")!;
+        // A new ItemsSource can clear SelectedIndex even when the draft index
+        // is unchanged. Install all lists and reapply selection as one update.
+        bool updating = false;
+        void Refresh()
+        {
+            updating = true;
+            try
+            {
+                first.ItemsSource = editor.InitialSortChoices;
+                level.ItemsSource = editor.SortLevelLabels;
+                key.ItemsSource = editor.SortLevelChoices;
+                first.SelectedItem = editor.SelectedInitialSort;
+                level.SelectedIndex = editor.SelectedSortLevelIndex;
+                key.SelectedItem = editor.SelectedSortKey;
+            }
+            finally { updating = false; }
+        }
+        first.SelectionChanged += (_, _) =>
+        {
+            if (!updating && first.SelectedItem is DataGridColumnEditorViewModel.SortChoice choice)
+                editor.SelectedInitialSort = choice;
+        };
+        level.SelectionChanged += (_, _) =>
+        {
+            if (!updating) editor.SelectedSortLevelIndex = level.SelectedIndex;
+        };
+        key.SelectionChanged += (_, _) =>
+        {
+            if (!updating && key.SelectedItem is DataGridColumnEditorViewModel.SortChoice choice)
+                editor.SelectedSortKey = choice;
+        };
+        void Changed(object? sender, PropertyChangedEventArgs args)
+        {
+            if (args.PropertyName == nameof(editor.SortKeys)) Refresh();
+        }
+        editor.PropertyChanged += Changed;
+        Closed += (_, _) => editor.PropertyChanged -= Changed;
+        Refresh();
     }
 
     internal DataGridColumnEditorWindow(MainWindowViewModel owner, DesignControlModel dataGrid, IReadOnlyList<StyleSourceValue> fields)
@@ -426,6 +472,12 @@ public partial class DataGridColumnEditorWindow : Window
         catch (InvalidOperationException error) { EditorError.Text = error.Message; }
     }
 
+    private void AddSortLevel_Click(object? sender, RoutedEventArgs e) => _editor?.AddSortLevel();
+    private void SortLevelUp_Click(object? sender, RoutedEventArgs e) => _editor?.MoveSortLevel(-1);
+    private void SortLevelDown_Click(object? sender, RoutedEventArgs e) => _editor?.MoveSortLevel(1);
+    private void RemoveSortLevel_Click(object? sender, RoutedEventArgs e) => _editor?.RemoveSortLevel();
+    private void ClearSort_Click(object? sender, RoutedEventArgs e) => _editor?.ClearInitialSort();
+
     private void EditCellTemplateButton_Click(object? sender, RoutedEventArgs e)
     {
         if (Owner is not MainWindow designer || _editor is not { SelectedItem.Field: { } column } editor) return;
@@ -564,35 +616,180 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
         public override string ToString() => Label;
     }
 
+    private readonly List<DataGridSortKey> _sortKeys = new();
+    private readonly Dictionary<DataGridSortKey, SortChoice> _availableKeys = new();
+    private DataGridSortKey? _nextKey;
+    private int _sortLevelIndex;
+    private bool _refreshingSort;
+    private SortChoice? _selectedInitialSort;
+    private SortChoice? _selectedSortKey;
+
     public bool CanEditInitialSort => SupportsNativeColumnEditor && !_owner.IsAxamlRoundTripDocument;
+    public IReadOnlyList<DataGridSortKey> SortKeys => _sortKeys.AsReadOnly();
     public IReadOnlyList<SortChoice> InitialSortChoices { get; private set; } = Array.Empty<SortChoice>();
-    [ObservableProperty] private SortChoice? selectedInitialSort;
+    public IReadOnlyList<SortChoice> SortLevelChoices { get; private set; } = Array.Empty<SortChoice>();
+    public IReadOnlyList<string> SortLevelLabels { get; private set; } = Array.Empty<string>();
+    public bool HasSortLevels => _sortKeys.Count != 0;
+    public bool HasAdditionalSortLevels => _sortKeys.Count > 1;
+    public bool CanAddSortLevel => _nextKey != null;
+    public bool CanMoveSortLevelUp => _sortLevelIndex > 0;
+    public bool CanMoveSortLevelDown => _sortLevelIndex >= 0 && _sortLevelIndex + 1 < _sortKeys.Count;
+
+    public int SelectedSortLevelIndex
+    {
+        get => _sortLevelIndex;
+        set
+        {
+            if (_refreshingSort || value < 0 || value >= _sortKeys.Count || value == _sortLevelIndex) return;
+            _sortLevelIndex = value;
+            RefreshSortPickers();
+        }
+    }
+
+    // Both pickers edit the same draft. The original picker always addresses
+    // the first key, including its explicit option to turn sorting off.
+    public SortChoice? SelectedInitialSort
+    {
+        get => _selectedInitialSort;
+        set
+        {
+            if (_refreshingSort || _selectedInitialSort == value) return;
+            _selectedInitialSort = value;
+            if (value == null || !InitialSortChoices.Contains(value)) { OnPropertyChanged(); return; }
+            if (value.Sort == null) ClearInitialSort();
+            else SetSortKey(0, value.Sort);
+        }
+    }
+
+    public SortChoice? SelectedSortKey
+    {
+        get => _selectedSortKey;
+        set
+        {
+            if (_refreshingSort || _selectedSortKey == value) return;
+            _selectedSortKey = value;
+            if (value?.Sort == null || !SortLevelChoices.Contains(value)) { OnPropertyChanged(); return; }
+            SetSortKey(_sortLevelIndex, value.Sort);
+        }
+    }
+
+    private void SetSortKey(int index, DataGridInitialSort sort)
+    {
+        var key = new DataGridSortKey(sort.Path, sort.Direction);
+        if (index == _sortKeys.Count) _sortKeys.Add(key);
+        else _sortKeys[index] = key;
+        _sortLevelIndex = index;
+        RefreshSortPickers();
+    }
+
+    public void AddSortLevel()
+    {
+        if (_nextKey == null) return;
+        _sortLevelIndex = _sortKeys.Count;
+        _sortKeys.Add(_nextKey);
+        RefreshSortPickers();
+    }
+
+    public void MoveSortLevel(int delta)
+    {
+        if (delta != -1 && delta != 1) return;
+        var index = _sortLevelIndex;
+        var next = index + delta;
+        if (index < 0 || next < 0 || next >= _sortKeys.Count) return;
+        (_sortKeys[index], _sortKeys[next]) = (_sortKeys[next], _sortKeys[index]);
+        _sortLevelIndex = next;
+        RefreshSortPickers();
+    }
+
+    public void RemoveSortLevel()
+    {
+        if (!HasSortLevels) return;
+        _sortKeys.RemoveAt(_sortLevelIndex);
+        RefreshSortPickers();
+    }
+
+    public void ClearInitialSort()
+    {
+        _sortKeys.Clear();
+        RefreshSortPickers();
+    }
 
     private void RefreshInitialSortChoices()
     {
         if (!CanEditInitialSort) return;
-        var current = SelectedInitialSort?.Sort;
-        var choices = new List<SortChoice> { new(null, "Без начальной сортировки") };
+        _availableKeys.Clear();
         var schema = IsLocalLayout ? _targetBindingSource!.Fields : _bindingSource.Fields;
         var fields = RestoreSourceColumns ? schema : _bindingSource.Fields;
         var byPath = schema.ToLookup(f => f.Path, StringComparer.Ordinal);
-        foreach (var column in fields.Where(c => c.IsVisible && !string.IsNullOrWhiteSpace(c.Path)))
+        foreach (var group in fields.GroupBy(c => c.Path, StringComparer.Ordinal))
         {
+            if (string.IsNullOrWhiteSpace(group.Key) || group.Count() != 1) continue;
+            var column = group.Single();
             var matches = byPath[column.Path];
-            if (matches.Count() != 1 || !DataGridInitialSort.CanSort(matches.Single())) continue;
+            if (!column.IsVisible || matches.Count() != 1 || !DataGridInitialSort.CanSort(matches.Single())) continue;
             var caption = column.Header == column.Path ? column.Path : $"{column.Path} · {column.Header}";
-            choices.Add(new(new(column.Path, BindingFieldModel.SortDirectionAscending), "↑ " + caption));
-            choices.Add(new(new(column.Path, BindingFieldModel.SortDirectionDescending), "↓ " + caption));
+            Add(BindingFieldModel.SortDirectionAscending, "↑ ");
+            Add(BindingFieldModel.SortDirectionDescending, "↓ ");
+            void Add(string direction, string arrow) =>
+                _availableKeys.Add(new(column.Path, direction), new(new(column.Path, direction), arrow + caption));
         }
-        var selected = choices.FirstOrDefault(c => c.Sort == current);
-        if (selected == null)
+        RefreshSortPickers();
+    }
+
+    private void RefreshSortPickers()
+    {
+        var used = _sortKeys.Select(k => k.Path).ToHashSet(StringComparer.Ordinal);
+        _nextKey = _availableKeys.Keys.FirstOrDefault(k => !used.Contains(k.Path));
+        _sortLevelIndex = HasSortLevels ? Math.Clamp(_sortLevelIndex, 0, _sortKeys.Count - 1) : -1;
+        SortChoice Current(DataGridSortKey key) => _availableKeys.TryGetValue(key, out var item)
+            ? item : new(new(key.Path, key.Direction), $"Недоступно · {key.Path}");
+        List<SortChoice> Choices(int index)
         {
-            selected = new(current, $"Недоступно · {current!.Path}");
-            choices.Add(selected);
+            var blocked = _sortKeys.Where((_, i) => i != index).Select(k => k.Path).ToHashSet(StringComparer.Ordinal);
+            var choices = _availableKeys.Where(p => !blocked.Contains(p.Key.Path)).Select(p => p.Value).ToList();
+            if (index >= 0 && index < _sortKeys.Count && !choices.Contains(Current(_sortKeys[index])))
+                choices.Add(Current(_sortKeys[index]));
+            return choices;
         }
-        InitialSortChoices = choices;
-        OnPropertyChanged(nameof(InitialSortChoices));
-        SelectedInitialSort = selected;
+
+        var first = Choices(0);
+        first.Insert(0, new(null, "Без начальной сортировки"));
+        IReadOnlyList<SortChoice> levels = HasSortLevels ? Choices(_sortLevelIndex) : Array.Empty<SortChoice>();
+        var labels = _sortKeys.Select((key, i) => $"{i + 1}. {Current(key).Label}").ToArray();
+        _selectedInitialSort = HasSortLevels ? Current(_sortKeys[0]) : first[0];
+        _selectedSortKey = HasSortLevels ? Current(_sortKeys[_sortLevelIndex]) : null;
+
+        // Replacing ItemsSource transiently clears a ComboBox selection. Such
+        // notifications must not delete an existing or unavailable key.
+        _refreshingSort = true;
+        try
+        {
+            if (!InitialSortChoices.SequenceEqual(first))
+            {
+                InitialSortChoices = first;
+                OnPropertyChanged(nameof(InitialSortChoices));
+            }
+            OnPropertyChanged(nameof(SelectedInitialSort));
+            if (!SortLevelLabels.SequenceEqual(labels))
+            {
+                SortLevelLabels = labels;
+                OnPropertyChanged(nameof(SortLevelLabels));
+            }
+            OnPropertyChanged(nameof(SelectedSortLevelIndex));
+            if (!SortLevelChoices.SequenceEqual(levels))
+            {
+                SortLevelChoices = levels;
+                OnPropertyChanged(nameof(SortLevelChoices));
+            }
+            OnPropertyChanged(nameof(SelectedSortKey));
+            OnPropertyChanged(nameof(SortKeys));
+            OnPropertyChanged(nameof(HasSortLevels));
+            OnPropertyChanged(nameof(HasAdditionalSortLevels));
+            OnPropertyChanged(nameof(CanAddSortLevel));
+            OnPropertyChanged(nameof(CanMoveSortLevelUp));
+            OnPropertyChanged(nameof(CanMoveSortLevelDown));
+        }
+        finally { _refreshingSort = false; }
     }
 
     partial void OnRestoreSourceColumnsChanged(bool value) => RefreshInitialSortChoices();
@@ -664,7 +861,7 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
                 _bindingSource.Fields.Add(DataGridColumnLayout.Copy(column));
         }
         _initialDraft = JsonSerializer.Serialize(_bindingSource.Fields);
-        SelectedInitialSort = new(dataGrid.InitialSort, "");
+        if (dataGrid.InitialSort is { } sort) _sortKeys.AddRange(sort.Keys());
         RefreshInitialSortChoices();
 
         if (_bindingSource is not null)
@@ -1066,9 +1263,15 @@ public sealed partial class DataGridColumnEditorViewModel : ObservableObject, ID
                     || _settingsRevision != target.GridSettingsRevision
                     || !_initialPeers.SequenceEqual(_owner.GridsForSource(_bindingSourceId).Select(g => (g, g.Id, g.Name))))))
             throw new InvalidOperationException("Документ или схема источника изменились. Откройте редактор колонок заново.");
-        if (CanEditInitialSort && (SelectedInitialSort == null || !InitialSortChoices.Contains(SelectedInitialSort)))
+        if (CanEditInitialSort && (SelectedInitialSort == null || !InitialSortChoices.Contains(SelectedInitialSort) ||
+            HasSortLevels && (SelectedSortKey == null || !SortLevelChoices.Contains(SelectedSortKey))))
             throw new InvalidOperationException("Выберите начальную сортировку заново или отключите её.");
-        var sort = SelectedInitialSort?.Sort;
+        if (_sortKeys.Select(k => k.Path).Distinct(StringComparer.Ordinal).Count() != _sortKeys.Count)
+            throw new InvalidOperationException("Одно поле нельзя выбрать для нескольких уровней сортировки.");
+        if (CanEditInitialSort && _sortKeys.FirstOrDefault(key => !_availableKeys.ContainsKey(key)) is { } missing)
+            throw new InvalidOperationException($"Таблица «{_dataGrid.Name}». Поле «{missing.Path}» недоступно для начальной сортировки. Замените поле или уберите уровень.");
+        var sort = _dataGrid.InitialSort is { } original && _sortKeys.SequenceEqual(original.Keys())
+            ? original : DataGridInitialSort.FromKeys(_sortKeys);
         if (IsLocalLayout)
         {
             if (SelectedCrudOwner == null || !CrudOwners.Any(c => ReferenceEquals(c, SelectedCrudOwner)))

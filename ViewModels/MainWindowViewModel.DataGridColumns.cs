@@ -99,10 +99,11 @@ public partial class MainWindowViewModel
     internal static void ValidateInitialSort<T>(string name, DataGridInitialSort sort, IEnumerable<T>? fields,
         IEnumerable<T>? columns, string? sourceKind) where T : IGridFieldSchema
     {
-        if (!sort.IsAvailable(fields, columns) ||
-            (!DataSourceIdentity.IsPostgreSql(sourceKind) && fields!.Count(f =>
-                string.Equals(SanitizeIdentifier(f.Path, "Field"), SanitizeIdentifier(sort.Path, "Field"),
-                    StringComparison.OrdinalIgnoreCase)) != 1))
+        if (!sort.IsAvailable(fields, columns))
+            throw new InvalidOperationException(sort.Error(name));
+        if (DataSourceIdentity.IsPostgreSql(sourceKind)) return;
+        var properties = fields!.ToLookup(f => SanitizeIdentifier(f.Path, "Field"), StringComparer.OrdinalIgnoreCase);
+        if (sort.Keys().Any(key => properties[SanitizeIdentifier(key.Path, "Field")].Count() != 1))
             throw new InvalidOperationException(sort.Error(name));
     }
 

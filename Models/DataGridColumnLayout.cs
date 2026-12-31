@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace FormDesigner.Models;
 
@@ -26,20 +27,68 @@ internal interface IGridFieldSchema
     int GroupOrder { get; set; }
 }
 
-// Optional, per control. A field path is independent of column order, caption
-// and the C# identifier assigned by the export pipeline.
+public sealed record DataGridSortKey(string Path, string Direction);
+
+// Keep the single-key 8C.18 JSON unchanged. The order of the optional
+// remaining keys defines their priority independently of the column order.
 public sealed record DataGridInitialSort(string Path, string Direction)
 {
+    private readonly IReadOnlyList<DataGridSortKey>? _thenBy;
+
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<DataGridSortKey>? ThenBy
+    {
+        get => _thenBy;
+        init => _thenBy = value is { Count: > 0 }
+            ? Array.AsReadOnly(value.Select(k => k ?? throw new JsonException("Пустой ключ сортировки DataGrid.")).ToArray())
+            : null;
+    }
+
+    public static DataGridInitialSort? FromKeys(IEnumerable<DataGridSortKey> keys)
+    {
+        var ordered = keys.ToArray();
+        return ordered.Length == 0 ? null : new(ordered[0].Path, ordered[0].Direction) { ThenBy = ordered[1..] };
+    }
+
+    public IEnumerable<DataGridSortKey> Keys()
+    {
+        yield return new(Path, Direction);
+        if (ThenBy != null)
+            foreach (var key in ThenBy) yield return key;
+    }
+
+    // History and stale-editor detection must compare values after deserialization.
+    public bool Equals(DataGridInitialSort? other) => ReferenceEquals(this, other) ||
+        other != null && Path == other.Path && Direction == other.Direction &&
+        (ThenBy == other.ThenBy || ThenBy != null && other.ThenBy != null && ThenBy.SequenceEqual(other.ThenBy));
+
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        hash.Add(Path);
+        hash.Add(Direction);
+        if (ThenBy != null)
+            foreach (var key in ThenBy) hash.Add(key);
+        return hash.ToHashCode();
+    }
+
     internal bool IsAvailable<T>(IEnumerable<T>? schema, IEnumerable<T>? layout) where T : IGridFieldSchema
     {
-        if (schema == null || string.IsNullOrWhiteSpace(Path) ||
-            Direction is not (BindingFieldModel.SortDirectionAscending or BindingFieldModel.SortDirectionDescending))
-            return false;
-        var matches = schema.Where(f => f.Path == Path).Take(2).ToList();
-        if (matches.Count != 1 || !CanSort(matches[0])) return false;
-        if (layout == null) return matches[0].IsVisible;
-        var columns = layout.Where(c => c.Path == Path).Take(2).ToList();
-        return columns.Count == 1 && columns[0].IsVisible;
+        if (schema == null) return false;
+        var fields = schema.ToLookup(f => f.Path, StringComparer.Ordinal);
+        var columns = layout?.ToLookup(c => c.Path, StringComparer.Ordinal) ?? fields;
+        var used = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var key in Keys())
+        {
+            if (string.IsNullOrWhiteSpace(key.Path) || !used.Add(key.Path) ||
+                key.Direction is not (BindingFieldModel.SortDirectionAscending or BindingFieldModel.SortDirectionDescending))
+                return false;
+            var matches = fields[key.Path];
+            var visible = columns[key.Path];
+            if (matches.Count() != 1 || !CanSort(matches.Single()) || visible.Count() != 1 || !visible.Single().IsVisible)
+                return false;
+        }
+        return true;
     }
 
     internal static bool CanSort(IGridFieldSchema field) =>
@@ -48,7 +97,7 @@ public sealed record DataGridInitialSort(string Path, string Direction)
             "double" or "float" or "decimal" or "DateTime" or "DateTimeOffset";
 
     internal string Error(string name) =>
-        $"Таблица «{name}». Поле «{Path}» недоступно для начальной сортировки. Выберите другое поле или отключите сортировку.";
+        $"Таблица «{name}». Проверьте поля и направления начальной сортировки ({string.Join(", ", Keys().Select(k => k.Path))}). Замените недоступные или повторяющиеся поля либо отключите сортировку.";
 }
 
 internal static class DataGridColumnLayout

@@ -136,11 +136,18 @@
                      FontSize="12"
                      TextWrapping="Wrap"/>
           <WrapPanel>
-            <StackPanel IsVisible="{Binding CanEditInitialSort}" Margin="0,0,14,0" Spacing="3">
-              <TextBlock Classes="field-label" Text="Начальная сортировка таблицы"/>
-              <ComboBox x:Name="InitialSortPicker" Width="282" HorizontalAlignment="Left"
-                        ItemsSource="{Binding InitialSortChoices}" SelectedItem="{Binding SelectedInitialSort, Mode=TwoWay}"
-                        ToolTip.Tip="Порядок строк при открытии этой таблицы в Preview и нативном приложении. При одинаковых значениях сохраняется порядок источника."/>
+            <StackPanel IsVisible="{Binding CanEditInitialSort}" Margin="0,0,14,0" Spacing="3" Width="282">
+              <TextBlock Classes="field-label" Text="Начальная сортировка · первое поле"/>
+              <Grid ColumnDefinitions="*,Auto,Auto">
+                <ComboBox x:Name="InitialSortPicker" HorizontalAlignment="Stretch"
+                          ToolTip.Tip="Первое поле задаёт основной порядок. Следующие уровни разрешают совпадения. При полном совпадении сохраняется порядок источника."/>
+                <Button Grid.Column="1" x:Name="AddSortLevelButton" Content="+" Padding="9,4" Margin="4,0,0,0"
+                        AutomationProperties.Name="Добавить уровень сортировки" ToolTip.Tip="Добавить уровень сортировки"
+                        IsEnabled="{Binding CanAddSortLevel}" Click="AddSortLevel_Click"/>
+                <Button Grid.Column="2" x:Name="ClearSortButton" Content="×" Padding="9,4" Margin="4,0,0,0"
+                        AutomationProperties.Name="Отключить сортировку" ToolTip.Tip="Убрать все уровни сортировки"
+                        IsEnabled="{Binding HasSortLevels}" Click="ClearSort_Click"/>
+              </Grid>
             </StackPanel>
             <StackPanel IsVisible="{Binding IsLocalLayout}" Margin="0,0,14,0" Spacing="3">
               <TextBlock Classes="field-label" Text="Основная таблица для изменения и удаления"/>
@@ -159,6 +166,19 @@
                       ToolTip.Tip="После применения только эта таблица вернётся к колонкам источника. Локальные правки в этом окне будут отброшены."/>
             </StackPanel>
           </WrapPanel>
+          <Grid IsVisible="{Binding HasAdditionalSortLevels}" ColumnDefinitions="Auto,*,*,Auto,Auto,Auto">
+            <TextBlock Classes="field-label" VerticalAlignment="Center" Text="Приоритет"/>
+            <ComboBox Grid.Column="1" x:Name="SortLevelPicker" HorizontalAlignment="Stretch" Margin="6,0,0,0"
+                      ToolTip.Tip="Выберите уровень. Чем меньше номер, тем выше приоритет."/>
+            <ComboBox Grid.Column="2" x:Name="SortKeyPicker" HorizontalAlignment="Stretch" Margin="6,0,0,0"
+                      ToolTip.Tip="Поле и направление выбранного уровня"/>
+            <Button Grid.Column="3" x:Name="SortLevelUpButton" Content="↑" Padding="9,4" Margin="6,0,0,0" IsEnabled="{Binding CanMoveSortLevelUp}"
+                    AutomationProperties.Name="Повысить приоритет" ToolTip.Tip="Повысить приоритет" Click="SortLevelUp_Click"/>
+            <Button Grid.Column="4" x:Name="SortLevelDownButton" Content="↓" Padding="9,4" Margin="6,0,0,0" IsEnabled="{Binding CanMoveSortLevelDown}"
+                    AutomationProperties.Name="Понизить приоритет" ToolTip.Tip="Понизить приоритет" Click="SortLevelDown_Click"/>
+            <Button Grid.Column="5" x:Name="RemoveSortLevelButton" Content="Убрать уровень" Padding="8,4" Margin="6,0,0,0"
+                    ToolTip.Tip="Убрать только выбранный уровень" Click="RemoveSortLevel_Click"/>
+          </Grid>
           <TextBlock x:Name="EditorError" Foreground="#991B1B" TextWrapping="Wrap"/>
         </StackPanel>
 

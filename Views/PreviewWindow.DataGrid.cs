@@ -168,18 +168,8 @@ public partial class PreviewWindow
         IReadOnlyDictionary<string, string>? exportedNames = null)
     {
         if (grid.InitialSort is not { } sort || !sort.IsAvailable(source.Fields, GetGridColumns(grid))) return rows;
-        var field = source.Fields.Single(f => f.Path == sort.Path);
-        var path = field.Path;
-        if (exportedNames != null && !exportedNames.TryGetValue(field.Path, out path)) return rows;
-
-        IEnumerable<Dictionary<string, string>> Order<T>(Func<string, T> parse, IComparer<T>? comparer = null)
-        {
-            T Key(Dictionary<string, string> row) => parse(row.GetValueOrDefault(path, string.Empty));
-            return sort.Direction == BindingFieldModel.SortDirectionDescending
-                ? rows.OrderByDescending(Key, comparer)
-                : rows.OrderBy(Key, comparer);
-        }
-
+        // SQL preview represents NULL by an empty cell. Keep a nullable key so
+        // an empty number never ties with a real zero in a later sort level.
         static T? Number<T>(string text) where T : struct, INumber<T> =>
             T.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out var value) ||
             T.TryParse(text, NumberStyles.Float, CultureInfo.CurrentCulture, out value) ? value : null;
@@ -187,20 +177,39 @@ public partial class PreviewWindow
             T.TryParse(text, CultureInfo.CurrentCulture, out var value) ||
             T.TryParse(text, CultureInfo.InvariantCulture, out value) ? value : null;
 
-        return field.TypeName.Trim().TrimEnd('?') switch
+        IOrderedEnumerable<Dictionary<string, string>>? ordered = null;
+        foreach (var key in sort.Keys())
         {
-            "string" => Order(text => text, StringComparer.OrdinalIgnoreCase),
-            "bool" => Order(Value<bool>),
-            "int" => Order(Number<int>),
-            "long" => Order(Number<long>),
-            "short" => Order(Number<short>),
-            "double" => Order(Number<double>),
-            "float" => Order(Number<float>),
-            "decimal" => Order(Number<decimal>),
-            "DateTime" => Order(Value<DateTime>),
-            "DateTimeOffset" => Order(Value<DateTimeOffset>),
-            _ => rows
-        };
+            var field = source.Fields.Single(f => f.Path == key.Path);
+            var path = field.Path;
+            if (exportedNames != null && !exportedNames.TryGetValue(field.Path, out path)) return rows;
+            var descending = key.Direction == BindingFieldModel.SortDirectionDescending;
+
+            IOrderedEnumerable<Dictionary<string, string>> Order<T>(Func<string, T> parse, IComparer<T>? comparer = null)
+            {
+                T Key(Dictionary<string, string> row) => parse(row.GetValueOrDefault(path, string.Empty));
+                if (ordered == null)
+                    return descending ? rows.OrderByDescending(Key, comparer) : rows.OrderBy(Key, comparer);
+                return descending ? ordered.ThenByDescending(Key, comparer) : ordered.ThenBy(Key, comparer);
+            }
+
+            ordered = field.TypeName.Trim().TrimEnd('?') switch
+            {
+                "string" => Order(text => text, StringComparer.OrdinalIgnoreCase),
+                "bool" => Order(Value<bool>),
+                "int" => Order(Number<int>),
+                "long" => Order(Number<long>),
+                "short" => Order(Number<short>),
+                "double" => Order(Number<double>),
+                "float" => Order(Number<float>),
+                "decimal" => Order(Number<decimal>),
+                "DateTime" => Order(Value<DateTime>),
+                "DateTimeOffset" => Order(Value<DateTimeOffset>),
+                _ => null
+            };
+            if (ordered == null) return rows;
+        }
+        return ordered ?? rows;
     }
 
     private bool HasVisibleGridColumns(DesignerControlFileModel grid, BindingSourceFileModel? source) =>

@@ -18905,6 +18905,25 @@ public partial class MainWindowViewModel : ObservableObject
                     new() { Header = "Name", Path = "Name", SampleValue = "Новая запись", TypeName = "string" }
                 };
             var fields = BuildUniqueCrudFields(rawFields, itemTypeName, DataSourceIdentity.IsPostgreSql(source.SourceKind));
+            if (DataSourceIdentity.IsSqlServer(source.SourceKind) &&
+                !DataGridRuntimeDataModeResolver.IsExplicitDemoEnabled(source, IncludeSampleData))
+            {
+                // SQL Server reports the CLR type and AllowDBNull separately.
+                // Use the nullable type in both the generated DTO and ReadValue<T>
+                // so a sorted DBNull never becomes 0, false or DateTime.MinValue.
+                // Demo exports use the existing typed seed literals instead of a reader.
+                var sortPaths = GridsForSource(source.Id).Where(g => g.InitialSort != null)
+                    .SelectMany(g => g.InitialSort!.Keys()).Select(k => k.Path).ToHashSet(StringComparer.Ordinal);
+                for (var index = 0; index < fields.Count && sortPaths.Count != 0; index++)
+                {
+                    var field = fields[index];
+                    if (!field.IsNullable || !sortPaths.Contains(field.Path)) continue;
+                    var type = NormalizeCSharpType(field.TypeName);
+                    if (type is "string" or "byte[]" || type.EndsWith('?')) continue;
+                    fields[index] = field.Clone();
+                    fields[index].TypeName = type + "?";
+                }
+            }
 
             var searchFields = fields
                 .Where(field => string.Equals(field.TypeName, "string", StringComparison.OrdinalIgnoreCase))

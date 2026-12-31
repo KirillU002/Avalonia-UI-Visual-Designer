@@ -9,11 +9,11 @@ namespace FormDesigner.ViewModels;
 public partial class MainWindowViewModel
 {
     // One plan for AXAML, the generated VM and runtime diagnostics. The model
-    // stores the sort key and filter mode. Filter text belongs to the running window.
+    // stores the sort keys and filter mode. Filter text belongs to the running window.
     private sealed record GridFilterColumn(string Path, string Property, string Filter);
     private sealed record GridSort(string Property, bool Descending, bool IsText);
     private sealed record GridFilterView(string Name, string Mode, bool OwnsSelection, List<GridFilterColumn> Columns,
-        GridSort? Sort, string? LocalSelection);
+        IReadOnlyList<GridSort> Sorts, string? LocalSelection);
 
     private void PlanGridFilters(List<CrudGenerationContext> contexts)
     {
@@ -40,17 +40,26 @@ public partial class MainWindowViewModel
                         columns.Add(new(field.Path, property, filter));
                     }
                 }
-                GridSort? sort = null;
-                if (grid.InitialSort is { } key && key.IsAvailable(context.Source.Fields, grid.DataGridColumns) &&
-                    context.Fields.FirstOrDefault(f => f.Path == key.Path) is { } mappedKey)
+                var sorts = new List<GridSort>();
+                if (grid.InitialSort is { } sort && sort.IsAvailable(context.Source.Fields, grid.DataGridColumns))
                 {
-                    sort = new(GetGeneratedRowPropertyName(mappedKey),
-                        key.Direction == BindingFieldModel.SortDirectionDescending, NormalizeCSharpType(mappedKey.TypeName) == "string");
+                    foreach (var key in sort.Keys())
+                    {
+                        var mapped = context.Fields.FirstOrDefault(f => f.Path == key.Path);
+                        if (mapped == null)
+                        {
+                            // Never generate a partial order while a stale layout is being repaired.
+                            sorts.Clear();
+                            break;
+                        }
+                        sorts.Add(new(GetGeneratedRowPropertyName(mapped),
+                            key.Direction == BindingFieldModel.SortDirectionDescending, NormalizeCSharpType(mapped.TypeName) == "string"));
+                    }
                 }
                 var owner = UsesSourceSelection(grid);
-                var local = !owner && sort != null ? EnsureUniqueGeneratedIdentifier("Selected" + name, used) : null;
+                var local = !owner && sorts.Count > 0 ? EnsureUniqueGeneratedIdentifier("Selected" + name, used) : null;
                 context.GridViews[grid.Id] = new(name, DesignControlModel.NormalizeDataGridFilterMode(grid.FilterMode),
-                    owner, columns, sort, local);
+                    owner, columns, sorts, local);
             }
         }
     }
@@ -92,9 +101,11 @@ public partial class MainWindowViewModel
             sb.AppendLine($"    private void Refresh{view.Name}()");
             sb.AppendLine("    {");
             var query = $"{context.CollectionPropertyName}.Where(Matches{row}Search).Where(Matches{view.Name})";
-            if (view.Sort is { } sort)
+            for (var index = 0; index < view.Sorts.Count; index++)
             {
-                var method = sort.Descending ? "OrderByDescending" : "OrderBy";
+                var sort = view.Sorts[index];
+                var method = index == 0 ? "OrderBy" : "ThenBy";
+                if (sort.Descending) method += "Descending";
                 var comparer = sort.IsText ? ", StringComparer.OrdinalIgnoreCase" : "";
                 query += $".{method}(item => item.{sort.Property}{comparer})";
             }

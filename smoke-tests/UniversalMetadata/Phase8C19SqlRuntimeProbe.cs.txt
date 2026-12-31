@@ -1,0 +1,52 @@
+using Avalonia.Controls;
+using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+
+internal static class MetadataRuntimeProbe
+{
+    internal static void Attach(IClassicDesktopStyleApplicationLifetime desktop, Window window)
+    {
+        window.ShowInTaskbar = window.ShowActivated = false;
+        window.Opened += (_, _) => Dispatcher.UIThread.Post(() =>
+        {
+            var result = Environment.GetEnvironmentVariable("METADATA_RUNTIME_RESULT")!;
+            try
+            {
+                window.UpdateLayout();
+                var grids = window.GetVisualDescendants().OfType<DataGrid>().ToList();
+                var left = grids.Single(g => g.Name == "CustomerGrid");
+                var right = grids.Single(g => g.Name == "ReviewGrid");
+                var rows = left.ItemsSource.Cast<object>().ToArray();
+                var other = right.ItemsSource.Cast<object>().ToArray();
+                if (rows.Length != 3) throw new Exception($"Expected three SQL rows, got {rows.Length}.");
+                var amount = rows[0].GetType().GetProperty("Amount")!;
+                var id = rows[0].GetType().GetProperty("Id")!;
+                var actual = rows.Select(r => $"{id.GetValue(r)}={amount.GetValue(r) ?? "NULL"}").ToArray();
+                if (amount.PropertyType != typeof(int?) || id.PropertyType != typeof(int) ||
+                    !actual.SequenceEqual(new[] { "202=NULL", "303=-1", "101=0" }))
+                    throw new Exception($"SQL Amount type {amount.PropertyType}, Id type {id.PropertyType}, values {string.Join(", ", actual)}");
+                if (!other.SequenceEqual(rows.Reverse(), ReferenceEqualityComparer.Instance))
+                    throw new Exception("Expected three shared objects in opposite orders.");
+                foreach (var grid in grids)
+                {
+                    var cells = grid.GetVisualDescendants().OfType<DataGridRow>()
+                        .Where(row => row.IsEffectivelyVisible && row.Bounds.Height > 0)
+                        .OrderBy(row => row.Bounds.Y).Select(row => row.DataContext).ToArray();
+                    var column = grid.Columns.Single(c => Equals(c.Header, "Amount"));
+                    if (!cells.SequenceEqual(grid.ItemsSource.Cast<object>(), ReferenceEqualityComparer.Instance) ||
+                        cells.Any(row => column.GetCellContent(row) is not TextBlock text || !text.IsEffectivelyVisible ||
+                            (text.Text ?? "") != (amount.GetValue(row)?.ToString() ?? "")))
+                        throw new Exception("Incorrect visible SQL cell or row order in " + grid.Name);
+                }
+                File.WriteAllText(result, "PASS SQL CLR types, null/zero distinction and visible rows in both views: " + string.Join(", ", actual));
+                desktop.Shutdown(0);
+            }
+            catch (Exception ex) { File.WriteAllText(result, "FAIL " + ex); desktop.Shutdown(1); }
+        }, DispatcherPriority.Background);
+    }
+}

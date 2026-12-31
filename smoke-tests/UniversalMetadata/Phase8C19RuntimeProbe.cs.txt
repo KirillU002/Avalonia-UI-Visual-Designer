@@ -1,0 +1,292 @@
+// Compile inside each exported Standalone project using ProbeRuntime.ps1.
+// The generated projections own sorting. Expectations below are explicit DTO references.
+using Avalonia.Controls;
+using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Data;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
+using SmokeGenerated.GridFirst;
+using System;
+using System.Collections.Generic;
+using System.Collections.Specialized;
+using System.IO;
+using System.Linq;
+
+internal static class MetadataRuntimeProbe
+{
+    public static void Attach(IClassicDesktopStyleApplicationLifetime desktop, Window window)
+    {
+        window.ShowInTaskbar = false;
+        window.ShowActivated = false;
+        window.Opened += (_, _) => Dispatcher.UIThread.Post(() =>
+        {
+            var result = Environment.GetEnvironmentVariable("METADATA_RUNTIME_RESULT")!;
+            var checks = new List<string>();
+            try
+            {
+                Exercise(window, checks);
+                File.WriteAllLines(result, checks);
+                window.Close();
+                desktop.Shutdown(0);
+            }
+            catch (Exception ex)
+            {
+                File.WriteAllLines(result, new[] { "FAIL " + ex }.Concat(checks));
+                window.Close();
+                desktop.Shutdown(1);
+            }
+        }, DispatcherPriority.Background);
+    }
+
+    private static void Exercise(Window window, List<string> checks)
+    {
+        var vm = (MainWindowViewModel)window.DataContext!;
+        var grids = window.GetVisualDescendants().OfType<DataGrid>().ToArray();
+        Layout();
+        var left = new Table(grids.Single(g => g.Name == "CustomerGrid"), "Name");
+        var owner = new Table(grids.Single(g => g.Name == "OrdersOwner"), "Email");
+        var master = new List<CustomerRow>();
+        var resets = 0;
+        var collections = new[] { vm.Customers, left.View.ItemsSource, owner.View.ItemsSource };
+        if (collections.Distinct(ReferenceEqualityComparer.Instance).Count() != 3)
+            throw new InvalidOperationException("Expected a master and two distinct projections.");
+        foreach (var rows in collections)
+            ((INotifyCollectionChanged)rows!).CollectionChanged += (_, e) =>
+            {
+                if (e.Action == NotifyCollectionChangedAction.Reset) resets++;
+            };
+        Expect(Array.Empty<CustomerRow>(), Array.Empty<CustomerRow>());
+
+        // Left: Enabled ASC, Name DESC, Email ASC. Owner: Name ASC, Enabled DESC, Email DESC.
+        // Alice is duplicated. Hidden IDs run opposite to insertion order.
+        var a = new CustomerRow { Id = 81, Name = "Alice", Enabled = true, Email = "0@west" };
+        var b = new CustomerRow { Id = 57, Name = "Malice", Enabled = false, Email = "Z@east" };
+        var c = new CustomerRow { Id = 19, Name = "Alice", Enabled = false, Email = "a@east" };
+        master.AddRange(new[] { a, b, c });
+        foreach (var row in master) vm.Customers.Add(row);
+        var originalLeft = new[] { b, c, a };
+        var originalOwner = new[] { a, c, b };
+        Expect(originalLeft, originalOwner);
+        checks.Add("PASS opposite initial orders on shared objects in both projections and all realized cells");
+
+        Select(left, c, left.Email);
+        Select(owner, a, owner.Flag);
+        Selection(c, a);
+        a.Enabled = false;
+        Expect(new[] { b, a, c }, new[] { c, a, b });
+        Selection(c, a);
+        a.Enabled = true;
+        b.Enabled = true;
+        // Swapping the leading keys would put b before c in both grids.
+        Expect(new[] { c, b, a }, originalOwner);
+        Selection(c, a);
+        checks.Add("PASS Enabled outranks Name on the left, Name outranks Enabled on the right, selection follows DTOs");
+
+        b.Enabled = false;
+        b.Name = "ALICE";
+        var beforeEdit = new[] { c, b, a };
+        var ownerBeforeEdit = new[] { a, b, c };
+        Expect(beforeEdit, ownerBeforeEdit);
+        b.Email = "A@east";
+        Expect(originalLeft, ownerBeforeEdit);
+        b.Name = c.Name;
+        b.Email = c.Email;
+        Expect(originalLeft, ownerBeforeEdit);
+        Selection(c, a);
+        checks.Add("PASS case-insensitive and exact ties on all three keys retain collection order across distinct IDs");
+
+        b.Email = "Z@east";
+        Expect(beforeEdit, ownerBeforeEdit);
+        Select(owner, b, owner.Flag);
+        Select(left, c, left.Email);
+        Selection(c, b);
+        if (!left.View.BeginEdit()) throw new InvalidOperationException("Cannot edit Email.");
+        Layout();
+        var input = left.Cell<TextBox>(c, left.Email);
+        if (input.Text != "a@east") throw new InvalidOperationException("Unexpected original Email.");
+        input.SetCurrentValue(TextBox.TextProperty, "zz@east");
+        if (!left.View.CommitEdit()) throw new InvalidOperationException("Cannot commit Email.");
+        Expect(originalLeft, originalOwner);
+        Selection(c, b);
+        if (c.Email != "zz@east" || b.Email != "Z@east" || a.Email != "0@west")
+            throw new InvalidOperationException("Inline edit targeted the wrong Alice.");
+        c.Email = "a@east";
+        Expect(beforeEdit, ownerBeforeEdit);
+        Selection(c, b);
+        checks.Add("PASS a live Email edit and a DTO change reverse the third key in each view, preserving both selections");
+
+        b.Name = "Malice";
+        Expect(originalLeft, originalOwner);
+        Select(left, a, left.Name);
+        Select(owner, c, owner.Flag);
+        left.Filter("AL");
+        var filteredLeft = new[] { c, a };
+        var filteredOwner = new[] { c, b };
+        Expect(filteredLeft, originalOwner);
+        Selection(a, c);
+        owner.Filter("east");
+        Expect(filteredLeft, filteredOwner);
+        Selection(a, c);
+        checks.Add("PASS independent StartsWith and Contains yield overlapping views without redirecting CRUD");
+
+        c.Email = "x@west";
+        vm.DeleteSelectedCustomerRow(); // Same dispatcher turn as the DTO mutation.
+        Expect(filteredLeft, new[] { b });
+        Selection(a, null);
+        vm.DeleteSelectedCustomerRow();
+        Expect(filteredLeft, new[] { b });
+        Selection(a, null);
+        c.Email = "a@east";
+        Expect(filteredLeft, filteredOwner);
+        checks.Add("PASS hiding the owner selection protects the neighbor before and after the queued refresh");
+
+        Select(owner, c, owner.Flag);
+        Selection(a, c);
+        vm.StartEditingSelectedCustomerRow();
+        if (ReferenceEquals(vm.CurrentCustomerRow, c) || vm.CurrentCustomerRow.Id != 19 || vm.CurrentCustomerRow.Email != "a@east")
+            throw new InvalidOperationException("Owner did not clone view[0] = source[2].");
+        vm.CurrentCustomerRow.Enabled = true;
+        vm.CurrentCustomerRow.Email = "zz@east";
+        vm.SaveCustomerRow();
+        var savedLeft = new[] { a, c };
+        Expect(savedLeft, filteredOwner);
+        Selection(a, c);
+        if (!c.Enabled || c.Email != "zz@east" || a.Email != "0@west" || b.Email != "Z@east")
+            throw new InvalidOperationException("Save used the displayed index or duplicate name.");
+        checks.Add("PASS Save updates source[2] from owner[0] and repositions the updated row on the left");
+
+        vm.BeginCreateCustomerRow();
+        vm.CurrentCustomerRow.Id = 37;
+        vm.CurrentCustomerRow.Name = "Alice";
+        vm.CurrentCustomerRow.Enabled = true;
+        vm.CurrentCustomerRow.Email = "m@east";
+        Select(left, c, left.Name);
+        Selection(c, null);
+        vm.SaveCustomerRow();
+        var added = vm.Customers.Single(row => row.Id == 37);
+        master.Add(added);
+        Expect(new[] { a, added, c }, new[] { c, added, b });
+        Selection(c, added);
+        if (!added.Enabled || added.Email != "m@east" || added.Name != "Alice")
+            throw new InvalidOperationException("Wrong values in the created row.");
+        vm.DeleteSelectedCustomerRow();
+        master.RemoveAt(3);
+        Expect(savedLeft, filteredOwner);
+        if (a.Id != 81 || b.Id != 57 || c.Id != 19 || c.Email != "zz@east")
+            throw new InvalidOperationException("Delete changed an existing DTO.");
+        checks.Add("PASS Create among duplicate names and Delete by reference at owner[1] = source[3]");
+
+        owner.Filter("");
+        Expect(savedLeft, new[] { c, a, b });
+        left.Filter("");
+        Expect(new[] { b, a, c }, new[] { c, a, b });
+        c.Enabled = false;
+        c.Email = "a@east";
+        Expect(originalLeft, originalOwner);
+        checks.Add("PASS clearing filters restores full ordered views without Reset, replacement or source reorder");
+
+        void Expect(CustomerRow[] first, CustomerRow[] second)
+        {
+            Layout();
+            if (resets != 0 || !ReferenceEquals(vm.Customers, collections[0]) ||
+                !ReferenceEquals(left.View.ItemsSource, collections[1]) ||
+                !ReferenceEquals(owner.View.ItemsSource, collections[2]) ||
+                !vm.Customers.SequenceEqual(master, ReferenceEqualityComparer.Instance))
+                throw new InvalidOperationException("A view was replaced, a collection reset or the source order changed.");
+            left.Expect(first);
+            owner.Expect(second);
+        }
+
+        void Select(Table table, CustomerRow row, DataGridColumn column)
+        {
+            table.View.ScrollIntoView(row, column);
+            table.View.SelectedItem = row;
+            table.View.CurrentColumn = column;
+            Layout();
+            table.CheckSelection(row);
+            if (table.View.CurrentColumn != column)
+                throw new InvalidOperationException($"Unexpected current column in {table.View.Name}.");
+        }
+
+        void Selection(CustomerRow selected, CustomerRow? target)
+        {
+            left.CheckSelection(selected);
+            owner.CheckSelection(target);
+            if (!ReferenceEquals(vm.SelectedCustomerRow, target))
+                throw new InvalidOperationException($"Expected CRUD target {target?.Id}, got {vm.SelectedCustomerRow?.Id}.");
+        }
+
+        void Layout()
+        {
+            window.UpdateLayout();
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+        }
+    }
+
+    private sealed class Table
+    {
+        public DataGrid View { get; }
+        public DataGridTextColumn Name { get; }
+        public DataGridTextColumn Email { get; }
+        public DataGridCheckBoxColumn Flag { get; }
+        private readonly TextBox _filter;
+
+        public Table(DataGrid grid, string filterPath)
+        {
+            View = grid;
+            if (grid.Columns.OfType<DataGridBoundColumn>().Any(c => c.IsVisible && c.Binding is Binding { Path: "Id" }))
+                throw new InvalidOperationException($"Hidden ID became visible in {grid.Name}.");
+            Name = Column<DataGridTextColumn>("Name");
+            Email = Column<DataGridTextColumn>("Email");
+            Flag = Column<DataGridCheckBoxColumn>("Enabled");
+            var header = filterPath == "Name" ? Name.Header : Email.Header;
+            _filter = ((Grid)grid.Parent!).Children.OfType<Grid>()
+                .SelectMany(row => row.GetVisualDescendants().OfType<TextBox>())
+                .Single(t => t.Watermark == $"Фильтр: {header}");
+            if (!_filter.IsEffectivelyVisible || !_filter.IsEffectivelyEnabled || !string.IsNullOrEmpty(_filter.Text))
+                throw new InvalidOperationException($"Unavailable or stale filter for {grid.Name}.{filterPath}.");
+
+            T Column<T>(string path) where T : DataGridBoundColumn =>
+                grid.Columns.OfType<T>().Single(c => c.Binding is Binding binding && binding.Path == path);
+        }
+
+        public void Filter(string text) => _filter.SetCurrentValue(TextBox.TextProperty, text);
+
+        public void CheckSelection(CustomerRow? expected)
+        {
+            var index = expected == null ? -1 : View.ItemsSource.Cast<CustomerRow>().ToList().FindIndex(r => ReferenceEquals(r, expected));
+            if ((expected != null && index < 0) || !ReferenceEquals(View.SelectedItem, expected) || View.SelectedIndex != index)
+                throw new InvalidOperationException(
+                    $"Expected {View.Name}[{index}] = {expected?.Id}, got [{View.SelectedIndex}] = {(View.SelectedItem as CustomerRow)?.Id}.");
+        }
+
+        public void Expect(CustomerRow[] expected)
+        {
+            Check("ItemsSource", View.ItemsSource.Cast<CustomerRow>().ToArray());
+            Check("visual rows", View.GetVisualDescendants().OfType<DataGridRow>()
+                .Where(r => r.IsEffectivelyVisible && r.Bounds.Height > 0)
+                .OrderBy(r => r.Bounds.Y).Select(r => (CustomerRow)r.DataContext!).ToArray());
+            foreach (var row in expected)
+                if (Cell<TextBlock>(row, Name).Text != row.Name || Cell<TextBlock>(row, Email).Text != row.Email ||
+                    Cell<CheckBox>(row, Flag).IsChecked != row.Enabled)
+                    throw new InvalidOperationException($"Unexpected cell values for {View.Name}, ID {row.Id}.");
+
+            void Check(string part, CustomerRow[] actual)
+            {
+                if (!actual.SequenceEqual(expected, ReferenceEqualityComparer.Instance))
+                    throw new InvalidOperationException($"Unexpected {part} in {View.Name}. Expected {Ids(expected)}, got {Ids(actual)}.");
+            }
+            static string Ids(CustomerRow[] rows) => string.Join(", ", rows.Select(row => row.Id));
+        }
+
+        public T Cell<T>(CustomerRow row, DataGridColumn column) where T : Control
+        {
+            if (column.GetCellContent(row) is not T cell || !ReferenceEquals(cell.DataContext, row) ||
+                cell.FindAncestorOfType<DataGridCell>() == null || cell.FindAncestorOfType<DataGrid>() != View ||
+                !cell.IsEffectivelyVisible || cell.Bounds.Width <= 0 || cell.Bounds.Height <= 0)
+                throw new InvalidOperationException($"Missing {typeof(T).Name} for {View.Name}.{row.Id}.{column.Header}.");
+            return cell;
+        }
+    }
+}
