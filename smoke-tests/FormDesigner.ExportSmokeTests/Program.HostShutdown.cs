@@ -20,7 +20,10 @@ internal static partial class Program
             "Clean", "Snap", "QueuedEdit", "QueuedUndo", "QueuedScalar", "QueuedApply", "QueuedReload",
             "OpenBatch", "CancelOpenBatch", "InactiveForm", "ProjectData", "CancelDiscard", "Save",
             "StaleAck", "PendingApply", "PendingUndo", "PendingReloadApply",
-            "LateAck", "PendingReload", "ReloadAfterDiscard", "DiscardDuringEdit", "AfterDiscard"
+            "LateAck", "PendingReload", "ReloadAfterDiscard", "DiscardDuringEdit", "AfterDiscard",
+            "ReconnectInactiveSame", "ReconnectInactiveOther", "ReconnectInactiveChanged",
+            "ReconnectInactiveCancel", "ReconnectInactiveReuse", "ReconnectProject", "ReconnectBatch",
+            "ReconnectEdited", "ReconnectPendingUndo", "ReconnectAck", "ReconnectClean", "CloseAfterCleanUndo"
         })
         {
             try
@@ -56,7 +59,8 @@ internal static partial class Program
             bridge.Start();
             using var stream = NamedPipeProtocolConnection.CreateClient(pipe);
             Pump(stream.ConnectAsync(token));
-            using var connection = new NamedPipeProtocolConnection(stream);
+            using var initial = new NamedPipeProtocolConnection(stream);
+            var connection = initial;
             void Barrier() => Pump(Task.Run(() => Request4F(connection, DesignerHostMessageTypes.Hello, path,
                 new HelloPayload(), token, DesignerHostMessageTypes.HelloAck)));
             Barrier();
@@ -113,8 +117,18 @@ internal static partial class Program
                 RequireCapability(response.Result?.MessageType == kind && response.Result.DocumentId == path, "Unexpected IPC response");
                 return response.Result!;
             }
+            string ApplyToBuffer(OpenDocumentPayload baseline, DesignerHostEnvelope request)
+            {
+                var patch = connection.GetPayload<ApplyDesignerPatchPayload>(request)!;
+                RequireCapability(DesignerHostPatchGuard.Matches(baseline, patch), "Patch baseline mismatch");
+                var text = baseline.Text;
+                foreach (var edit in VsTextPatch.Validate(baseline.Text, patch.Edits))
+                    text = text.Remove(edit.Start, edit.Length).Insert(edit.Start, edit.NewText);
+                return text;
+            }
 
-            if (scenario is "Clean" or "Snap")
+            if (scenario.StartsWith("Reconnect", StringComparison.Ordinal) || scenario == "CloseAfterCleanUndo") VerifyReconnect();
+            else if (scenario is "Clean" or "Snap")
             {
                 if (scenario == "Snap") vm.IsGridSnapEnabled = !vm.IsGridSnapEnabled;
                 ShutdownAndDisconnect();
@@ -282,11 +296,7 @@ internal static partial class Program
                 }
                 else Click("Применить изменения");
                 var request = Receive(DesignerHostMessageTypes.ApplyDesignerPatch);
-                var patch = connection.GetPayload<ApplyDesignerPatchPayload>(request)!;
-                RequireCapability(DesignerHostPatchGuard.Matches(buffer, patch), "Patch baseline mismatch");
-                var text = source;
-                foreach (var edit in VsTextPatch.Validate(source, patch.Edits))
-                    text = text.Remove(edit.Start, edit.Length).Insert(edit.Start, edit.NewText);
+                var text = ApplyToBuffer(buffer, request);
                 RequireCapability(text == source.Replace("Before", "Local"), "Wrong VS buffer");
                 CheckOpen("Local");
                 RequireCapability(vm.HasUnsavedChanges, "Saved before ACK");
@@ -334,6 +344,185 @@ internal static partial class Program
                 }
             }
             RequireCapability(File.ReadAllText(path) == source, "Host wrote to disk");
+
+            void VerifyReconnect()
+            {
+                var otherPath = Path.ChangeExtension(path, "other.axaml");
+                var otherSource = source.Replace("Before", "Other");
+                File.WriteAllText(otherPath, otherSource);
+                var other = CreateVsHostOpenDocumentPayload(otherSource, 1);
+                other.FilePath = otherPath;
+                void SwitchCleanDocument()
+                {
+                    Pump(Task.Run(() => Request4F(connection, DesignerHostMessageTypes.OpenDocument, otherPath,
+                        other, token, DesignerHostMessageTypes.DocumentOpened)));
+                    RequireCapability(!vm.HasUnsavedWorkspaceChanges && Named4C(vm, "Label").Text == "Other" &&
+                        File.ReadAllText(otherPath) == otherSource, "Clean switch failed");
+                }
+                if (scenario == "CloseAfterCleanUndo")
+                {
+                    Edit("Local");
+                    vm.UndoCommand.Execute(null);
+                    RequireCapability(!vm.HasUnsavedChanges && session.CanRedo, "Expected clean Undo");
+                    Pump(connection.SendAsync(DesignerHostMessageTypes.CloseDocument, "close", path, new EmptyPayload(), token));
+                    Barrier();
+                    SwitchCleanDocument();
+                    return;
+                }
+                var inactive = scenario.StartsWith("ReconnectInactive", StringComparison.Ordinal);
+                var reuse = scenario == "ReconnectInactiveReuse";
+                var workspace = vm.Workspace;
+                var first = vm.ActiveFormDocument!;
+                string? oldRequest = null;
+                var applied = source.Replace("Before", "Local");
+                if (inactive)
+                {
+                    vm.CreateNewForm("Grid");
+                    vm.AddBindingSource();
+                    vm.SetActiveForm(first.Id, "before-reconnect");
+                    vm.SelectSingleControl(Named4C(vm, "Label"));
+                    RequireCapability(!vm.HasUnsavedChanges && vm.HasUnsavedWorkspaceChanges &&
+                        vm.CurrentProject.Forms.Any(f => f != first && f.IsDirty && f.UndoSnapshots.Count != 0),
+                        "Expected an edited inactive form only");
+                }
+                else if (scenario == "ReconnectProject") vm.AddBindingSource();
+                else if (scenario == "ReconnectClean")
+                {
+                    Click("Перезагрузить из Visual Studio");
+                    Receive(DesignerHostMessageTypes.ReloadRequested);
+                }
+                else if (scenario == "ReconnectBatch")
+                {
+                    vm.BeginUndoBatch();
+                    Named4C(vm, "Label").Text = "Local";
+                }
+                else
+                {
+                    Edit("Local");
+                    if (scenario is "ReconnectAck" or "ReconnectPendingUndo")
+                    {
+                        Click("Применить изменения");
+                        var sent = Receive(DesignerHostMessageTypes.ApplyDesignerPatch);
+                        RequireCapability(ApplyToBuffer(buffer, sent) == applied, "Wrong first patch");
+                        oldRequest = sent.RequestId;
+                        if (scenario == "ReconnectPendingUndo") vm.UndoCommand.Execute(null);
+                    }
+                }
+                if (reuse) ShutdownWhileConnected();
+                else ShutdownAndDisconnect();
+                RequireCapability(!closed && ReferenceEquals(session, vm.ActiveSession), "Lost session at disconnect");
+                // The server can accept a new peer on the original pipe. A fresh VSIX
+                // launcher normally creates a different process and pipe instead.
+                using var second = reuse ? null : NamedPipeProtocolConnection.CreateClient(pipe);
+                if (second != null) Pump(second.ConnectAsync(token));
+                using var peer = second == null ? null : new NamedPipeProtocolConnection(second);
+                connection = peer ?? initial;
+                Barrier();
+                var selection = session.SelectedControlIds.ToArray();
+                var selected = session.SelectedControl;
+                var undo = session.UndoSnapshots.ToArray();
+                var redo = session.RedoSnapshots.ToArray();
+                var dirty = vm.HasUnsavedWorkspaceChanges;
+                var forms = vm.CurrentProject.Forms.Select(f => (f.Id, f.IsDirty, f.CurrentSnapshot,
+                    f.SavedSnapshot, f.UndoSnapshots.Count, f.RedoSnapshots.Count)).ToArray();
+                void Unchanged()
+                {
+                    RequireCapability(!closed && ReferenceEquals(workspace, vm.Workspace) &&
+                        ReferenceEquals(vm.ActiveSession, session) && !session.IsDisposed &&
+                        dirty == vm.HasUnsavedWorkspaceChanges && selected == session.SelectedControl &&
+                        selection.SequenceEqual(session.SelectedControlIds) && undo.SequenceEqual(session.UndoSnapshots) &&
+                        redo.SequenceEqual(session.RedoSnapshots) && forms.SequenceEqual(vm.CurrentProject.Forms.Select(f =>
+                            (f.Id, f.IsDirty, f.CurrentSnapshot, f.SavedSnapshot, f.UndoSnapshots.Count, f.RedoSnapshots.Count))),
+                        "Lost workspace, selection, dirty state or history");
+                }
+                void Ack(string id, long version, string text)
+                {
+                    Pump(connection.SendAsync(DesignerHostMessageTypes.PatchApplied, id, path,
+                        new PatchAppliedPayload { Version = version, Text = text, Checksum = DesignerHostProtocol.ComputeChecksum(text) }, token));
+                    Barrier();
+                }
+                if (oldRequest != null)
+                {
+                    Ack(oldRequest, 2, applied);
+                    Unchanged();
+                }
+                if (scenario == "ReconnectClean")
+                {
+                    SwitchCleanDocument();
+                }
+                else
+                {
+                    if (scenario == "ReconnectInactiveCancel")
+                    {
+                        Click("Перезагрузить из Visual Studio");
+                        ClickCloseDecision(window, "Отмена");
+                        Barrier();
+                        Unchanged();
+                        window.Close();
+                        ClickCloseDecision(window, "Сохранить");
+                        Barrier();
+                        Unchanged();
+                    }
+                    var same = scenario == "ReconnectInactiveSame";
+                    var id = same || scenario == "ReconnectInactiveChanged" ? path : otherPath;
+                    if (scenario == "ReconnectInactiveChanged")
+                        Pump(connection.SendAsync(DesignerHostMessageTypes.DocumentChanged, "incoming", id,
+                            new DocumentChangedPayload { Text = otherSource, Version = 2, Checksum = other.Checksum }, token));
+                    else
+                        Pump(connection.SendAsync(DesignerHostMessageTypes.OpenDocument, "incoming", id, same ? buffer : other, token));
+                    var read = connection.ReceiveAsync(token);
+                    Pump(read);
+                    var response = read.Result!;
+                    var code = response.MessageType == DesignerHostMessageTypes.Error ? connection.GetPayload<ErrorPayload>(response)?.Code : null;
+                    Console.WriteLine($"{scenario} {response.MessageType} {code} forms={forms.Length}->{vm.CurrentProject.Forms.Count} dirty={dirty}->{vm.HasUnsavedWorkspaceChanges} disposed={session.IsDisposed}");
+                    Unchanged();
+                    RequireCapability(response.RequestId == "incoming" && response.DocumentId == id &&
+                        code == (reuse ? "UNSAVED_DESIGNER_CHANGES" : "RECOVERY_RELOAD_REQUIRED"), "Wrong rejection");
+                    if (scenario == "ReconnectBatch") vm.CommitUndoBatch();
+                    if (scenario is "ReconnectBatch" or "ReconnectEdited") CheckHistory();
+                    if (scenario == "ReconnectPendingUndo")
+                    {
+                        RequireCapability(!vm.HasUnsavedChanges && session.CanRedo, "Clean Undo lost Redo");
+                        ShutdownWhileConnected();
+                        Click("Перезагрузить из Visual Studio");
+                        ClickCloseDecision(window, "Отмена");
+                        Barrier();
+                        Unchanged();
+                        vm.RedoCommand.Execute(null);
+                        CheckHistory();
+                    }
+                    if (scenario == "ReconnectAck")
+                    {
+                        window.Close();
+                        ClickCloseDecision(window, "Сохранить");
+                        Barrier(); // A Save must not replay a patch with an uncertain result.
+                        Unchanged();
+                        Click("Перезагрузить из Visual Studio");
+                        ClickCloseDecision(window, "Не сохранять");
+                        var reload = Receive(DesignerHostMessageTypes.ReloadRequested);
+                        var current = CreateVsHostOpenDocumentPayload(applied, 2);
+                        current.FilePath = path;
+                        Pump(connection.SendAsync(DesignerHostMessageTypes.ReloadDocument, reload.RequestId, path, current, token));
+                        Receive(DesignerHostMessageTypes.DocumentOpened);
+                        RequireCapability(!vm.HasUnsavedWorkspaceChanges && Named4C(vm, "Label").Text == "Local", "Reload missed the real buffer");
+                        vm.SelectSingleControl(Named4C(vm, "Label"));
+                        vm.CommitPropertyGridTextEdit(GetPropertyGridRow(vm, "Text"), "Next");
+                        vm.EndPropertyGridTextEdit();
+                        window.Close();
+                        ClickCloseDecision(window, "Сохранить");
+                        var save = Receive(DesignerHostMessageTypes.ApplyDesignerPatch);
+                        var next = ApplyToBuffer(current, save);
+                        RequireCapability(next == source.Replace("Before", "Next"), "Unrelated buffer change");
+                        Ack(oldRequest!, 3, next);
+                        RequireCapability(vm.HasUnsavedChanges, "Old request acknowledged the new patch");
+                        Ack(save.RequestId, 3, next);
+                        RequireCapability(!vm.HasUnsavedWorkspaceChanges, "New Save not acknowledged");
+                        ShutdownAndDisconnect();
+                        RequireCapability(closed, "Recovered clean host did not close");
+                    }
+                }
+                RequireCapability(File.ReadAllText(otherPath) == otherSource, "Host changed the second file");
+            }
         }
         finally
         {

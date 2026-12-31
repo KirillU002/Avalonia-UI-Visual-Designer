@@ -267,11 +267,6 @@ public sealed partial class VsHostBridge : IDisposable
                     await SendErrorAsync(message, "DOCUMENT_PAYLOAD_MISSING", "OpenDocument payload is missing.");
                     return;
                 }
-                if(_requiresReload&&_viewModel.HasUnsavedChanges&&message.MessageType==DesignerHostMessageTypes.OpenDocument)
-                {
-                    await SendErrorAsync(message,"RECOVERY_RELOAD_REQUIRED","Unacknowledged Designer changes remain. Request an explicit reload of the actual VS buffer.");
-                    return;
-                }
                 if (message.MessageType == DesignerHostMessageTypes.ReloadDocument)
                     Log("VSHOST_DOCUMENT_RELOAD", $"document={message.DocumentId}");
                 try
@@ -391,14 +386,10 @@ public sealed partial class VsHostBridge : IDisposable
 
         try
         {
-            // Workspace snapshots also contain projection state. Check actual
-            // source edits, including scalar edits ahead of snapshot notification.
-            if (!requested
-                && _viewModel.IsAxamlRoundTripDocument && HasUnappliedSourceChanges())
+            // Both OpenDocument and DocumentChanged replace the entire workspace.
+            if (!requested && MustKeepWorkspaceOnOpen())
             {
-                const string message = "В Designer есть неприменённые изменения. Сначала выполните Apply к исходному документу либо явный Reload из Visual Studio.";
-                SetStatus(message);
-                await SendErrorAsync(request, "UNSAVED_DESIGNER_CHANGES", message);
+                await RejectOpenAsync(request);
                 return;
             }
             Log("VSHOST_DOCUMENT_RECEIVED", $"path={document.FilePath}; version={document.Version}; targetFramework={document.TargetFramework}");
@@ -418,8 +409,7 @@ public sealed partial class VsHostBridge : IDisposable
                     return catalog;
                 }, _cancellation.Token);
                 if (_disposed || (!reload && _pendingPatch != null) || !ReferenceEquals(activeDocument, _document)
-                    || !ReferenceEquals(activeSession, _viewModel.ActiveSession) || revision != activeSession.Revision
-                    || !requested && HasUnappliedSourceChanges())
+                    || !ReferenceEquals(activeSession, _viewModel.ActiveSession) || revision != activeSession.Revision)
                 {
                     if (!_disposed && requested)
                         await RejectRefreshAsync(request);
@@ -442,6 +432,7 @@ public sealed partial class VsHostBridge : IDisposable
             {
                 // No yield between the final check and replacing the session. A clean Undo
                 // can still leave a new Redo branch, so dirty alone is insufficient.
+                if (!requested && MustKeepWorkspaceOnOpen()) return false;
                 if (requested && (!IsCurrentRefresh(request) || (reload
                     ? _pendingRefresh!.ConfirmedSnapshot != _viewModel.CaptureLiveDocumentSnapshot()
                     : HasPendingDocumentChanges())))
@@ -454,7 +445,8 @@ public sealed partial class VsHostBridge : IDisposable
             });
             if (!loaded)
             {
-                await RejectRefreshAsync(request);
+                if (requested) await RejectRefreshAsync(request);
+                else await RejectOpenAsync(request);
                 return;
             }
 
@@ -480,7 +472,24 @@ public sealed partial class VsHostBridge : IDisposable
     }
 
     private bool MustKeepHostOpen() =>
-        _pendingRefresh is { ExplicitReload: true } || HasPendingDocumentChanges() ||
+        _pendingRefresh is { ExplicitReload: true } || HasUnappliedWorkspaceChanges();
+
+    // The first VS snapshot replaces the host's JSON seed. Once a document was
+    // opened, switching forms or receiving CloseDocument must not restore that exemption.
+    private bool MustKeepWorkspaceOnOpen() =>
+        (_sessionId.Length != 0 || _viewModel.IsAxamlRoundTripDocument) && HasUnappliedWorkspaceChanges();
+
+    private Task RejectOpenAsync(DesignerHostEnvelope request)
+    {
+        var message = _requiresReload
+            ? "Состояние буфера Visual Studio не подтверждено. Проверьте правки и историю изменений перед перезагрузкой AXAML."
+            : "В Designer есть неприменённые изменения. Проверьте правки во всех открытых формах перед открытием AXAML.";
+        SetStatus(message);
+        return SendErrorAsync(request, _requiresReload ? "RECOVERY_RELOAD_REQUIRED" : "UNSAVED_DESIGNER_CHANGES", message);
+    }
+
+    private bool HasUnappliedWorkspaceChanges() =>
+        HasPendingDocumentChanges() ||
         // With no matching VS baseline a live edit can precede the workspace dirty flag.
         (_viewModel.IsAxamlRoundTripDocument && (_document is null || _viewModel.DocumentSessionId != _sessionId)
             && HasUnappliedSourceChanges());
@@ -509,9 +518,10 @@ public sealed partial class VsHostBridge : IDisposable
         if (_document is null || _viewModel.DocumentSessionId != _sessionId
             || !_viewModel.IsAxamlRoundTripDocument)
             return _viewModel.HasUnsavedWorkspaceChanges;
-        // After a conflict the last VS baseline is not authoritative. An edit inside an
-        // unfinished Undo batch can already be visible while the dirty flag is still false.
-        if (_requiresReload) return _viewModel.HasUnsavedWorkspaceChanges || HasLiveChanges();
+        // A lost ACK can leave a clean Undo against an outdated baseline. Keep its
+        // Redo until reconciliation, but never block switching after CloseDocument.
+        if (_requiresReload)
+            return _viewModel.HasUnsavedWorkspaceChanges || _viewModel.ActiveSession.CanRedo || HasLiveChanges();
         if (HasUnappliedSourceChanges()) return true;
         if (!_viewModel.HasUnsavedWorkspaceChanges) return false;
         if (_viewModel.CurrentProject.Forms.Any(f => f != _viewModel.ActiveFormDocument && f.IsDirty)) return true;
