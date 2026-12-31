@@ -1,5 +1,6 @@
 using Avalonia.Threading;
 using AvaloniaDesigner.Host.Protocol;
+using FormDesigner.DesignerSystem;
 using FormDesigner.DesignerSystem.AxamlRoundTrip;
 using FormDesigner.Models;
 using FormDesigner.ViewModels;
@@ -27,6 +28,9 @@ public sealed partial class VsHostBridge : IDisposable
     private string _sessionId = string.Empty;
     private PendingPatch? _pendingPatch;
     private sealed record PendingPatch(string RequestId, string DocumentId, long BaseVersion, string Text, string DesignerSnapshot);
+    private PendingRefresh? _pendingRefresh;
+    private sealed record PendingRefresh(string RequestId, string DocumentId, long Version, string Checksum,
+        DesignerDocumentSession Session, long Revision, string? Primary, string[] Selection);
     private bool _started;
     private bool _disposed;
     private bool _requiresReload;
@@ -105,6 +109,7 @@ public sealed partial class VsHostBridge : IDisposable
                 }).ToList()
             };
 
+            _pendingRefresh = null;
             _pendingPatch = new PendingPatch(requestId, _documentId, _document.Version, patch.PatchedText,
                 _viewModel.ActiveSession.CurrentSnapshot);
             Log("VSHOST_PATCH_CREATED", $"document={_document.FilePath}; edits={payload.Edits.Count}; baseVersion={payload.ExpectedVersion}; baseChecksum={payload.ExpectedChecksum}");
@@ -130,19 +135,60 @@ public sealed partial class VsHostBridge : IDisposable
         }
 
         // Explicit reload is recovery, never automatic replay of an uncertain patch.
+        _pendingRefresh = null;
         _pendingPatch=null;_requiresReload=true;
         await _connection.SendAsync(DesignerHostMessageTypes.ReloadRequested, Guid.NewGuid().ToString("N"), _documentId, new EmptyPayload(), _cancellation.Token);
         SetStatus("Запрошен актуальный AXAML из Visual Studio...");
     }
 
-    public Task RequestProjectRefreshAsync()
+    public async Task RequestProjectRefreshAsync()
     {
-        if (_pendingPatch != null || HasUnappliedSourceChanges())
+        if (_document is null || _connection is null || _requiresReload || _viewModel.DocumentSessionId != _sessionId)
+        {
+            SetStatus("Перед обновлением компонентов перезагрузите AXAML из Visual Studio.");
+            return;
+        }
+        if (HasPendingDocumentChanges())
         {
             SetStatus("Перед обновлением компонентов примените изменения AXAML и дождитесь подтверждения Visual Studio.");
-            return Task.CompletedTask;
+            return;
         }
-        return RequestReloadAsync();
+
+        // Checking the AXAML patch can persist a snapshot. Capture the revision afterwards.
+        var session = _viewModel.ActiveSession;
+        var refresh = new PendingRefresh(Guid.NewGuid().ToString("N"), _documentId, _document.Version, _document.Checksum,
+            session, session.Revision, session.SelectedControl?.Id, session.SelectedControlIds.ToArray());
+        _pendingRefresh = refresh;
+        SetStatus("Запрошено обновление компонентов проекта...");
+        try
+        {
+            await _connection.SendAsync(DesignerHostMessageTypes.ProjectRefreshRequested, refresh.RequestId,
+                refresh.DocumentId, new EmptyPayload(), _cancellation.Token);
+        }
+        catch (Exception ex)
+        {
+            if (_pendingRefresh == refresh)
+            {
+                _pendingRefresh = null;
+                SetStatus($"Не удалось запросить компоненты проекта: {ex.Message}");
+            }
+        }
+    }
+
+    private bool IsCurrentRefresh(DesignerHostEnvelope request) =>
+        !_disposed && !_requiresReload && _pendingPatch is null && _document is not null &&
+        _pendingRefresh is { } refresh && request.RequestId == refresh.RequestId &&
+        request.DocumentId == refresh.DocumentId && refresh.DocumentId == _documentId &&
+        _document.Version == refresh.Version && _document.Checksum == refresh.Checksum &&
+        ReferenceEquals(refresh.Session, _viewModel.ActiveSession) && refresh.Session.Revision == refresh.Revision &&
+        refresh.Primary == refresh.Session.SelectedControl?.Id && refresh.Selection.SequenceEqual(refresh.Session.SelectedControlIds);
+
+    private Task RejectRefreshAsync(DesignerHostEnvelope request)
+    {
+        const string message = "Обновление компонентов отменено. Документ или выделение изменились. Локальные правки сохранены в редакторе.";
+        if (_pendingRefresh?.RequestId == request.RequestId)
+            SetStatus(message);
+        return SendErrorAsync(request, "PROJECT_CONTEXT_STALE", message);
     }
 
     private string _documentId = string.Empty;
@@ -185,6 +231,7 @@ public sealed partial class VsHostBridge : IDisposable
         {
             _connection?.Dispose();
             _connection = null;
+            _pendingRefresh = null;
             if(connected){_pendingPatch=null;_requiresReload=_document is not null;}
             if (!_disposed)
                 SetStatus(_viewModel.HasUnsavedChanges
@@ -215,6 +262,7 @@ public sealed partial class VsHostBridge : IDisposable
 
             case DesignerHostMessageTypes.OpenDocument:
             case DesignerHostMessageTypes.ReloadDocument:
+            case DesignerHostMessageTypes.ProjectRefreshDocument:
                 var document = _connection?.GetPayload<OpenDocumentPayload>(message);
                 if (document is null)
                 {
@@ -228,7 +276,16 @@ public sealed partial class VsHostBridge : IDisposable
                 }
                 if (message.MessageType == DesignerHostMessageTypes.ReloadDocument)
                     Log("VSHOST_DOCUMENT_RELOAD", $"document={message.DocumentId}");
-                await OpenDocumentAsync(message.DocumentId, document, message);
+                try
+                {
+                    await OpenDocumentAsync(message.DocumentId, document, message);
+                }
+                finally
+                {
+                    if (message.MessageType == DesignerHostMessageTypes.ProjectRefreshDocument &&
+                        message.RequestId == _pendingRefresh?.RequestId)
+                        _pendingRefresh = null;
+                }
                 break;
 
             case DesignerHostMessageTypes.DocumentChanged:
@@ -243,6 +300,15 @@ public sealed partial class VsHostBridge : IDisposable
 
             case DesignerHostMessageTypes.Error:
                 var error = _connection?.GetPayload<ErrorPayload>(message);
+                if (error?.Code == "PROJECT_REFRESH_FAILED")
+                {
+                    if (message.DocumentId == _documentId && message.RequestId == _pendingRefresh?.RequestId)
+                    {
+                        _pendingRefresh = null;
+                        SetStatus(error.Message);
+                    }
+                    return;
+                }
                 if (error is not null && message.DocumentId == _documentId
                     && (_pendingPatch is null || message.RequestId == _pendingPatch.RequestId))
                 {
@@ -256,6 +322,7 @@ public sealed partial class VsHostBridge : IDisposable
                 if (message.DocumentId != _documentId)
                     return;
                 _document = null;
+                _pendingRefresh = null;
                 _documentId = string.Empty;
                 _pendingPatch = null;
                 _requiresReload=true;
@@ -280,6 +347,12 @@ public sealed partial class VsHostBridge : IDisposable
 
     private async Task OpenDocumentAsync(string documentId, OpenDocumentPayload document, DesignerHostEnvelope request)
     {
+        var refresh = request.MessageType == DesignerHostMessageTypes.ProjectRefreshDocument;
+        if (refresh && (!IsCurrentRefresh(request) || document.FilePath != _document!.FilePath))
+        {
+            await RejectRefreshAsync(request);
+            return;
+        }
         var calculatedChecksum = DesignerHostProtocol.ComputeChecksum(document.Text);
         Log("VSHOST_OPEN_DOCUMENT_RECEIVED", $"documentId={documentId}; version={document.Version}; textLength={document.Text.Length}; checksum={document.Checksum}; calculatedChecksum={calculatedChecksum}");
         if (_pendingPatch is not null)
@@ -304,7 +377,7 @@ public sealed partial class VsHostBridge : IDisposable
         {
             // Workspace snapshots also contain projection state. Check actual
             // source edits, including scalar edits ahead of snapshot notification.
-            if (request.MessageType != DesignerHostMessageTypes.ReloadDocument
+            if (!refresh && request.MessageType != DesignerHostMessageTypes.ReloadDocument
                 && _viewModel.IsAxamlRoundTripDocument && HasUnappliedSourceChanges())
             {
                 const string message = "В Designer есть неприменённые изменения. Сначала выполните Apply к исходному документу либо явный Reload из Visual Studio.";
@@ -330,9 +403,11 @@ public sealed partial class VsHostBridge : IDisposable
                 }, _cancellation.Token);
                 if (_disposed || _pendingPatch != null || !ReferenceEquals(activeDocument, _document)
                     || !ReferenceEquals(activeSession, _viewModel.ActiveSession) || revision != activeSession.Revision
-                    || request.MessageType != DesignerHostMessageTypes.ReloadDocument && HasUnappliedSourceChanges())
+                    || !refresh && request.MessageType != DesignerHostMessageTypes.ReloadDocument && HasUnappliedSourceChanges())
                 {
-                    if (!_disposed)
+                    if (!_disposed && refresh)
+                        await RejectRefreshAsync(request);
+                    else if (!_disposed)
                         await SendErrorAsync(request, "PROJECT_CONTEXT_STALE", "Документ изменился при обнаружении компонентов. Откройте его заново после применения правок.");
                     return;
                 }
@@ -347,11 +422,22 @@ public sealed partial class VsHostBridge : IDisposable
                 return;
             }
 
-            await Dispatcher.UIThread.InvokeAsync(() =>
+            var loaded = await Dispatcher.UIThread.InvokeAsync(() =>
             {
+                // No yield between the final check and replacing the session. A clean Undo
+                // can still leave a new Redo branch, so dirty alone is insufficient.
+                if (refresh && (!IsCurrentRefresh(request) || HasPendingDocumentChanges()))
+                    return false;
+                _pendingRefresh = null;
                 _viewModel.LoadAxamlImportedDocument(result, document.FilePath);
                 _window.Title = $"Avalonia UI Visual Designer - {System.IO.Path.GetFileName(document.FilePath)} - Visual Studio bridge";
+                return true;
             });
+            if (!loaded)
+            {
+                await RejectRefreshAsync(request);
+                return;
+            }
 
             Log("AXAML_SESSION_REOPEN", $"oldVersion={_document?.Version}; newVersion={document.Version}; oldChecksum={_document?.Checksum}; receivedChecksum={document.Checksum}; calculatedChecksum={calculatedChecksum}");
             _document = document;
@@ -523,6 +609,7 @@ public sealed partial class VsHostBridge : IDisposable
         if (_disposed)
             return;
         _disposed = true;
+        _pendingRefresh = null;
         _window.HasPendingDocumentChanges = null;
         _cancellation.Cancel();
         _connection?.Dispose();

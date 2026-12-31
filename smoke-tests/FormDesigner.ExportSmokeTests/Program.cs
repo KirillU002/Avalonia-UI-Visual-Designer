@@ -156,6 +156,7 @@ internal static partial class Program
         if (args.Contains("--beta-readiness-checks")) return RunBetaReadinessChecks();
         if (args.Contains("--beta-workflow")) return RunBetaWorkflow();
         if (args is ["--close-checks", var closeFolder]) return RunClosingChecks(closeFolder);
+        if (args is ["--project-refresh-checks", var refreshFolder]) return RunProjectRefreshChecks(refreshFolder);
         if (args is ["--settings-help-checks", var themeFolder]) return RunSettingsHelpChecks(themeFolder);
         if (args.Contains("--beta-performance")) return RunBetaPerformance();
         if (args.Contains("--grid-first-checks")) return RunGridFirstChecks();

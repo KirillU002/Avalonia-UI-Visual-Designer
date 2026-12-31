@@ -156,22 +156,28 @@ internal sealed class OpenInAvaloniaDesignerCommand
         await _bridge.SendPatchAppliedAsync(request.RequestId, applied.DocumentId, applied);
     }
 
-    private async Task ReloadFromVisualStudioAsync()
+    private async Task ReloadFromVisualStudioAsync(DesignerHostEnvelope request)
     {
-        await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(_package.DisposalToken);
-        var bufferResult = await GetDocumentBufferAsync();
-        var captureError = string.Empty;
-        if (bufferResult.Buffer is null
-            || !bufferResult.Buffer.TryCaptureAxaml(_snapshot?.FilePath, out var snapshot, out captureError))
-        {
-            Log($"VSIX_RELOAD_FAILED {(bufferResult.Buffer is null ? bufferResult.Error : captureError)}");
-            return;
-        }
-
         try
         {
-            await _bridge.ReloadDocumentAsync(snapshot);
-            _snapshot = snapshot;
+            await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync(_package.DisposalToken);
+            var bufferResult = await GetDocumentBufferAsync();
+            var captureError = string.Empty;
+            var current = _snapshot;
+            if (current is null || current.DocumentId != request.DocumentId)
+                return;
+            if (bufferResult.Buffer is null
+                || !bufferResult.Buffer.TryCaptureAxaml(current.FilePath, out var snapshot, out captureError))
+            {
+                Log($"VSIX_RELOAD_FAILED {(bufferResult.Buffer is null ? bufferResult.Error : captureError)}");
+                if (request.MessageType == DesignerHostMessageTypes.ProjectRefreshRequested)
+                    await _bridge.SendProjectRefreshFailureAsync(request);
+                return;
+            }
+
+            await _bridge.ReloadDocumentAsync(snapshot, request);
+            if (_snapshot?.DocumentId == snapshot.DocumentId && _snapshot.Version < snapshot.Version)
+                _snapshot = snapshot;
         }
         catch (Exception ex)
         {

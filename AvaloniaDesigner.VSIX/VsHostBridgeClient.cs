@@ -27,7 +27,7 @@ internal sealed class VsHostBridgeClient : IDisposable
     public VsHostBridgeClient(AsyncPackage package) => _package = package;
 
     public event Func<DesignerHostEnvelope, ApplyDesignerPatchPayload, Task>? PatchReceived;
-    public event Func<Task>? ReloadRequested;
+    public event Func<DesignerHostEnvelope, Task>? ReloadRequested;
     public event Action<string>? Log;
     public event Action? Disconnected;
 
@@ -98,13 +98,22 @@ internal sealed class VsHostBridgeClient : IDisposable
             ?? throw new InvalidOperationException("VsHost did not return DocumentOpened payload.");
     }
 
-    public async Task ReloadDocumentAsync(VsDocumentSnapshot snapshot)
+    public async Task ReloadDocumentAsync(VsDocumentSnapshot snapshot, DesignerHostEnvelope request)
     {
-        await EnsureConnectedAsync().ConfigureAwait(false);
+        if (snapshot.DocumentId != request.DocumentId)
+            throw new InvalidOperationException("Запрошенный документ Visual Studio изменился.");
+        var type = request.MessageType switch
+        {
+            DesignerHostMessageTypes.ProjectRefreshRequested => DesignerHostMessageTypes.ProjectRefreshDocument,
+            DesignerHostMessageTypes.ReloadRequested => DesignerHostMessageTypes.ReloadDocument,
+            _ => throw new InvalidOperationException("Unknown reload request.")
+        };
         Log?.Invoke($"IPC_RELOAD_DOCUMENT_SEND documentId={snapshot.DocumentId}; version={snapshot.Version}; textLength={snapshot.Text.Length}; checksum={snapshot.Checksum}");
-        var response = await SendRequestAsync(DesignerHostMessageTypes.ReloadDocument, snapshot.DocumentId, ToOpenDocument(snapshot)).ConfigureAwait(false);
+        var response = await SendRequestAsync(type, snapshot.DocumentId, ToOpenDocument(snapshot), request.RequestId).ConfigureAwait(false);
         if (response.MessageType == DesignerHostMessageTypes.Error)
             throw new InvalidOperationException(_connection!.GetPayload<ErrorPayload>(response)?.Message ?? "AXAML reload failed.");
+        if (response.MessageType != DesignerHostMessageTypes.DocumentOpened || response.DocumentId != snapshot.DocumentId)
+            throw new InvalidOperationException("Unexpected reload acknowledgement.");
     }
 
     private static OpenDocumentPayload ToOpenDocument(VsDocumentSnapshot snapshot) => new()
@@ -119,10 +128,11 @@ internal sealed class VsHostBridgeClient : IDisposable
         ProjectContext = snapshot.Project?.ProjectContext
     };
 
-    private async Task<DesignerHostEnvelope> SendRequestAsync<TPayload>(string messageType, string documentId, TPayload payload)
+    private async Task<DesignerHostEnvelope> SendRequestAsync<TPayload>(string messageType, string documentId, TPayload payload,
+        string? requestId = null)
     {
         var connection = _connection ?? throw new InvalidOperationException("VsHost is not connected.");
-        var requestId = Guid.NewGuid().ToString("N");
+        requestId ??= Guid.NewGuid().ToString("N");
         var completion = new TaskCompletionSource<DesignerHostEnvelope>(TaskCreationOptions.RunContinuationsAsynchronously);
         if (!_pending.TryAdd(requestId, completion))
             throw new InvalidOperationException("Could not create IPC request.");
@@ -162,11 +172,11 @@ internal sealed class VsHostBridgeClient : IDisposable
                     continue;
                 }
 
-                if (string.Equals(envelope.MessageType, DesignerHostMessageTypes.ReloadRequested, StringComparison.Ordinal))
+                if (envelope.MessageType is DesignerHostMessageTypes.ReloadRequested or DesignerHostMessageTypes.ProjectRefreshRequested)
                 {
                     var reload = ReloadRequested;
                     if (reload is not null)
-                        _ = reload();
+                        _ = reload(envelope);
                     continue;
                 }
             }
@@ -220,6 +230,9 @@ internal sealed class VsHostBridgeClient : IDisposable
             Text = snapshot.Text
         }, _cancellation.Token);
     }
+
+    public Task SendProjectRefreshFailureAsync(DesignerHostEnvelope request) =>
+        SendErrorAsync(request, "PROJECT_REFRESH_FAILED", "Не удалось получить AXAML из Visual Studio. Компоненты не обновлены.");
 
     private Task SendErrorAsync(DesignerHostEnvelope request, string code, string message, string details = "") =>
         _connection?.SendAsync(DesignerHostMessageTypes.Error, request.RequestId, request.DocumentId, new ErrorPayload

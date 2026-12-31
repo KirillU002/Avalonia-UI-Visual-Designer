@@ -37,6 +37,9 @@ public static class DesignerHostMessageTypes
     public const string DocumentChanged = "DocumentChanged";
     public const string ReloadDocument = "ReloadDocument";
     public const string ReloadRequested = "ReloadRequested";
+    // Unlike explicit Reload, a component refresh must never discard local edits.
+    public const string ProjectRefreshRequested = "ProjectRefreshRequested";
+    public const string ProjectRefreshDocument = "ProjectRefreshDocument";
     public const string CloseDocument = "CloseDocument";
     public const string HostShutdown = "HostShutdown";
     public const string Error = "Error";
