@@ -231,8 +231,10 @@ internal sealed class VsHostBridgeClient : IDisposable
         }, _cancellation.Token);
     }
 
-    public Task SendProjectRefreshFailureAsync(DesignerHostEnvelope request) =>
-        SendErrorAsync(request, "PROJECT_REFRESH_FAILED", "Не удалось получить AXAML из Visual Studio. Компоненты не обновлены.");
+    public Task SendSnapshotFailureAsync(DesignerHostEnvelope request) =>
+        request.MessageType == DesignerHostMessageTypes.ReloadRequested
+            ? SendErrorAsync(request, "RELOAD_FAILED", "Не удалось получить AXAML из Visual Studio. Перезагрузка отменена.")
+            : SendErrorAsync(request, "PROJECT_REFRESH_FAILED", "Не удалось получить AXAML из Visual Studio. Компоненты не обновлены.");
 
     private Task SendErrorAsync(DesignerHostEnvelope request, string code, string message, string details = "") =>
         _connection?.SendAsync(DesignerHostMessageTypes.Error, request.RequestId, request.DocumentId, new ErrorPayload

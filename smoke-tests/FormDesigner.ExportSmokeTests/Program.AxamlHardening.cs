@@ -190,10 +190,22 @@ internal static partial class Program
             await client.ConnectAsync(cancellation.Token);
             using var connection = new NamedPipeProtocolConnection(client);
             const string id = "unsaved-buffer.axaml";
+            async Task<string> RequestReload()
+            {
+                // Match the VSIX receive loop. An unbuffered pipe cannot finish sending
+                // the request while the test client waits for that send before reading.
+                var incoming = connection.ReceiveAsync(cancellation.Token);
+                await Dispatcher.UIThread.InvokeAsync(bridge.RequestReloadAsync);
+                var request = await incoming;
+                if (request?.MessageType != DesignerHostMessageTypes.ReloadRequested || request.DocumentId != id)
+                    throw new InvalidOperationException("Missing explicit AXAML reload request.");
+                return request.RequestId;
+            }
             var source = ComplexSource().Replace("Text=\"Hello\"", "Text=\"Unsaved VS text\"");
             async Task Open(string text, long version, string messageType = DesignerHostMessageTypes.OpenDocument)
             {
-                await connection.SendAsync(messageType, "open" + version, id, CreateVsHostOpenDocumentPayload(text, version), cancellation.Token);
+                var requestId = messageType == DesignerHostMessageTypes.ReloadDocument ? await RequestReload() : "open" + version;
+                await connection.SendAsync(messageType, requestId, id, CreateVsHostOpenDocumentPayload(text, version), cancellation.Token);
                 var response = await connection.ReceiveAsync(cancellation.Token);
                 if (response?.MessageType != DesignerHostMessageTypes.DocumentOpened)
                     throw new InvalidOperationException($"IPC open failed: {response?.Payload}");
@@ -254,7 +266,7 @@ internal static partial class Program
                     throw new InvalidOperationException("Reload did not establish an AXAML baseline.");
             });
             var stale = CreateVsHostOpenDocumentPayload(source, 1);
-            await connection.SendAsync(DesignerHostMessageTypes.ReloadDocument, "stale", id, stale, cancellation.Token);
+            await connection.SendAsync(DesignerHostMessageTypes.ReloadDocument, await RequestReload(), id, stale, cancellation.Token);
             var rejected = (await connection.ReceiveAsync(cancellation.Token))!;
             if (rejected.MessageType != DesignerHostMessageTypes.Error
                 || connection.GetPayload<ErrorPayload>(rejected)!.Code != "SOURCE_VERSION_CONFLICT")

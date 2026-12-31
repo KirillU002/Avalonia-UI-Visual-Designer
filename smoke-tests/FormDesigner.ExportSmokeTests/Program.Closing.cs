@@ -40,7 +40,7 @@ internal static partial class Program
         WaitForClosingState(() => !dialog.IsVisible, "Button did not dismiss prompt: " + caption);
     }
 
-    private static void ClickWindowControl(Window dialog, Control control)
+    private static void ClickWindowControl(Window dialog, Control control, bool leaveWindow = false)
     {
         var point = control.TranslatePoint(new Point(control.Bounds.Width / 2, control.Bounds.Height / 2), dialog)!.Value;
         WaitForClosingState(() => dialog.InputHitTest(point) is Visual target &&
@@ -52,13 +52,20 @@ internal static partial class Program
         using var pointer = new Avalonia.Input.Pointer(42, PointerType.Mouse, true);
         var mouse = (IInputDevice)Activator.CreateInstance(typeof(MouseDevice), flags, null, new object[] { pointer }, null)!;
         var input = (Action<RawInputEventArgs>)typeof(Avalonia.Platform.ITopLevelImpl).GetProperty("Input")!.GetValue(dialog.PlatformImpl)!;
-        foreach (var down in new[] { true, false })
+        void Send(RawPointerEventType type, ulong timestamp, RawInputModifiers modifiers) =>
             input((RawInputEventArgs)Activator.CreateInstance(typeof(RawPointerEventArgs), flags, null, new object[]
             {
-                mouse, down ? 1000UL : 1050UL, dialog,
-                down ? RawPointerEventType.LeftButtonDown : RawPointerEventType.LeftButtonUp,
-                point, down ? RawInputModifiers.LeftMouseButton : RawInputModifiers.None
+                mouse, timestamp, dialog, type, point, modifiers
             }, null)!);
+        Send(RawPointerEventType.LeftButtonDown, 1000, RawInputModifiers.LeftMouseButton);
+        Send(RawPointerEventType.LeftButtonUp, 1050, RawInputModifiers.None);
+        if (leaveWindow)
+        {
+            // Each toolbar click owns a temporary mouse. End its hover before disposing
+            // the pointer, while the window and its compositor are still alive.
+            Send(RawPointerEventType.LeaveWindow, 1060, RawInputModifiers.None);
+            RequireCapability(!control.IsPointerOver, "Temporary mouse still hovering over the toolbar");
+        }
     }
 
     private static int RunClosingChecks(string folder)

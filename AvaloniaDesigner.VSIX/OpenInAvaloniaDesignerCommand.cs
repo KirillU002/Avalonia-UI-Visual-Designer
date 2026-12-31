@@ -170,8 +170,7 @@ internal sealed class OpenInAvaloniaDesignerCommand
                 || !bufferResult.Buffer.TryCaptureAxaml(current.FilePath, out var snapshot, out captureError))
             {
                 Log($"VSIX_RELOAD_FAILED {(bufferResult.Buffer is null ? bufferResult.Error : captureError)}");
-                if (request.MessageType == DesignerHostMessageTypes.ProjectRefreshRequested)
-                    await _bridge.SendProjectRefreshFailureAsync(request);
+                await _bridge.SendSnapshotFailureAsync(request);
                 return;
             }
 

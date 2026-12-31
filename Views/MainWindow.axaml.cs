@@ -10699,12 +10699,16 @@ public partial class MainWindow : Window
             $"Interaction Trace copied: {VM.InteractionTraceEntries.Count} events.");
     }
 
-    private async Task<bool> EnsureUnsavedChangesHandledAsync()
+    private Task<bool> EnsureUnsavedChangesHandledAsync() => ConfirmDocumentChangeAsync(forReload: false);
+
+    protected async Task<bool> ConfirmDocumentChangeAsync(bool forReload)
     {
         if (DataContext is not MainWindowViewModel || !HasChangesToConfirm())
             return true;
 
         var scope = CaptureDocumentSaveScope();
+        var revision = scope.Session.Revision;
+        var before = forReload ? VM.CaptureLiveDocumentSnapshot() : null;
         VM.LogWorkspace(WorkspaceLogLevel.Info, MainWindowViewModel.OutputCategoryDiagnostics, "HOST_DIALOG_REQUEST", "kind=UnsavedChanges");
         var decision = await _hostServices.Dialogs.ShowAsync(new DesignerDialogRequest(
             DesignerDialogKind.UnsavedChanges,
@@ -10712,6 +10716,9 @@ public partial class MainWindow : Window
             VM.CurrentDocumentDisplayName));
         VM.LogWorkspace(WorkspaceLogLevel.Info, MainWindowViewModel.OutputCategoryDiagnostics, "HOST_DIALOG_RESULT", $"kind=UnsavedChanges; result={decision}");
         if (!IsSaveWorkspaceCurrent(scope)) return false;
+        if (forReload && (!IsSaveDocumentCurrent(scope) || scope.Session.Revision != revision ||
+            before != VM.CaptureLiveDocumentSnapshot()))
+            return false;
         return decision switch
         {
             DesignerDialogResult.Save => await SaveCurrentDocumentAsync() && IsSaveWorkspaceCurrent(scope) && !VM.HasUnsavedWorkspaceChanges,

@@ -33,7 +33,7 @@ public sealed class VsHostWindow : MainWindow
             Content = "Перезагрузить из Visual Studio",
             Classes = { "toolbar-button" }
         };
-        reloadButton.Click += (_, _) => ReloadRequested?.Invoke(this, EventArgs.Empty);
+        reloadButton.Click += (_, _) => ReloadHostDocument();
         var refreshComponents = new Button { Content = "Обновить компоненты", Classes = { "toolbar-button" } };
         refreshComponents.Click += (_, _) => ProjectRefreshRequested?.Invoke(this, EventArgs.Empty);
         var detailsButton = new Button { Content = "Подробнее", Classes = { "toolbar-button" } };
@@ -85,7 +85,18 @@ public sealed class VsHostWindow : MainWindow
         return Task.FromResult(false);
     }
 
-    protected override void ReloadHostDocument() => ReloadRequested?.Invoke(this, EventArgs.Empty);
+    protected override async void ReloadHostDocument()
+    {
+        try
+        {
+            if (await ConfirmDocumentChangeAsync(forReload: true) && IsVisible)
+                ReloadRequested?.Invoke(this, EventArgs.Empty);
+        }
+        catch (Exception ex)
+        {
+            SetBridgeStatus($"Не удалось подтвердить перезагрузку AXAML: {ex.Message}");
+        }
+    }
 
     public void SetBridgeStatus(string text)
     {

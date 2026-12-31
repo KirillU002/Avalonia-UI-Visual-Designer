@@ -26,7 +26,26 @@ internal static partial class Program
         catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
     }
 
-    private static void VerifyProjectRefresh(string folder, string scenario)
+    private static int RunExplicitReloadChecks(string folder)
+    {
+        Directory.CreateDirectory(folder);
+        var failures = 0;
+        foreach (var scenario in new[]
+        {
+            "Edited", "Undone", "Selection", "Clean", "CleanWithProject", "Superseded", "NewestFirst",
+            "WrongSource", "Switch", "DirtySwitch", "Save", "CancelDiscard", "PendingApply", "AfterAck",
+            "CaptureFailed", "ReloadCancel", "ReloadSave", "Discard", "EditAfterDiscard", "EditDuringDialog",
+            "AckDuringReload", "MissingAck", "PendingNewEdit", "WrongIntent", "ChangedBeforeSnapshot",
+            "LateError", "RecoveryBeforeSnapshot"
+        })
+        {
+            try { VerifyProjectRefresh(folder, scenario, reload: true); }
+            catch (Exception ex) { failures++; Console.Error.WriteLine($"FAIL EXPLICIT_RELOAD_{scenario} {ex}"); }
+        }
+        return failures == 0 ? 0 : 1;
+    }
+
+    private static void VerifyProjectRefresh(string folder, string scenario, bool reload = false)
     {
         const string source = "<Window xmlns='https://github.com/avaloniaui'><Grid Name='Host'><!--keep--><TextBlock Name='Label' Text='Before'/></Grid></Window>";
         var path = Path.GetFullPath(Path.Combine(folder, scenario + ".axaml"));
@@ -75,36 +94,38 @@ internal static partial class Program
             void Click(string caption)
             {
                 window.UpdateLayout();
-                ClickWindowControl(window, window.GetVisualDescendants().OfType<Button>().Single(b => Equals(b.Content, caption)));
+                ClickWindowControl(window, window.GetVisualDescendants().OfType<Button>().Single(b => Equals(b.Content, caption)),
+                    leaveWindow: true);
             }
-            DesignerHostEnvelope Request(bool reload = false)
+            DesignerHostEnvelope Request(bool explicitReload = false, bool discard = false)
             {
-                Click(reload ? "Перезагрузить из Visual Studio" : "Обновить компоненты");
+                Click(explicitReload ? "Перезагрузить из Visual Studio" : "Обновить компоненты");
+                if (discard) ClickCloseDecision(window, "Не сохранять");
                 var read = requests.Reader.ReadAsync(cancel.Token).AsTask();
                 Pump(read);
-                var expected = reload ? DesignerHostMessageTypes.ReloadRequested : DesignerHostMessageTypes.ProjectRefreshRequested;
+                var expected = explicitReload ? DesignerHostMessageTypes.ReloadRequested : DesignerHostMessageTypes.ProjectRefreshRequested;
                 RequireCapability(read.Result.DocumentId == path && read.Result.MessageType == expected, "Wrong request intent or document");
                 return read.Result;
             }
-            void Edit()
+            void Edit(string value = "Local")
             {
                 vm.SelectSingleControl(Named4C(vm, "Label"));
-                vm.CommitPropertyGridTextEdit(GetPropertyGridRow(vm, "Text"), "Local");
+                vm.CommitPropertyGridTextEdit(GetPropertyGridRow(vm, "Text"), value);
                 vm.EndPropertyGridTextEdit();
                 RequireCapability(vm.HasUnsavedChanges && vm.ActiveSession.CanUndo, "Expected undoable edit");
             }
-            void Ack(long baseVersion)
+            void Ack(long baseVersion, string expected = "Local", string baselineText = source)
             {
                 var read = patches.Reader.ReadAsync(cancel.Token).AsTask();
                 Pump(read);
                 var (request, patch) = read.Result;
-                var baseline = Buffer(baseVersion);
+                var baseline = Buffer(baseVersion, baselineText);
                 RequireCapability(request.DocumentId == path && patch.ExpectedVersion == baseVersion &&
                     patch.ExpectedChecksum == baseline.Checksum && vm.HasUnsavedChanges && window.IsVisible, "Wrong patch baseline");
-                var text = source;
-                foreach (var edit in VsTextPatch.Validate(source, patch.Edits))
+                var text = baselineText;
+                foreach (var edit in VsTextPatch.Validate(baselineText, patch.Edits))
                     text = text.Remove(edit.Start, edit.Length).Insert(edit.Start, edit.NewText);
-                RequireCapability(text == source.Replace("Before", "Local"), "Unexpected patch or lost comment");
+                RequireCapability(text == source.Replace("Before", expected), "Unexpected patch or lost comment");
                 Pump(client.SendPatchAppliedAsync(request.RequestId, path, Buffer(baseVersion + 2, text)));
                 WaitForClosingState(() => !vm.HasUnsavedChanges, "Patch not acknowledged");
                 RequireCapability(!vm.CreateActiveAxamlPatch(text).HasChanges, "Wrong source after ACK");
@@ -118,12 +139,18 @@ internal static partial class Program
                 var undo = session.UndoSnapshots.ToArray();
                 var redo = session.RedoSnapshots.ToArray();
                 var text = Named4C(vm, "Label").Text;
+                void Trace(string phase) => Console.WriteLine($"{scenario} {phase}: {Named4C(vm, "Label").Text} " +
+                    $"rev={vm.ActiveSession.Revision} dirty={vm.HasUnsavedChanges} undo={vm.ActiveSession.UndoSnapshots.Count} " +
+                    $"redo={vm.ActiveSession.RedoSnapshots.Count} selected={vm.SelectedControl?.Id}");
+                Trace("before");
                 try
                 {
                     Pump(client.ReloadDocumentAsync(response, request));
-                    throw new Exception("Stale refresh accepted");
+                    throw new Exception("Stale " + request.MessageType + " accepted");
                 }
-                catch (InvalidOperationException ex) when (ex.Message.Contains("Обновление компонентов отменено")) { }
+                catch (InvalidOperationException ex) when (ex.Message.Contains(
+                    request.MessageType == DesignerHostMessageTypes.ReloadRequested ? "Перезагрузка отменена" : "Обновление компонентов отменено")) { }
+                finally { Trace("after"); }
                 RequireCapability(ReferenceEquals(vm.ActiveSession, session) && vm.HasUnsavedChanges == dirty &&
                     session.Revision == revision && selected == vm.SelectedControl?.Id &&
                     undo.SequenceEqual(session.UndoSnapshots) && redo.SequenceEqual(session.RedoSnapshots) &&
@@ -132,20 +159,140 @@ internal static partial class Program
 
             // Hold the VS response until after the UI operation, without depending on delays.
             if (scenario != "Selection") vm.SelectSingleControl(Named4C(vm, "Label"));
-            var pending = Request();
+            const string reloadCaption = "Перезагрузить из Visual Studio";
+            var prompt = scenario is "ReloadCancel" or "ReloadSave" or "EditDuringDialog";
+            var recovering = scenario is "AckDuringReload" or "MissingAck" or "PendingNewEdit" or "LateError";
+            var discard = recovering || scenario is "Discard" or "EditAfterDiscard";
+            if (prompt || discard) Edit();
+            if (recovering)
+            {
+                Click("Применить изменения");
+                WaitForClosingState(() => patches.Reader.TryPeek(out _), "Missing initial Apply");
+            }
+            // Unsolicited response also acts as a pipe barrier for cases which must send no reload.
+            var pending = prompt
+                ? new DesignerHostEnvelope { MessageType = DesignerHostMessageTypes.ReloadRequested, DocumentId = path }
+                : Request(reload, discard);
             var initial = vm.ActiveSession;
             var startRevision = initial.Revision;
-            if (scenario is "Clean" or "CleanWithProject" or "Superseded")
+            if (prompt)
+            {
+                Click(reloadCaption);
+                if (scenario == "EditDuringDialog")
+                {
+                    WaitForClosingState(() => window.OwnedWindows.Any(), "Missing reload confirmation");
+                    Edit("Later");
+                }
+                ClickCloseDecision(window, scenario switch
+                {
+                    "ReloadCancel" => "Отмена", "ReloadSave" => "Сохранить", _ => "Не сохранять"
+                });
+                if (scenario == "ReloadSave") Ack(1);
+                Reject(pending, Buffer(4));
+                RequireCapability(!requests.Reader.TryPeek(out _) && !patches.Reader.TryPeek(out _), "Unintended reload or patch");
+                if (scenario != "ReloadSave")
+                {
+                    RequireCapability(vm.HasUnsavedChanges && initial.CanUndo, "Unconfirmed edits discarded");
+                    Click("Применить изменения");
+                    Ack(1, scenario == "EditDuringDialog" ? "Later" : "Local");
+                }
+            }
+            else if (scenario == "RecoveryBeforeSnapshot")
+            {
+                Edit();
+                Click("Применить изменения");
+                var sent = patches.Reader.ReadAsync(cancel.Token).AsTask();
+                Pump(sent);
+                Pump(connection.SendAsync(DesignerHostMessageTypes.Error, sent.Result.Request.RequestId, path,
+                    new ErrorPayload { Code = "SOURCE_VERSION_CONFLICT", Message = "External edit" }, cancel.Token));
+                Reject(pending, Buffer(2));
+                vm.UndoCommand.Execute(null);
+                vm.BeginUndoBatch();
+                try
+                {
+                    Named4C(vm, "Label").Text = "Before commit";
+                    RequireCapability(!vm.HasUnsavedWorkspaceChanges, "Expected uncommitted scalar edit");
+                    Click(reloadCaption);
+                    WaitForClosingState(() => requests.Reader.TryPeek(out _) || window.OwnedWindows.Any(), "Reload did not react");
+                    RequireCapability(!requests.Reader.TryPeek(out _), "Recovery skipped confirmation for a live edit");
+                    ClickCloseDecision(window, "Отмена");
+                }
+                finally { vm.CommitUndoBatch(); }
+                RequireCapability(vm.HasUnsavedChanges && Named4C(vm, "Label").Text == "Before commit", "Recovery lost scalar edit");
+                window.Close();
+                ClickCloseDecision(window, "Не сохранять");
+            }
+            else if (recovering)
+            {
+                if (scenario == "AckDuringReload")
+                {
+                    Ack(1);
+                    Reject(pending, Buffer(4));
+                }
+                else
+                {
+                    RequireCapability(patches.Reader.TryRead(out var sent), "Apply lost");
+                    var actual = Buffer(3, source.Replace("Before", "Local"));
+                    if (scenario == "PendingNewEdit")
+                    {
+                        Edit("After submit");
+                        Reject(pending, actual);
+                        Click("Применить изменения");
+                        pending = Request(explicitReload: true, discard: true);
+                        RequireCapability(!patches.Reader.TryPeek(out _), "Uncertain patch replayed");
+                    }
+                    Pump(client.ReloadDocumentAsync(actual, pending));
+                    RequireCapability(!vm.HasUnsavedChanges && !vm.CreateActiveAxamlPatch(actual.Text).HasChanges &&
+                        Named4C(vm, "Label").Text == "Local", "Reload failed to recover the VS buffer");
+                    Edit("After recovery");
+                    if (scenario == "LateError")
+                        Pump(connection.SendAsync(DesignerHostMessageTypes.Error, sent.Request.RequestId, path,
+                            new ErrorPayload { Code = "PATCH_APPLY_FAILED", Message = "Late failure" }, cancel.Token));
+                    else
+                        Pump(client.SendPatchAppliedAsync(sent.Request.RequestId, path, actual));
+                    Reject(pending, Buffer(4));
+                    RequireCapability(vm.HasUnsavedChanges && Named4C(vm, "Label").Text == "After recovery", "Late ACK lost edit");
+                    Click("Применить изменения");
+                    RequireCapability(!window.GetVisualDescendants().OfType<TextBlock>().Any(x =>
+                        x.Text?.Contains("Состояние буфера не подтверждено") == true), "Late reply blocked the next Apply");
+                    Ack(3, "After recovery", actual.Text);
+                }
+            }
+            else if (scenario == "EditAfterDiscard")
+            {
+                Edit("New");
+                Reject(pending, Buffer(2));
+                vm.UndoCommand.Execute(null);
+                RequireCapability(Named4C(vm, "Label").Text == "Local", "Confirmed edit lost before response");
+                vm.RedoCommand.Execute(null);
+                Click("Применить изменения");
+                Ack(1, "New");
+            }
+            else if (scenario == "WrongIntent")
+            {
+                var fake = new DesignerHostEnvelope { RequestId = pending.RequestId, DocumentId = path,
+                    MessageType = DesignerHostMessageTypes.ProjectRefreshRequested };
+                Reject(fake, Buffer(3));
+            }
+            else if (scenario == "NewestFirst")
+            {
+                var second = Request(explicitReload: true);
+                Pump(client.ReloadDocumentAsync(Buffer(3, source.Replace("Before", "Newest")), second));
+                Reject(pending, Buffer(4));
+                RequireCapability(Named4C(vm, "Label").Text == "Newest", "Out-of-order reload replaced the accepted buffer");
+            }
+            else if (scenario is "Clean" or "CleanWithProject" or "Superseded" or "Discard")
             {
                 if (scenario == "Superseded")
                 {
-                    var newer = Request();
+                    var newer = Request(reload);
                     Reject(pending, Buffer(2));
                     pending = newer;
                 }
                 RequireCapability(vm.ActiveAxamlSourceDocument!.Recognition.ProjectControls.Count == 0, "Unexpected initial catalog");
                 Pump(client.ReloadDocumentAsync(Buffer(3), pending));
-                RequireCapability(!ReferenceEquals(initial, vm.ActiveSession) && !vm.HasUnsavedChanges, "Clean refresh lost");
+                RequireCapability(!ReferenceEquals(initial, vm.ActiveSession) && !vm.HasUnsavedChanges &&
+                    !vm.ActiveSession.CanUndo && Named4C(vm, "Label").Text == "Before", "Clean baseline lost");
                 if (scenario == "CleanWithProject")
                 {
                     var card = vm.ActiveAxamlSourceDocument!.Recognition.ProjectControls.Single(
@@ -180,7 +327,27 @@ internal static partial class Program
             }
             else
             {
-                Edit();
+                if (scenario == "ChangedBeforeSnapshot")
+                {
+                    vm.BeginUndoBatch();
+                    try
+                    {
+                        Named4C(vm, "Label").Text = "Local";
+                        RequireCapability(!vm.HasUnsavedChanges && initial.Revision == startRevision,
+                            "Expected an edit ahead of both revision and dirty");
+                        Reject(pending, Buffer(2));
+                    }
+                    finally { vm.CommitUndoBatch(); }
+                }
+                else
+                    Edit();
+                if (scenario == "DirtySwitch")
+                {
+                    var other = Buffer(2, source.Replace("Before", "Second"));
+                    other.DocumentId = other.FilePath = path + ".second.axaml";
+                    try { Pump(client.OpenDocumentAsync(other)); throw new Exception("Dirty switch accepted"); }
+                    catch (InvalidOperationException ex) when (ex.Message.Contains("неприменённые изменения")) { }
+                }
                 if (scenario == "Undone")
                 {
                     vm.UndoCommand.Execute(null);
@@ -192,7 +359,7 @@ internal static partial class Program
                 {
                     // A dirty refresh must not send anything. The next request must be the explicit reload.
                     Click("Обновить компоненты");
-                    var explicitRequest = Request(reload: true);
+                    var explicitRequest = Request(explicitReload: true, discard: true);
                     Pump(client.ReloadDocumentAsync(Buffer(3), explicitRequest));
                     RequireCapability(!vm.HasUnsavedChanges && Named4C(vm, "Label").Text == "Before", "Explicit reload failed");
                 }
@@ -203,7 +370,7 @@ internal static partial class Program
                     WaitForClosingState(() => patches.Reader.TryPeek(out _), "Patch did not reach the VS client");
                     if (scenario == "AfterAck") Ack(1);
                 }
-                if (scenario == "CaptureFailed") Pump(client.SendProjectRefreshFailureAsync(pending));
+                if (scenario == "CaptureFailed") Pump(client.SendSnapshotFailureAsync(pending));
                 Reject(pending, Buffer(4));
                 if (scenario == "Undone")
                 {
@@ -231,10 +398,11 @@ internal static partial class Program
             }
             if (window.IsVisible) window.Close();
             WaitForClosingState(() => !window.IsVisible, "Unexpected close prompt");
-            RequireCapability(File.ReadAllText(path) == source && !patches.Reader.TryPeek(out _), "Unexpected write or duplicate patch");
+            RequireCapability(File.ReadAllText(path) == source && !patches.Reader.TryPeek(out _) &&
+                !requests.Reader.TryPeek(out _), "Unexpected write, duplicate patch or extra request");
             client.Dispose();
             Pump(receive);
-            Console.WriteLine("PASS PROJECT_REFRESH_" + scenario);
+            Console.WriteLine((reload ? "PASS EXPLICIT_RELOAD_" : "PASS PROJECT_REFRESH_") + scenario);
         }
         finally
         {

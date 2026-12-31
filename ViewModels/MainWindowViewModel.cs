@@ -9479,6 +9479,9 @@ public partial class MainWindowViewModel : ObservableObject
         return _projectWorkspaceService.SerializeWorkspace(Workspace);
     }
 
+    // Observe edits that have not reached the history snapshot yet, without advancing Revision.
+    public string CaptureLiveDocumentSnapshot() => JsonSerializer.Serialize(CreateDocumentFileModel(), JsonOptions);
+
     public DesignerDocumentFileModel CreatePreviewDocumentSnapshot()
     {
         PersistActiveFormDocumentState(refreshProjectViews: false);

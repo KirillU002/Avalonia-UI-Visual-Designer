@@ -59,7 +59,9 @@ internal static partial class Program
             using var fixture = new Bridge4FFixture();
             var source = Source4F("First"); fixture.Open("first", source, 1);
             fixture.Vm.InsertAxamlControl("TextBox", Named4C(fixture.Vm, "First").Id, 0, 0);
-            RequireCapability(fixture.Open("first", source, 2, DesignerHostMessageTypes.ReloadDocument).MessageType == DesignerHostMessageTypes.DocumentOpened,
+            var reload = fixture.RequestReload();
+            RequireCapability(fixture.Send(DesignerHostMessageTypes.ReloadDocument, "first", CreateVsHostOpenDocumentPayload(source, 2),
+                requestId: reload.RequestId)!.MessageType == DesignerHostMessageTypes.DocumentOpened,
                 "Explicit reload did not recover");
             RequireCapability(!fixture.Vm.HasUnsavedChanges && Text4C(fixture.Vm) == source, "Reload did not reconcile exact source");
         });
@@ -193,6 +195,14 @@ internal static partial class Program
                 ? Send(kind, id, new DocumentChangedPayload { Text = text, Version = version, Checksum = DesignerHostProtocol.ComputeChecksum(text) })!
                 : Send(kind, id, CreateVsHostOpenDocumentPayload(text, version))!;
         public T? Payload<T>(DesignerHostEnvelope response) => _wire!.GetPayload<T>(response);
+        public DesignerHostEnvelope RequestReload()
+        {
+            Pump(_bridge.RequestReloadAsync());
+            _responseStream!.Position = _responseOffset;
+            var request = _wire!.ReceiveAsync().GetAwaiter().GetResult()!;
+            RequireCapability(request.MessageType == DesignerHostMessageTypes.ReloadRequested, "Missing reload request");
+            return request;
+        }
         public DesignerHostEnvelope Apply()
         {
             Pump(_bridge.ApplyAsync());
