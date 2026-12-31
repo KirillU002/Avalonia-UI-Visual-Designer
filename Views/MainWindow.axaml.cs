@@ -141,6 +141,7 @@ public partial class MainWindow : Window
     private bool _hasCheckedRecoveryOnStartup;
     private bool _isApplyingAppSettings;
     private bool _isCloseConfirmed;
+    private bool _hostClosePending;
     private bool _suppressRecoverySessionChangeHandling;
     // Until recovery is inspected, a draft can belong to another document.
     private bool _hasUnresolvedRecoveryDraft = true;
@@ -445,11 +446,18 @@ public partial class MainWindow : Window
         if (!_isCloseConfirmed)
         {
             e.Cancel = true;
-            if (!await EnsureUnsavedChangesHandledAsync())
-                return;
+            if (UsesHostDocumentBuffer && DataContext is MainWindowViewModel)
+            {
+                if (!await PrepareHostCloseAsync()) return;
+                _isCloseConfirmed = true;
+            }
+            else
+            {
+                if (!await EnsureUnsavedChangesHandledAsync()) return;
+                _isCloseConfirmed = true;
+                await SaveAppSettingsNowAsync();
+            }
 
-            _isCloseConfirmed = true;
-            await SaveAppSettingsNowAsync();
             TryDeleteCurrentRecoveryDraft();
             Close();
             return;
@@ -458,6 +466,25 @@ public partial class MainWindow : Window
         _autosaveTimer.Stop();
         _previewFilterRefreshTimer.Stop();
         _settingsSaveTimer.Stop();
+    }
+
+    private async Task<bool> PrepareHostCloseAsync()
+    {
+        if (_hostClosePending) return false;
+        _hostClosePending = true;
+        try
+        {
+            if (!await EnsureUnsavedChangesHandledAsync()) return false;
+            // Discard authorizes only the confirmed revision. Keep a second close
+            // from bypassing the check while the settings write is in flight.
+            var scope = CaptureDocumentSaveScope();
+            var revision = scope.Session.Revision;
+            var snapshot = VM.CaptureLiveDocumentSnapshot();
+            await SaveAppSettingsNowAsync();
+            return IsVisible && IsSaveDocumentCurrent(scope) && scope.Session.Revision == revision &&
+                snapshot == VM.CaptureLiveDocumentSnapshot();
+        }
+        finally { _hostClosePending = false; }
     }
 
     /// <summary>
@@ -10708,7 +10735,7 @@ public partial class MainWindow : Window
 
         var scope = CaptureDocumentSaveScope();
         var revision = scope.Session.Revision;
-        var before = forReload ? VM.CaptureLiveDocumentSnapshot() : null;
+        var before = forReload || UsesHostDocumentBuffer ? VM.CaptureLiveDocumentSnapshot() : null;
         VM.LogWorkspace(WorkspaceLogLevel.Info, MainWindowViewModel.OutputCategoryDiagnostics, "HOST_DIALOG_REQUEST", "kind=UnsavedChanges");
         var decision = await _hostServices.Dialogs.ShowAsync(new DesignerDialogRequest(
             DesignerDialogKind.UnsavedChanges,
@@ -10716,7 +10743,7 @@ public partial class MainWindow : Window
             VM.CurrentDocumentDisplayName));
         VM.LogWorkspace(WorkspaceLogLevel.Info, MainWindowViewModel.OutputCategoryDiagnostics, "HOST_DIALOG_RESULT", $"kind=UnsavedChanges; result={decision}");
         if (!IsSaveWorkspaceCurrent(scope)) return false;
-        if (forReload && (!IsSaveDocumentCurrent(scope) || scope.Session.Revision != revision ||
+        if (before is not null && (!IsSaveDocumentCurrent(scope) || scope.Session.Revision != revision ||
             before != VM.CaptureLiveDocumentSnapshot()))
             return false;
         return decision switch

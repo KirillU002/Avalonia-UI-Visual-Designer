@@ -1396,6 +1396,7 @@ public partial class MainWindowViewModel : ObservableObject
         ? "История пока пуста. Сделайте изменение на форме, и оно появится здесь."
         : $"Шаг {UndoRedoHistoryCurrentIndex + 1} из {UndoRedoHistoryTotalCount}. Undo: {_undoStack.Count}, Redo: {_redoStack.Count}.";
     public bool HasUnsavedChanges => _currentSnapshot != _savedSnapshot;
+    public bool IsUndoBatchActive => _undoBatchDepth > 0;
     public bool HasUnsavedWorkspaceChanges => HasUnsavedChanges || CurrentProject.Forms.Any(form => form.IsDirty);
     public string DirtyStateText => HasUnsavedChanges ? "Есть несохранённые изменения" : "Все изменения сохранены";
     public string WorkspaceDirtyStatusText => HasUnsavedWorkspaceChanges ? "Unsaved" : "Saved";

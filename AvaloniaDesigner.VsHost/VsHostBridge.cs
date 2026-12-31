@@ -331,13 +331,27 @@ public sealed partial class VsHostBridge : IDisposable
                 break;
 
             case DesignerHostMessageTypes.HostShutdown:
-                if (HasUnappliedSourceChanges() || _pendingPatch is not null)
+                if (MustKeepHostOpen())
                 {
-                    SetStatus("Visual Studio завершает соединение. Неприменённые изменения остаются в Designer; автоматическое закрытие отменено.");
+                    ReportShutdownCancelled();
                     return;
                 }
-                Dispose();
-                Dispatcher.UIThread.Post(_window.CloseForBridgeShutdown);
+                // Building the source patch updates the session. Capture its revision
+                // afterwards, and keep the bridge alive until the queued UI turn ends.
+                var session = _viewModel.ActiveSession;
+                var revision = session.Revision;
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    if (_disposed) return;
+                    if (!ReferenceEquals(session, _viewModel.ActiveSession) || session.Revision != revision ||
+                        MustKeepHostOpen())
+                    {
+                        ReportShutdownCancelled();
+                        return;
+                    }
+                    Dispose();
+                    _window.CloseForBridgeShutdown();
+                });
                 break;
 
             default:
@@ -465,26 +479,39 @@ public sealed partial class VsHostBridge : IDisposable
         }
     }
 
+    private bool MustKeepHostOpen() =>
+        _pendingRefresh is { ExplicitReload: true } || HasPendingDocumentChanges() ||
+        // With no matching VS baseline a live edit can precede the workspace dirty flag.
+        (_viewModel.IsAxamlRoundTripDocument && (_document is null || _viewModel.DocumentSessionId != _sessionId)
+            && HasUnappliedSourceChanges());
+
+    private void ReportShutdownCancelled() =>
+        SetStatus("Visual Studio завершает соединение. Документ остаётся в Designer. Автоматическое закрытие отменено.");
+
+    private bool HasLiveChanges()
+    {
+        try { return _viewModel.CaptureLiveDocumentSnapshot() != _viewModel.ActiveSession.CurrentSnapshot; }
+        catch (Exception error)
+        {
+            Log("VSHOST_SOURCE_CHANGE_CHECK_FAILED", error.ToString());
+            return true;
+        }
+    }
+
     private bool HasPendingDocumentChanges()
     {
         // Designer preferences (e.g. snapping) change the workspace snapshot but have
         // no representation in the VS buffer. Only trust a matching, acknowledged session.
         if (_pendingPatch is not null) return true;
+        // Reading a patch persists the active snapshot. Never advance the baseline
+        // of a gesture that has not yet registered its Undo entry.
+        if (_viewModel.IsUndoBatchActive && HasLiveChanges()) return true;
         if (_document is null || _viewModel.DocumentSessionId != _sessionId
             || !_viewModel.IsAxamlRoundTripDocument)
             return _viewModel.HasUnsavedWorkspaceChanges;
         // After a conflict the last VS baseline is not authoritative. An edit inside an
         // unfinished Undo batch can already be visible while the dirty flag is still false.
-        if (_requiresReload)
-        {
-            if (_viewModel.HasUnsavedWorkspaceChanges) return true;
-            try { return _viewModel.CaptureLiveDocumentSnapshot() != _viewModel.ActiveSession.CurrentSnapshot; }
-            catch (Exception error)
-            {
-                Log("VSHOST_SOURCE_CHANGE_CHECK_FAILED", error.ToString());
-                return true;
-            }
-        }
+        if (_requiresReload) return _viewModel.HasUnsavedWorkspaceChanges || HasLiveChanges();
         if (HasUnappliedSourceChanges()) return true;
         if (!_viewModel.HasUnsavedWorkspaceChanges) return false;
         if (_viewModel.CurrentProject.Forms.Any(f => f != _viewModel.ActiveFormDocument && f.IsDirty)) return true;
