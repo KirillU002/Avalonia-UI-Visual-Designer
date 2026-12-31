@@ -6,6 +6,7 @@ using Avalonia.Media.Imaging;
 using Avalonia.Styling;
 using Avalonia.VisualTree;
 using FormDesigner.DesignerSystem.Hosting;
+using FormDesigner.Models;
 using FormDesigner.Services;
 using FormDesigner.Views;
 using System.Diagnostics;
@@ -28,7 +29,11 @@ internal static partial class Program
     private static void ClickCloseDecision(MainWindow window, string caption)
     {
         WaitForClosingState(() => window.OwnedWindows.OfType<UnsavedChangesWindow>().Any(), "Missing prompt for " + caption);
-        var dialog = window.OwnedWindows.OfType<UnsavedChangesWindow>().Single();
+        ClickDialogAction(window.OwnedWindows.OfType<UnsavedChangesWindow>().Single(), caption);
+    }
+
+    private static void ClickDialogAction(Window dialog, string caption)
+    {
         dialog.UpdateLayout();
         var button = dialog.GetVisualDescendants().OfType<Button>().Single(b => Equals(b.Content, caption));
         var point = button.TranslatePoint(new Point(button.Bounds.Width / 2, button.Bounds.Height / 2), dialog)!.Value;
@@ -65,10 +70,83 @@ internal static partial class Program
             }
             app.RequestedThemeVariant = ThemeVariant.Dark;
             VerifyVsHostClosing(folder);
+            foreach (var theme in new[] { ThemeVariant.Dark, ThemeVariant.Light })
+            {
+                app.RequestedThemeVariant = theme;
+                VerifyFileDialogs(folder, theme);
+            }
             return 0;
         }
         catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
         finally { app.RequestedThemeVariant = previousTheme; }
+    }
+
+    private static void VerifyFileDialogs(string folder, ThemeVariant theme)
+    {
+        const string file = "Sample.formdesigner.json";
+        var backup = new BackupFileModel { DisplayName = "Sample", FilePath = file + ".bak", SizeBytes = 1024 };
+        var draft = new RecoveryDraftFileModel { DocumentDisplayName = "Sample", DocumentPath = file };
+        var errors = new List<string>();
+        // Match MainWindow's light surface, even when the application follows a dark system theme.
+        var owner = new Window { ShowInTaskbar = false, RequestedThemeVariant = ThemeVariant.Light, Width = 640, Height = 420 };
+        owner.Show();
+        try
+        {
+            Check(new RecoveryWindow(draft), RecoveryDialogResult.OpenNormally, "Открыть обычный документ",
+                "Восстановить черновик", "Удалить recovery");
+            Check(new RecentFileUnavailableWindow(file), RecentFileUnavailableDialogResult.Keep, "Оставить", "Удалить из Recent");
+            Check(new BackupRestoreWindow(file, new[] { backup }), backup, "Восстановить выбранный", "Отмена");
+        }
+        finally { owner.Close(); }
+        RequireCapability(errors.Count == 0, string.Join(Environment.NewLine, errors));
+
+        void Check<T>(Window dialog, T expected, params string[] captions)
+        {
+            try
+            {
+                var result = dialog.ShowDialog<T>(owner);
+                NativeItemsUiWait(100);
+                var name = dialog.GetType().Name;
+                var actions = captions.Select(caption => dialog.GetVisualDescendants().OfType<Button>()
+                    .Single(b => Equals(b.Content, caption)));
+                var failures = CheckRenderedActions(dialog, Path.Combine(folder, $"{name}-{theme}.png"), actions);
+                errors.AddRange(failures);
+                ClickDialogAction(dialog, captions[0]);
+                WaitForClosingState(() => result.IsCompleted, name + " did not return a decision.");
+                RequireCapability(Equals(result.GetAwaiter().GetResult(), expected), name + " returned the wrong decision.");
+                if (failures.Count == 0) Console.WriteLine($"PASS FILE_DIALOG_{theme}_{name}");
+            }
+            finally { if (dialog.IsVisible) dialog.Close(); }
+        }
+    }
+
+    private static List<string> CheckRenderedActions(Window dialog, string frame, IEnumerable<Button> actions)
+    {
+        using var image = new RenderTargetBitmap(PixelSize.FromSize(dialog.ClientSize, 1));
+        image.Render(dialog);
+        image.Save(frame);
+        using var bitmap = SkiaSharp.SKBitmap.Decode(frame);
+        var errors = new List<string>();
+        // White-on-white Fluent buttons pass hit testing. Inspect text inside the button, excluding its border.
+        foreach (var button in actions)
+        {
+            var origin = button.TranslatePoint(default, dialog)!.Value;
+            var rect = new Rect(origin, button.Bounds.Size);
+            if (!new Rect(dialog.ClientSize).Contains(rect))
+            {
+                errors.Add($"{Path.GetFileName(frame)}: clipped '{button.Content}' at {rect}.");
+                continue;
+            }
+            var ink = 0;
+            for (int y = 4; y < button.Bounds.Height - 4; y++)
+            for (int x = 4; x < button.Bounds.Width - 4; x++)
+            {
+                var color = bitmap.GetPixel((int)origin.X + x, (int)origin.Y + y);
+                if (color is { Alpha: > 200, Red: < 120, Green: < 120, Blue: < 120 }) ink++;
+            }
+            if (ink <= 20) errors.Add($"{Path.GetFileName(frame)}: invisible action '{button.Content}'.");
+        }
+        return errors;
     }
 
     private static void VerifyStandaloneClosing(string folder, string scenario, ThemeVariant theme)
@@ -111,24 +189,9 @@ internal static partial class Program
             {
                 var dialog = window.OwnedWindows.OfType<UnsavedChangesWindow>().Single();
                 NativeItemsUiWait(100);
-                using var image = new RenderTargetBitmap(PixelSize.FromSize(dialog.ClientSize, 1));
-                image.Render(dialog);
-                var frame = Path.Combine(folder, $"prompt-{theme}.png");
-                image.Save(frame);
-                using var bitmap = SkiaSharp.SKBitmap.Decode(frame);
-                // A white-on-white Fluent button still passes hit testing. Check the rendered labels too.
-                foreach (var button in dialog.GetVisualDescendants().OfType<Button>())
-                {
-                    var origin = button.TranslatePoint(default, dialog)!.Value;
-                    var ink = 0;
-                    for (int y = 4; y < button.Bounds.Height - 4; y++)
-                    for (int x = 4; x < button.Bounds.Width - 4; x++)
-                    {
-                        var color = bitmap.GetPixel((int)origin.X + x, (int)origin.Y + y);
-                        if (color is { Alpha: > 200, Red: < 120, Green: < 120, Blue: < 120 }) ink++;
-                    }
-                    RequireCapability(ink > 20, $"Invisible prompt action '{button.Content}' in {theme}.");
-                }
+                var errors = CheckRenderedActions(dialog, Path.Combine(folder, $"prompt-{theme}.png"),
+                    dialog.GetVisualDescendants().OfType<Button>());
+                RequireCapability(errors.Count == 0, string.Join(Environment.NewLine, errors));
                 ClickCloseDecision(window, "Отмена");
                 RequireCapability(window.IsVisible && vm.HasUnsavedWorkspaceChanges && vm.Controls.Single().Text == "After"
                     && File.ReadAllBytes(path).SequenceEqual(bytes), "Cancel changed the project.");
