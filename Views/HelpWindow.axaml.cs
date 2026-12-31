@@ -22,6 +22,7 @@ public partial class HelpWindow : Window
     public HelpWindow()
     {
         InitializeComponent();
+        HelpLayoutGrid.SizeChanged += DialogLayout.RemeasureOverflowOnShrink;
         DataContext = new HelpWindowViewModel();
 
         Opened += HelpWindow_Opened;

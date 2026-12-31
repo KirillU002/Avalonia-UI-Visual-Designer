@@ -1,6 +1,7 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         x:Class="FormDesigner.Views.SettingsWindow"
+        RequestedThemeVariant="Light"
         Title="{Binding Texts.WindowTitle}"
         Width="980"
         Height="720"
@@ -60,6 +61,7 @@
   </Window.Styles>
 
   <Grid RowDefinitions="Auto,*,Auto"
+        x:Name="SettingsLayoutGrid"
         ClipToBounds="True">
     <Border Grid.Row="0"
             Background="#FFFFFF"

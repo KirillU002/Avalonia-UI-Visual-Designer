@@ -18,12 +18,13 @@ public partial class SettingsWindow : Window
     public SettingsWindow()
     {
         InitializeComponent();
+        SettingsLayoutGrid.SizeChanged += DialogLayout.RemeasureOverflowOnShrink;
         _saveSettingsAsync = () => Task.CompletedTask;
     }
 
     public SettingsWindow(MainWindowViewModel ownerViewModel, Func<Task> saveSettingsAsync, string settingsFilePath, string initialSectionId = "general")
+        : this()
     {
-        InitializeComponent();
         _saveSettingsAsync = saveSettingsAsync;
 
         var viewModel = new SettingsWindowViewModel(ownerViewModel, settingsFilePath);

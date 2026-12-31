@@ -36,9 +36,16 @@ internal static partial class Program
     {
         dialog.UpdateLayout();
         var button = dialog.GetVisualDescendants().OfType<Button>().Single(b => Equals(b.Content, caption));
-        var point = button.TranslatePoint(new Point(button.Bounds.Width / 2, button.Bounds.Height / 2), dialog)!.Value;
+        ClickWindowControl(dialog, button);
+        WaitForClosingState(() => !dialog.IsVisible, "Button did not dismiss prompt: " + caption);
+    }
+
+    private static void ClickWindowControl(Window dialog, Control control)
+    {
+        var point = control.TranslatePoint(new Point(control.Bounds.Width / 2, control.Bounds.Height / 2), dialog)!.Value;
         WaitForClosingState(() => dialog.InputHitTest(point) is Visual target &&
-            target.GetVisualAncestors().Prepend(target).Contains(button), $"Cannot hit {caption} at {point} in {dialog.ClientSize}");
+            target.GetVisualAncestors().Prepend(target).Contains(control),
+            $"Cannot hit {control} at {point} in {dialog.ClientSize}");
 
         // Route a real press/release through the native window's input root, including hit testing.
         const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance;
@@ -52,7 +59,6 @@ internal static partial class Program
                 down ? RawPointerEventType.LeftButtonDown : RawPointerEventType.LeftButtonUp,
                 point, down ? RawInputModifiers.LeftMouseButton : RawInputModifiers.None
             }, null)!);
-        WaitForClosingState(() => !dialog.IsVisible, "Button did not dismiss prompt: " + caption);
     }
 
     private static int RunClosingChecks(string folder)

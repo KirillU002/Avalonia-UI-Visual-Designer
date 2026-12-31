@@ -1,6 +1,7 @@
 <Window xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         x:Class="FormDesigner.Views.HelpWindow"
+        RequestedThemeVariant="Light"
         Title="Avalonia UI Visual Designer Help Center · Alpha 3.0"
         Width="1480"
         Height="900"
@@ -117,7 +118,7 @@
   </Window.Styles>
 
   <Border Classes="shell" Margin="10">
-    <Grid RowDefinitions="Auto,*">
+    <Grid RowDefinitions="Auto,*" x:Name="HelpLayoutGrid">
       <Border Padding="22"
               BorderBrush="#E2E8F0"
               BorderThickness="0,0,0,1">
@@ -201,6 +202,7 @@
                                      TextWrapping="Wrap" />
                           <TextBlock Text="{Binding Subtitle}"
                                      Classes="micro"
+                                     Foreground="#334155"
                                      MaxLines="2" />
                         </StackPanel>
                       </Grid>
@@ -313,10 +315,11 @@
                             <Button Width="18"
                                     Height="18"
                                     Padding="0"
-                                    Margin="3"
+                                    Margin="1,3"
                                     CornerRadius="9"
-                                    Background="#CBD5E1"
+                                    Background="#64748B"
                                     BorderThickness="0"
+                                    AutomationProperties.Name="{Binding Title}"
                                     Command="{Binding DataContext.SelectSlideCommand, RelativeSource={RelativeSource AncestorType=Window}}"
                                     CommandParameter="{Binding}" />
                           </DataTemplate>
