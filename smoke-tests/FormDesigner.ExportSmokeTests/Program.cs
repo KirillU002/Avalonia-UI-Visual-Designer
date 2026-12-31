@@ -153,6 +153,7 @@ internal static partial class Program
         if (args.Contains("--rc-package-checks")) return RunReleaseCandidatePackageChecks();
         if (args.Contains("--beta-readiness-checks")) return RunBetaReadinessChecks();
         if (args.Contains("--beta-workflow")) return RunBetaWorkflow();
+        if (args is ["--close-checks", var closeFolder]) return RunClosingChecks(closeFolder);
         if (args.Contains("--beta-performance")) return RunBetaPerformance();
         if (args.Contains("--grid-first-checks")) return RunGridFirstChecks();
         if (args.Contains("--grid-first-benchmark")) return RunGridFirstBenchmark(args.Contains("--before") ? "before" : "after");
@@ -9417,7 +9418,8 @@ Diagnostics:
         public TestDesignerClipboard Clipboard { get; }
         IDesignerClipboard IDesignerHostServices.Clipboard => Clipboard;
         public TestDesignerDialogService Dialogs { get; }
-        IDesignerDialogService IDesignerHostServices.Dialogs => Dialogs;
+        public IDesignerDialogService? NativeDialogs { get; init; }
+        IDesignerDialogService IDesignerHostServices.Dialogs => NativeDialogs ?? Dialogs;
         public TestDesignerFilePickerService FilePicker { get; }
         IDesignerFilePickerService IDesignerHostServices.FilePicker => FilePicker;
         public TestDesignerNotificationService Notifications { get; }

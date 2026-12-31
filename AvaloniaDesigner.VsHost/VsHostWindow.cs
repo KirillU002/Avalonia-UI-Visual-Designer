@@ -74,6 +74,10 @@ public sealed class VsHostWindow : MainWindow
     public event EventHandler? ReloadRequested;
     public event EventHandler? ProjectRefreshRequested;
 
+    internal Func<bool>? HasPendingDocumentChanges { get; set; }
+
+    protected override bool HasChangesToConfirm() => HasPendingDocumentChanges?.Invoke() ?? base.HasChangesToConfirm();
+
     protected override Task<bool> ApplyHostDocumentAsync()
     {
         ApplyRequested?.Invoke(this, EventArgs.Empty);

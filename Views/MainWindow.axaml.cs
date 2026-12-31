@@ -150,6 +150,7 @@ public partial class MainWindow : Window
     private readonly DesignerDocumentPersistence _documentPersistence;
     protected bool UsesHostDocumentBuffer => _documentPersistence == DesignerDocumentPersistence.HostBuffer;
     protected virtual Task<bool> ApplyHostDocumentAsync() => Task.FromResult(false);
+    protected virtual bool HasChangesToConfirm() => VM.HasUnsavedWorkspaceChanges;
     protected virtual void ReloadHostDocument() { }
 
     private sealed record SimpleInspectorEditContext(string ControlId, string PropertyName, string InitialText);
@@ -10700,7 +10701,7 @@ public partial class MainWindow : Window
 
     private async Task<bool> EnsureUnsavedChangesHandledAsync()
     {
-        if (DataContext is not MainWindowViewModel || !VM.HasUnsavedWorkspaceChanges)
+        if (DataContext is not MainWindowViewModel || !HasChangesToConfirm())
             return true;
 
         var scope = CaptureDocumentSaveScope();

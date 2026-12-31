@@ -1,9 +1,11 @@
 using Avalonia.Threading;
 using AvaloniaDesigner.Host.Protocol;
 using FormDesigner.DesignerSystem.AxamlRoundTrip;
+using FormDesigner.Models;
 using FormDesigner.ViewModels;
 using System;
 using System.Linq;
+using System.Text.Json.Nodes;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -36,6 +38,7 @@ public sealed partial class VsHostBridge : IDisposable
         _pipeName = string.IsNullOrWhiteSpace(pipeName)
             ? throw new ArgumentException("Pipe name is required.", nameof(pipeName))
             : pipeName;
+        _window.HasPendingDocumentChanges = HasPendingDocumentChanges;
     }
 
     public void Start()
@@ -371,6 +374,40 @@ public sealed partial class VsHostBridge : IDisposable
         }
     }
 
+    private bool HasPendingDocumentChanges()
+    {
+        // Designer preferences (e.g. snapping) change the workspace snapshot but have
+        // no representation in the VS buffer. Only trust a matching, acknowledged session.
+        if (_pendingPatch is not null) return true;
+        if (_document is null || _requiresReload || _viewModel.DocumentSessionId != _sessionId
+            || !_viewModel.IsAxamlRoundTripDocument)
+            return _viewModel.HasUnsavedWorkspaceChanges;
+        if (HasUnappliedSourceChanges()) return true;
+        if (!_viewModel.HasUnsavedWorkspaceChanges) return false;
+        if (_viewModel.CurrentProject.Forms.Any(f => f != _viewModel.ActiveFormDocument && f.IsDirty)) return true;
+
+        // An empty patch alone cannot rule out unsaved project data (e.g. BindingSources).
+        var session = _viewModel.ActiveSession;
+        if (string.IsNullOrEmpty(session.SavedSnapshot)) return true;
+        try
+        {
+            if (JsonNode.Parse(session.SavedSnapshot) is not JsonObject saved ||
+                JsonNode.Parse(session.CurrentSnapshot) is not JsonObject current) return true;
+            foreach (var key in new[] {
+                nameof(DesignerDocumentFileModel.IsGridSnapEnabled), nameof(DesignerDocumentFileModel.IsControlSnapEnabled),
+                nameof(DesignerDocumentFileModel.SnapStep), nameof(DesignerDocumentFileModel.SnapThreshold),
+                nameof(DesignerDocumentFileModel.IsCanvasSnappingEnabled), nameof(DesignerDocumentFileModel.IsDesignerGridVisible),
+                nameof(DesignerDocumentFileModel.IsSmartGuidesEnabled), nameof(DesignerDocumentFileModel.IsDistanceHintsEnabled)
+            })
+            {
+                saved.Remove(key);
+                current.Remove(key);
+            }
+            return !JsonNode.DeepEquals(saved, current);
+        }
+        catch (System.Text.Json.JsonException) { return true; }
+    }
+
     private bool HasUnappliedSourceChanges()
     {
         if (!_viewModel.IsAxamlRoundTripDocument)
@@ -486,6 +523,7 @@ public sealed partial class VsHostBridge : IDisposable
         if (_disposed)
             return;
         _disposed = true;
+        _window.HasPendingDocumentChanges = null;
         _cancellation.Cancel();
         _connection?.Dispose();
         _cancellation.Dispose();
