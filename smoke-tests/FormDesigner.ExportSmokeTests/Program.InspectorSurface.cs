@@ -27,6 +27,153 @@ internal static partial class Program
         return failures == 0 ? 0 : 1;
     }
 
+    private static int RunInspectorEditSurfaceChecks()
+    {
+        var failures = 0;
+        foreach (var scenario in new[] { "Width", "Text", "Clamp", "UndoBeforeFrame", "TwoEdits", "SameBatch",
+                     "ChangeSelection", "Grid", "Border", "Form", "Invalid", "OtherProperty", "EscapeBeforeFrame", "BlurThenEscape" })
+        {
+            try { CheckInspectorEditSurface(scenario); Console.WriteLine("PASS INSPECTOR_EDIT_" + scenario); }
+            catch (Exception ex) { failures++; Console.Error.WriteLine($"FAIL INSPECTOR_EDIT_{scenario} {ex}"); }
+        }
+        return failures == 0 ? 0 : 1;
+    }
+
+    private static void CheckInspectorEditSurface(string scenario)
+    {
+        var vm = GridFirstVm();
+        MainWindow window = null!;
+        window = new MainWindow(CreateClosingHost(() => window)) { DataContext = vm, ShowInTaskbar = false };
+        try
+        {
+            window.Show();
+            vm.CloseStartScreenCommand.Execute(null);
+            var document = DropSeed(30, scenario == "Grid" ? "ToolboxGrid" : "ToolboxCanvas");
+            var item = document.Controls[1];
+            item.Type = item.DescriptorId = "TextBox";
+            if (scenario == "Clamp") item.X = document.DesignWidth - 95;
+            if (scenario == "Border") document.Controls[2].Type = document.Controls[2].DescriptorId = "Border";
+            if (scenario == "Text") document.Controls[3].Type = document.Controls[3].DescriptorId = "DataGrid";
+            vm.LoadDocumentJson(JsonSerializer.Serialize(document));
+            var selected = Named4C(vm, "Item1");
+            var neighbor = Named4C(vm, "Item0");
+            var scheduled = typeof(MainWindow).GetField("_isDesignerRenderScheduled", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            void Flush()
+            {
+                Dispatcher.UIThread.RunJobs();
+                DropPumpUntil(() => !(bool)scheduled.GetValue(window)!, "Inspector edit surface");
+                DropFrame(window);
+            }
+            Border Wrapper(DesignControlModel model) => DropWrappers(window)[model.Id];
+            PropertyGridTextEditor Field(string key) => window.GetVisualDescendants().OfType<PropertyGridTextEditor>()
+                .Single(x => x.IsEffectivelyVisible && x.Row?.Key == key && x.Row.ContextControlId == vm.SelectedControl!.Id);
+            void Enter(string key, string value)
+            {
+                var field = Field(key);
+                EnterText(field, value);
+                InspectorKey(field, Key.Enter);
+            }
+            vm.SelectSingleControl(selected);
+            Flush();
+            var old = Wrapper(selected);
+            var other = Wrapper(neighbor);
+            var otherBounds = other.Bounds;
+            var index = ((Canvas)old.Parent!).Children.IndexOf(old);
+            var before = vm.CaptureLiveDocumentSnapshot();
+            var undo = vm.ActiveSession.UndoSnapshots.Count;
+            if (scenario == "Invalid")
+            {
+                var field = Field("Width");
+                EnterText(field, "oops");
+                InspectorKey(field, Key.Enter);
+                Flush();
+                RequireCapability(field.Text == "oops" && field.Row!.HasValidationError &&
+                    vm.CaptureLiveDocumentSnapshot() == before && vm.ActiveSession.UndoSnapshots.Count == undo,
+                    "Rejected width was committed or lost");
+                InspectorKey(field, Key.Escape);
+                Flush();
+            }
+            if (scenario == "SameBatch")
+            {
+                var field = Field("Width");
+                EnterText(field, "122");
+                neighbor.Width = 91;
+                InspectorKey(field, Key.Enter);
+            }
+            else if (scenario == "BlurThenEscape") EnterText(Field("Width"), "122");
+            else if (scenario == "Text") Enter("Text", "New caption");
+            else if (scenario == "OtherProperty") Enter("Height", "56");
+            else Enter("Width", "122");
+
+            if (scenario == "Form")
+            {
+                vm.CreateNewForm("Canvas");
+                var newControl = vm.CreateControl("Button", 20, 40);
+                Flush();
+                RequireCapability(DropWrappers(window).Count == 1 && ReferenceEquals(Wrapper(newControl).Tag, newControl),
+                    "Pending Inspector render crossed the form boundary");
+                return;
+            }
+            if (scenario == "UndoBeforeFrame")
+            {
+                vm.UndoCommand.Execute(null);
+                Flush();
+                RequireCapability(vm.CaptureLiveDocumentSnapshot() == before && Wrapper(Named4C(vm, "Item1")).Width == 75,
+                    "Pending Inspector render overrode Undo");
+                return;
+            }
+            if (scenario == "ChangeSelection") vm.SelectSingleControl(neighbor);
+            if (scenario == "TwoEdits") Enter("Text", "New caption");
+            if (scenario is "EscapeBeforeFrame" or "BlurThenEscape")
+            {
+                var next = Field("Text");
+                EnterText(next, "Discard me");
+                Flush();
+                RequireCapability(vm.IsPropertyEditorFocused && next.Text == "Discard me" && selected.Width == 122 &&
+                    vm.ActiveSession.UndoSnapshots.Count == undo + 1, "New draft was lost or prior width was not committed");
+                InspectorKey(next, Key.Escape);
+                RequireCapability(selected.Text == item.Text && !vm.IsPropertyEditorFocused, "Escape committed the draft");
+            }
+            Flush();
+            var current = Wrapper(selected);
+            var text = scenario is "Text" or "TwoEdits";
+            if (text) RequireCapability(current.GetVisualDescendants().OfType<TextBlock>().Any(x => x.Text == "New caption")
+                && Field("Text").Text == selected.Text, "Text was not refreshed in Preview and Inspector");
+            if (scenario == "Clamp")
+                RequireCapability(selected.X == item.X && selected.Width == 95 && current.Bounds.Right == vm.PreviewFormWidth,
+                    "Canvas did not cap width at the right edge");
+            else if (scenario == "OtherProperty") RequireCapability(current.Height == 56, "Height not applied");
+            else if (scenario != "Text" && scenario != "Grid")
+                RequireCapability(selected.Width == 122 && current.Bounds.Width == 122 && current.Bounds.X == selected.X,
+                    $"Expected width 122, got model={selected.Width}, visual={current.Bounds.Width}, x={current.Bounds.X}/{selected.X}");
+            if (scenario == "SameBatch") RequireCapability(Wrapper(neighbor).Width == 91, "Lost simultaneous change");
+            if (scenario == "ChangeSelection")
+                RequireCapability(vm.SelectedControl == neighbor && Field("Width").Text == "75", "Field moved to wrong selection");
+            if (scenario is "Width" or "Text" or "Invalid")
+                RequireCapability(ReferenceEquals(other, Wrapper(neighbor)) && other.Bounds == otherBounds &&
+                    ((Canvas)current.Parent!).Children.IndexOf(current) == index && current.ZIndex == old.ZIndex &&
+                    current.GetVisualDescendants().OfType<Border>().Any(b => b.Width == 18 && b.IsEffectivelyVisible && b.Tag == selected),
+                    "Single Inspector commit rebuilt a sibling or lost order, bounds or grip");
+            if (scenario is "Grid" or "Border" or "SameBatch" or "OtherProperty" or "Clamp")
+                RequireCapability(!ReferenceEquals(other, Wrapper(neighbor)), "Unsafe partial update");
+            var steps = scenario == "TwoEdits" ? 2 : 1;
+            var after = vm.CaptureLiveDocumentSnapshot();
+            RequireCapability(vm.HasUnsavedChanges && after != before && vm.ActiveSession.UndoSnapshots.Count == undo + steps,
+                "Unexpected edit history");
+            for (int i = 0; i < steps; i++) vm.UndoCommand.Execute(null);
+            Flush();
+            RequireCapability(vm.CaptureLiveDocumentSnapshot() == before, "Undo lost initial state");
+            for (int i = 0; i < steps; i++) vm.RedoCommand.Execute(null);
+            Flush();
+            RequireCapability(vm.CaptureLiveDocumentSnapshot() == after, "Redo lost edited state");
+        }
+        finally
+        {
+            window.CloseForExternalHost();
+            Dispose5AProfileVm(vm);
+        }
+    }
+
     private static void CheckInspectorSurface(string scenario)
     {
         var vm = GridFirstVm();

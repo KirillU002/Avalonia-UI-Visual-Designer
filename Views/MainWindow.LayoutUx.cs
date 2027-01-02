@@ -133,6 +133,68 @@ public partial class MainWindow
         return true;
     }
 
+    private bool TryRefreshCanvasEdit(MainWindowViewModel.InspectorRenderChange edit)
+    {
+        if (VM.SelectedControl is not { } target || target.Id != edit.ControlId || edit.Session != VM.DocumentSessionId ||
+            VM.CanvasRenderedDocumentId != VM.ActiveDocumentId || _nativeRenderedSelection != NativeSelectionStamp() ||
+            VM.HasMultipleSelection || VM.IsUndoBatchActive || VM.IsUserPreviewMode || VM.UsesNativeLayout ||
+            VM.IsAxamlRoundTripDocument || !DesignerLayoutModes.IsAbsolute(VM.SurfaceLayoutMode) ||
+            _templateDraft is not null || _inlineCanvasEditor is not null || _nativePreviewPermission is not null ||
+            _gridDragAnnounced || _nativeDropVisualChange is not null || _isApplyingTextChanges ||
+            target.Type is not ("Button" or "TextBox" or "TextBlock" or "MaskedTextBox"))
+            return false;
+
+        // Only a flat absolute Canvas. Managed layouts, nested children and background
+        // borders can change the bounds or stacking order of other elements.
+        if (VM.AxamlLayoutBounds.Count != 0 || VM.Controls.Count != DesignerCanvas.Children.Count ||
+            VM.Controls.Count != _wrapperByControlId.Count)
+            return false;
+        RefreshPreviewMetrics();
+        var chrome = VM.FormHasSystemDecorations ? DesignPreviewChromeHeight : 0;
+        if (_isDesignerRenderScheduled || DesignSurfaceHost.Width != VM.PreviewFormWidth ||
+            DesignSurfaceHost.Height != VM.PreviewFormHeight + chrome || Canvas.GetTop(DesignerCanvas) != chrome ||
+            DesignSurfaceTitleBar.IsVisible != VM.FormHasSystemDecorations)
+            return false;
+
+        var index = -1;
+        for (var i = 0; i < VM.Controls.Count; i++)
+        {
+            var model = VM.Controls[i];
+            if (model.Type is not ("Button" or "TextBox" or "TextBlock" or "MaskedTextBox" or "DataGrid") ||
+                (!string.IsNullOrEmpty(model.DescriptorId) && model.DescriptorId != model.Type) ||
+                !string.IsNullOrEmpty(model.ParentId) || model.IsTemplateInstance || model.ItemTemplate is not null ||
+                !string.IsNullOrEmpty(model.BindingSourceId) || !string.IsNullOrEmpty(model.TextBindingPath) ||
+                !_wrapperByControlId.TryGetValue(model.Id, out var wrapper) || !ReferenceEquals(wrapper.Tag, model) ||
+                !ReferenceEquals(DesignerCanvas.Children[i], wrapper) || wrapper.ZIndex != i ||
+                Canvas.GetLeft(wrapper) != model.X || Canvas.GetTop(wrapper) != model.Y ||
+                wrapper.Height != model.Height || (model != target && wrapper.Width != model.Width))
+                return false;
+            if (model == target) index = i;
+        }
+        if (index < 0) return false;
+
+        using var stage = LayoutDropProfile.Stage("RefreshCanvasEdit");
+        _hasPendingAuthoredDesignerChange = false;
+        _isApplyingTextChanges = true;
+        try
+        {
+            var replacement = CreateDesignerWrapper(target, target.Width, target.Height);
+            Canvas.SetLeft(replacement, target.X);
+            Canvas.SetTop(replacement, target.Y);
+            replacement.ZIndex = index;
+            DesignerCanvas.Children[index] = replacement;
+            _wrapperByControlId[target.Id] = replacement;
+            LayoutDropProfile.Count("DesignerWrappersReplaced");
+            ClearGuideOverlay();
+            RenderIdleSelectionOverlay();
+            RenderControlNameBadge();
+            RenderMiniMap();
+            VM.MarkCanvasRenderedDocument("InspectorEdit", _wrapperByControlId.Count, _previewRowsBySourceKey.Values.Sum(item => item.Rows.Count));
+            return true;
+        }
+        finally { _isApplyingTextChanges = false; }
+    }
+
     private bool TryRefreshSingleSelection()
     {
         if (_hasPendingAuthoredDesignerChange || _nativeDropVisualChange is not null || _templateDraft is not null ||

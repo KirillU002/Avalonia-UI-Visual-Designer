@@ -134,6 +134,7 @@ public partial class MainWindow : Window
     private readonly DispatcherTimer _previewFilterRefreshTimer = new();
     private readonly DispatcherTimer _designerRenderTimer = new();
     private bool _isDesignerRenderScheduled;
+    private MainWindowViewModel.InspectorRenderChange? _pendingInspectorChange;
     private string _scheduledDesignerRenderSessionId = string.Empty;
     private string _dragGestureSessionId = string.Empty;
     private string _resizeGestureSessionId = string.Empty;
@@ -542,6 +543,13 @@ public partial class MainWindow : Window
     {
         if (sender is not MainWindowViewModel viewModel)
             return;
+        // A second active field can block the previous commit's timer tick.
+        // Escape ends that edit without publishing another DesignerChanged.
+        if (e.PropertyName == nameof(MainWindowViewModel.IsPropertyEditorFocused) && !viewModel.IsPropertyEditorFocused &&
+            _hasPendingAuthoredDesignerChange && !_isDesignerRenderScheduled &&
+            _scheduledDesignerRenderSessionId == viewModel.DocumentSessionId)
+            ScheduleDesignerRender();
+
         if (e.PropertyName is nameof(MainWindowViewModel.SelectedControl) or nameof(MainWindowViewModel.DocumentSessionId)
             or nameof(MainWindowViewModel.ActiveAxamlCapabilityReport) or nameof(MainWindowViewModel.SelectedControlSummary))
             RefreshNativePreviewContext();
@@ -1782,6 +1790,9 @@ public partial class MainWindow : Window
     private void ViewModel_DesignerChanged(object? sender, EventArgs e)
     {
         LayoutDropProfile.Note("DesignerChanged:"+e.GetType().Name);
+        var edit = !_hasPendingAuthoredDesignerChange && _nativeDropVisualChange is null
+            ? e as MainWindowViewModel.InspectorRenderChange : null;
+        _pendingInspectorChange = null;
         var selectionOnly = e is FormDesigner.DesignerSystem.DesignerDocumentSessionSelectionChangedEventArgs
             && _nativeDropVisualChange is null;
         if (!selectionOnly && e is not MainWindowViewModel.NativeDropRenderChange)
@@ -1797,11 +1808,13 @@ public partial class MainWindow : Window
             return;
         }
 
-        ScheduleDesignerRender(selectionOnly);
+        ScheduleDesignerRender(selectionOnly, edit);
     }
 
-    private void ScheduleDesignerRender(bool selectionOnly = false)
+    private void ScheduleDesignerRender(bool selectionOnly = false, MainWindowViewModel.InspectorRenderChange? edit = null)
     {
+        // A second queued update, even another Inspector edit, invalidates the shortcut.
+        _pendingInspectorChange = _isDesignerRenderScheduled ? null : edit;
         // A selection cannot supersede a queued edit, native preview or layout change.
         _selectionOnlyRenderScheduled = selectionOnly && (!_isDesignerRenderScheduled || _selectionOnlyRenderScheduled);
         _scheduledDesignerRenderSessionId = VM.DocumentSessionId;
@@ -1816,6 +1829,8 @@ public partial class MainWindow : Window
         if (!_isDesignerRenderScheduled)
             return;
 
+        var edit = _pendingInspectorChange;
+        _pendingInspectorChange = null;
         _isDesignerRenderScheduled = false;
         if (VM.IsPropertyEditorFocused || IsGridEditorPointerInteraction || _isDragging || _isMarqueeSelecting || _isResizing || _isResizingGridColumn || _isResizingDesignSurface)
         {
@@ -1826,7 +1841,10 @@ public partial class MainWindow : Window
             return;
 
         var stopwatch = Stopwatch.StartNew();
-        if (!_selectionOnlyRenderScheduled || !TryRefreshSingleSelection())
+        var refreshed = _selectionOnlyRenderScheduled
+            ? TryRefreshSingleSelection()
+            : edit is not null && TryRefreshCanvasEdit(edit);
+        if (!refreshed)
             RenderDesigner();
         stopwatch.Stop();
         if (stopwatch.Elapsed.TotalMilliseconds >= 16)
@@ -2927,6 +2945,7 @@ public partial class MainWindow : Window
             return;
 
         _designerRenderTimer.Stop(); _isDesignerRenderScheduled = false;
+        _pendingInspectorChange = null;
         var dropChange = _nativeDropVisualChange; _nativeDropVisualChange = null;
         var allowIncremental=!_hasPendingAuthoredDesignerChange;_hasPendingAuthoredDesignerChange=false;
         if(dropChange is not null)LayoutDropProfile.Count("NativeDropHintReceived");

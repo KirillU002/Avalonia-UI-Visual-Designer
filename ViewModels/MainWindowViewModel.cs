@@ -189,6 +189,14 @@ public partial class MainWindowViewModel : ObservableObject
     private bool _isHistorySuspended;
     private int _undoBatchDepth;
     private bool _undoBatchTrackHistory;
+    private EventArgs? _batchRenderChange;
+
+    internal sealed class InspectorRenderChange(string session, string controlId) : EventArgs
+    {
+        public string Session { get; } = session;
+        public string ControlId { get; } = controlId;
+    }
+
     private bool _suppressNextSelectedControlChangedForSameSelection;
     private string _suppressNextSelectedControlChangedReason = "";
     private string _exportCacheDocumentSnapshotHash = "";
@@ -13419,6 +13427,7 @@ public partial class MainWindowViewModel : ObservableObject
 
     public void BeginUndoBatch(bool trackHistory = true)
     {
+        _batchRenderChange = _undoBatchDepth == 0 ? null : EventArgs.Empty;
         if (_undoBatchDepth == 0)
             _undoBatchTrackHistory = trackHistory;
         else
@@ -13439,7 +13448,9 @@ public partial class MainWindowViewModel : ObservableObject
 
         var trackHistory = _undoBatchTrackHistory;
         _undoBatchTrackHistory = false;
-        NotifyDesignerStateChanged(trackHistory);
+        var edit = _batchRenderChange as InspectorRenderChange;
+        _batchRenderChange = null;
+        NotifyDesignerStateChanged(trackHistory, change: edit);
     }
 
     [RelayCommand]
@@ -23367,7 +23378,13 @@ public partial class MainWindowViewModel : ObservableObject
                 RefreshStructureNode(structureChangedControl);
         }
 
-        NotifyDesignerStateChanged();
+        var singleEdit = _undoBatchDepth == 1 && _isPropertyGridEditUndoBatchOpen &&
+            e.PropertyName is nameof(DesignControlModel.Width) or nameof(DesignControlModel.Text) &&
+            e.PropertyName == _editingPropertyGridKey && _editingPropertyGridDocumentId == ActiveDocumentId &&
+            SelectedControl?.Id == _editingPropertyGridControlId && ReferenceEquals(sender, SelectedControl) &&
+            !HasMultipleSelection && !UsesNativeLayout && !IsAxamlRoundTripDocument;
+        NotifyDesignerStateChanged(change: singleEdit
+            ? new InspectorRenderChange(DocumentSessionId, _editingPropertyGridControlId) : null);
     }
 
     private void BindingSources_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
@@ -23674,7 +23691,7 @@ public partial class MainWindowViewModel : ObservableObject
             RaiseSelectionProperties();
             // The primary can stay the same when members of a group are deselected.
             if (!_isSwitchingActiveForm && !selection.OldSelectedControlIds.SequenceEqual(selection.SelectedControlIds))
-                NotifyDesignerStateChanged(trackHistory: false, selection: selection);
+                NotifyDesignerStateChanged(trackHistory: false, change: selection);
             return;
         }
 
@@ -23746,7 +23763,7 @@ public partial class MainWindowViewModel : ObservableObject
         RaiseSelectionProperties();
         RebuildLayoutDefinitionEditor();
         RaiseActiveLayoutProperties();
-        NotifyDesignerStateChanged(trackHistory: false, selection: selection);
+        NotifyDesignerStateChanged(trackHistory: false, change: selection);
     }
 
     partial void OnSelectedBindingSourceChanged(BindingSourceModel? value)
@@ -25207,7 +25224,7 @@ public partial class MainWindowViewModel : ObservableObject
         string TargetFormId,
         string TargetFormName);
 
-    private void NotifyDesignerStateChanged(bool trackHistory = true, DesignerDocumentSessionSelectionChangedEventArgs? selection = null)
+    private void NotifyDesignerStateChanged(bool trackHistory = true, EventArgs? change = null)
     {
         using var profile = LayoutDropProfile.Stage("DesignerStateChanged");
         _axamlSnapshotIsCurrent=false;
@@ -25220,6 +25237,9 @@ public partial class MainWindowViewModel : ObservableObject
 
         if (_undoBatchDepth > 0)
         {
+            // Only a single matching property notification is safe. Clamping, selection
+            // changes and any other notification in this transaction require a full render.
+            _batchRenderChange = _batchRenderChange is null && change is InspectorRenderChange ? change : EventArgs.Empty;
             _undoBatchTrackHistory |= trackHistory;
             return;
         }
@@ -25232,7 +25252,7 @@ public partial class MainWindowViewModel : ObservableObject
         ScheduleEditorCommandRefresh();
         var nativeDropChange = _nativeDropRenderChange;
         _nativeDropRenderChange = null;
-        DesignerChanged?.Invoke(this, (EventArgs?)nativeDropChange ?? selection ?? EventArgs.Empty);
+        DesignerChanged?.Invoke(this, (EventArgs?)nativeDropChange ?? change ?? EventArgs.Empty);
     }
 }
 
