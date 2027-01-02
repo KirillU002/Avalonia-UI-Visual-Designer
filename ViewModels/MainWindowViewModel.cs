@@ -653,12 +653,19 @@ public partial class MainWindowViewModel : ObservableObject
     [ObservableProperty]
     private EditorCommand? selectedCommandPaletteCommand;
 
+    internal Func<bool, bool>? PrepareInspectorNavigation { get; set; }
+
+    private bool CanLeaveInspector(bool allowCommit = true) =>
+        PrepareInspectorNavigation?.Invoke(allowCommit) != false;
+
     private StructureTreeItemModel? selectedStructureItem;
     public StructureTreeItemModel? SelectedStructureItem
     {
         get => selectedStructureItem;
         set
         {
+            if (!_isUpdatingStructureSelection && !ReferenceEquals(value, selectedStructureItem) && !CanLeaveInspector())
+                return;
             if (!SetProperty(ref selectedStructureItem, value) || _isUpdatingStructureSelection)
                 return;
 
@@ -2710,6 +2717,7 @@ public partial class MainWindowViewModel : ObservableObject
         HandleSelectedControlChanging(e.OldSelectedControl, e.SelectedControl);
         OnPropertyChanged(nameof(SelectedControl));
         HandleSelectedControlChanged(e.SelectedControl);
+        RefreshStructureSelection();
         TraceDocumentDebug(
             "DOCUMENT_SESSION_SELECTION_CHANGED",
             $"documentId={ActiveSession.DocumentId}; oldControlId={e.OldSelectedControl?.Id ?? ""}; newControlId={e.SelectedControl?.Id ?? ""}; selectedCount={e.SelectedControlIds.Count}",
@@ -4602,6 +4610,7 @@ public partial class MainWindowViewModel : ObservableObject
     [RelayCommand]
     private void SelectStructureTreeItem(StructureTreeItemModel? item)
     {
+        if (!CanLeaveInspector()) return;
         if (item is { CollectionItemId.Length: > 0 }) { SelectCollectionStructureItem(item); return; }
         if (item?.Control is { } control)
             SelectSingleControl(control);
@@ -4630,7 +4639,7 @@ public partial class MainWindowViewModel : ObservableObject
     [RelayCommand]
     private void DeleteStructureTreeItem(StructureTreeItemModel? item)
     {
-        if (item?.Control is not { } control)
+        if (item?.Control is not { } control || !ReferenceEquals(GetControl(control.Id), control) || !CanLeaveInspector())
             return;
 
         SelectSingleControl(control);
@@ -7367,6 +7376,11 @@ public partial class MainWindowViewModel : ObservableObject
 
     public void BeginPropertyGridTextEdit(PropertyGridRowViewModel row, string text)
     {
+        // A late focus event from a detached row must not end the current
+        // document's edit before the row's generation and owner are checked.
+        if (!CanApplyPropertyGridRow(row, text ?? string.Empty))
+            return;
+
         if (_isEditingPropertyGrid && !IsEditingPropertyGridRow(row))
             EndPropertyGridTextEdit();
 
@@ -7374,9 +7388,6 @@ public partial class MainWindowViewModel : ObservableObject
             "PROPERTY_EDIT_BEGIN",
             row,
             $"property={row.Key}; editor={row.Editor}; text={text ?? ""}");
-
-        if (!CanApplyPropertyGridRow(row, text ?? string.Empty))
-            return;
 
         BeginInspectorInteraction(
             $"PropertyTextEdit:{row.ContextDocumentId}/{row.ContextControlId}/{row.Key}",
@@ -8244,6 +8255,7 @@ public partial class MainWindowViewModel : ObservableObject
 
     public bool SetActiveForm(string? documentId, string reason, bool persistCurrent = true)
     {
+        if (persistCurrent && !CanLeaveInspector()) return false;
         DumpInteractionState($"BeforeSetActiveForm:{reason}");
 
         if (_isInspectorInteractionActive)
@@ -9207,6 +9219,7 @@ public partial class MainWindowViewModel : ObservableObject
         if (ActiveFormDocument is null || Workspace.Session.OpenDocumentIds.Count <= 1)
             return;
 
+        if (!CanLeaveInspector()) return;
         PersistActiveFormDocumentState(refreshProjectViews: false);
         var closingId = ActiveFormDocument.Id;
         Workspace.Session.OpenDocumentIds.RemoveAll(id => string.Equals(id, closingId, StringComparison.OrdinalIgnoreCase));
@@ -9447,7 +9460,7 @@ public partial class MainWindowViewModel : ObservableObject
     private void OpenFormDocument(DesignerFormDocument form)
     {
         TraceDocumentStateSnapshot($"BeforeOpenForm:{form.DisplayName}", toOutput: false);
-        OpenFormDocument(form.Id);
+        if (!OpenFormDocument(form.Id)) return;
         TraceDocumentStateSnapshot($"AfterOpenForm:{form.DisplayName}", toOutput: false);
         StatusText = $"Opened form: {form.DisplayName}";
     }
@@ -10597,6 +10610,8 @@ public partial class MainWindowViewModel : ObservableObject
             if (!string.Equals(_propertyGridContextDocumentId, nextDocumentId, StringComparison.OrdinalIgnoreCase)
                 || !string.Equals(_propertyGridContextControlId, nextControlId, StringComparison.OrdinalIgnoreCase))
             {
+                // Returning to A after A -> B must not revive callbacks from A's old rows.
+                _inspectorDocumentRevision++;
                 TraceDocumentDebug(
                     "INSPECTOR_TARGET_CHANGED",
                     $"reason={reason}; old={_propertyGridContextDocumentId}/{_propertyGridContextControlId}; new={nextDocumentId}/{nextControlId}; activeDocument={ActiveDocumentId}; selected={SelectedControl?.Name ?? "-"}:{SelectedControl?.Id ?? "-"}",
@@ -12139,6 +12154,7 @@ public partial class MainWindowViewModel : ObservableObject
     [RelayCommand]
     private void DeleteSelected()
     {
+        if (!CanLeaveInspector()) return;
         if(IsAxamlRoundTripDocument){RemoveAxamlControls(GetSelectedRootControls().Select(c=>c.Id));return;}
         var roots = GetSelectedRootControls().ToList();
         if (roots.Count == 0)
@@ -13367,6 +13383,7 @@ public partial class MainWindowViewModel : ObservableObject
     [RelayCommand]
     private void Undo()
     {
+        if (!CanLeaveInspector(allowCommit: false)) return;
         var targetSnapshot = ActiveSession.TakeUndoSnapshot();
         if (targetSnapshot is null)
             return;
@@ -13383,6 +13400,7 @@ public partial class MainWindowViewModel : ObservableObject
     [RelayCommand]
     private void Redo()
     {
+        if (!CanLeaveInspector(allowCommit: false)) return;
         var targetSnapshot = ActiveSession.TakeRedoSnapshot();
         if (targetSnapshot is null)
             return;
@@ -13424,7 +13442,7 @@ public partial class MainWindowViewModel : ObservableObject
     [RelayCommand]
     private void RestoreHistoryState(UndoRedoHistoryItemModel? item)
     {
-        if (item is null || item.IsCurrent)
+        if (item is null || item.IsCurrent || !CanLeaveInspector(allowCommit: false))
             return;
 
         var snapshots = BuildHistorySnapshots();
@@ -22640,7 +22658,10 @@ public partial class MainWindowViewModel : ObservableObject
     private void SelectedControlIds_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
     {
         RaiseSelectionProperties();
-        RefreshStructureSelection();
+        // SetSelection replaces IDs before assigning the primary control. Writing
+        // the old primary back to TreeView here swallows the next click on it.
+        if (!ActiveSession.IsSynchronizingSelection)
+            RefreshStructureSelection();
     }
 
     private void RecentFiles_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)
@@ -23647,7 +23668,6 @@ public partial class MainWindowViewModel : ObservableObject
             OnPropertyChanged(nameof(HasNoSelectedControl));
             OnPropertyChanged(nameof(SelectedControlSummary));
             RaiseSelectionProperties();
-            RefreshStructureSelection();
             return;
         }
 

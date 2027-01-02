@@ -48,6 +48,7 @@ public sealed class DesignerDocumentSession : IDisposable
     public bool IsDisposed => _isDisposed;
 
     public DesignControlModel? SelectedControl => _selectedControl;
+    internal bool IsSynchronizingSelection => _isSynchronizingSelection;
     public string CurrentSnapshot => _currentSnapshot;
     public string SavedSnapshot => _savedSnapshot;
     public bool IsDirty => !string.Equals(_currentSnapshot, _savedSnapshot, StringComparison.Ordinal);

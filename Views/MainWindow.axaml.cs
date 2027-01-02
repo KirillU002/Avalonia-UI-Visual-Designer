@@ -155,9 +155,33 @@ public partial class MainWindow : Window
     protected virtual bool CanLeaveHostEditor() => true;
     // A collapsed category can still own an invalid draft. Only consider editors
     // attached to the current Inspector, never an old row from a recycled view.
-    protected PropertyGridRowViewModel? PendingInspectorRow => DesignerPropertyInspector
+    private FormDesigner.Controls.PropertyGridTextEditor? PendingInspectorEditor => DesignerPropertyInspector
         .GetVisualDescendants().OfType<FormDesigner.Controls.PropertyGridTextEditor>()
-        .FirstOrDefault(editor => editor.HasPendingInput)?.Row;
+        .FirstOrDefault(editor => editor.HasPendingInput);
+    protected PropertyGridRowViewModel? PendingInspectorRow => PendingInspectorEditor?.Row;
+
+    private bool PrepareInspectorNavigation(bool allowCommit)
+    {
+        if (FocusManager?.GetFocusedElement() is FormDesigner.Controls.PropertyGridTextEditor active &&
+            active.GetVisualAncestors().Contains(DesignerPropertyInspector))
+            active.FinishBeforeNavigation(allowCommit);
+
+        if (PendingInspectorEditor is not { } pending) return true;
+        pending.ShowNavigationHint(VM);
+        // The TreeView has already changed before its TwoWay setter runs. The
+        // binding ignores a notification for the unchanged source value.
+        var owner = VM;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (!IsVisible || _attachedViewModel != owner || !pending.HasPendingInput) return;
+            if (owner.IsSourceTreeVisible)
+                SourceStructureTree.SetCurrentValue(TreeView.SelectedItemProperty, owner.SelectedSourceNode);
+            else
+                TemplateStructureTree.SetCurrentValue(TreeView.SelectedItemProperty, owner.SelectedStructureItem);
+            if (pending.IsEffectivelyVisible) pending.Focus();
+        });
+        return false;
+    }
     protected virtual bool HasChangesToConfirm() => VM.HasUnsavedWorkspaceChanges;
     protected virtual void ReloadHostDocument() { }
 
@@ -233,6 +257,7 @@ public partial class MainWindow : Window
         };
         Opened += MainWindow_Opened;
         Closed += (_, _) => StopWindowTimers();
+        Closed += (_, _) => DetachInspectorNavigation();
         Closed += (_, _) => ResetNativePreview();
         InitializeInputDiagnostics();
         Closing += MainWindow_Closing;
@@ -337,12 +362,19 @@ public partial class MainWindow : Window
         return VM.BindingSources.ToList();
     }
 
+    private void DetachInspectorNavigation()
+    {
+        if (_attachedViewModel?.PrepareInspectorNavigation == PrepareInspectorNavigation)
+            _attachedViewModel.PrepareInspectorNavigation = null;
+    }
+
     private void MainWindow_DataContextChanged(object? sender, EventArgs e)
     {
         // Окно живет дольше конкретной ViewModel, поэтому аккуратно переподписываемся,
         // чтобы не держать старый документ в памяти и не получать двойные события.
         if (_attachedViewModel is not null)
         {
+            DetachInspectorNavigation();
             _attachedViewModel.DesignerChanged -= ViewModel_DesignerChanged;
             _attachedViewModel.PropertyChanged -= ViewModel_PropertyChanged;
             _attachedViewModel.ExternalEditorCommandRequested -= ViewModel_ExternalEditorCommandRequested;
@@ -352,6 +384,7 @@ public partial class MainWindow : Window
 
         if (_attachedViewModel is not null)
         {
+            _attachedViewModel.PrepareInspectorNavigation = PrepareInspectorNavigation;
             _attachedViewModel.DesignerChanged += ViewModel_DesignerChanged;
             _attachedViewModel.PropertyChanged += ViewModel_PropertyChanged;
             _attachedViewModel.ExternalEditorCommandRequested += ViewModel_ExternalEditorCommandRequested;

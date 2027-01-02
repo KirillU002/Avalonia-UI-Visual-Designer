@@ -23,11 +23,36 @@ public sealed class PropertyGridTextEditor : TextBox
     private bool _isCancelling;
     private string _initialText = "";
     private string? _valueBeforeError;
+    private string? _navigationHint;
 
     // TextBox edits are not part of the document snapshot until the row accepts them.
     internal bool HasPendingInput => _attachedRow is { IsReadOnly: false, IsStyleDraft: false } row &&
         ((_valueBeforeError != null && row.ValidationState == PropertyGridValidationState.Error) ||
          ((_isEditing || IsFocused) && (Text ?? "") != row.Value));
+
+    // A tree command can run before LostFocus. Finish against the original row
+    // while it still owns the selection. History must not commit a new edit.
+    internal void FinishBeforeNavigation(bool allowCommit)
+    {
+        if (!_isEditing || _attachedRow is not { IsStyleDraft: false } row) return;
+        if (!HasPendingInput) CancelEdit();
+        else if (allowCommit && Text != row.Value) CommitEdit();
+    }
+
+    internal void ShowNavigationHint(MainWindowViewModel vm)
+    {
+        _navigationHint = Row?.HasValidationError == true
+            ? $"Исправьте {Row.Key} или нажмите Esc в этом поле."
+            : $"Завершите ввод в {Row?.Key} клавишей Enter или отмените его клавишей Esc.";
+        vm.StatusText = _navigationHint;
+    }
+
+    private void ClearNavigationHint(MainWindowViewModel? vm)
+    {
+        if (_navigationHint != null && vm != null && vm.StatusText == _navigationHint)
+            vm.StatusText = "";
+        _navigationHint = null;
+    }
 
     public PropertyGridTextEditor()
     {
@@ -149,6 +174,7 @@ public sealed class PropertyGridTextEditor : TextBox
 
     private void DetachRow()
     {
+        if (_navigationHint != null) ClearNavigationHint(GetViewModel());
         _valueBeforeError = null;
         if (_attachedRow is not null)
             _attachedRow.PropertyChanged -= Row_PropertyChanged;
@@ -203,7 +229,13 @@ public sealed class PropertyGridTextEditor : TextBox
             _valueBeforeError = null;
         _isEditing = false;
         _initialText = row.Value;
-        viewModel?.EndPropertyGridTextEdit(row);
+        if (_valueBeforeError != null)
+            viewModel?.CancelPropertyGridTextEdit(row);
+        else
+        {
+            ClearNavigationHint(viewModel);
+            viewModel?.EndPropertyGridTextEdit(row);
+        }
     }
 
     private void CancelEdit()
@@ -229,6 +261,7 @@ public sealed class PropertyGridTextEditor : TextBox
             _isApplyingText = false;
         }
 
+        ClearNavigationHint(viewModel);
         viewModel?.CancelPropertyGridTextEdit(row);
         _isCancelling = false;
     }

@@ -1232,7 +1232,7 @@
                       Padding="6"
                       ClipToBounds="True">
                 <Grid>
-                <TreeView ItemsSource="{Binding SourceExplorerRoots}" SelectedItem="{Binding SelectedSourceNode, Mode=TwoWay}"
+                <TreeView x:Name="SourceStructureTree" ItemsSource="{Binding SourceExplorerRoots}" SelectedItem="{Binding SelectedSourceNode, Mode=TwoWay}"
                           IsVisible="{Binding IsSourceTreeVisible}">
                   <TreeView.DataTemplates>
                     <TreeDataTemplate x:DataType="source:AxamlElementSyntax" DataType="source:AxamlElementSyntax" ItemsSource="{Binding Children}">

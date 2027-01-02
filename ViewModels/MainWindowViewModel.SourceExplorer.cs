@@ -49,6 +49,7 @@ public partial class MainWindowViewModel
             if (value != null && (!IsSourceTreeVisible || root != ActiveAxamlSourceDocument?.Syntax.Root)) return;
             if (value != null)
             {
+                if (!CanLeaveInspector()) return;
                 var reference = ActiveAxamlSourceDocument!.SourceMap.Controls.FirstOrDefault(r=>r.Element == value);
                 if (reference != null && GetControl(reference.ControlId) is {} mapped) SelectSingleControl(mapped);
                 else ClearSelection();
