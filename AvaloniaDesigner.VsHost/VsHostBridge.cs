@@ -13,8 +13,8 @@ using System.Threading.Tasks;
 namespace AvaloniaDesigner.VsHost;
 
 /// <summary>
-/// Only Visual Studio persists the original document. A disconnected editor can
-/// export a separate text copy without changing the acknowledged AXAML snapshot.
+/// Only Visual Studio persists the original document. After disconnect or a
+/// rejected patch the editor can export its changes as a separate text copy.
 /// </summary>
 public sealed partial class VsHostBridge : IDisposable
 {
@@ -116,7 +116,8 @@ public sealed partial class VsHostBridge : IDisposable
                 _viewModel.ActiveSession.CurrentSnapshot);
             Log("VSHOST_PATCH_CREATED", $"document={_document.FilePath}; edits={payload.Edits.Count}; baseVersion={payload.ExpectedVersion}; baseChecksum={payload.ExpectedChecksum}");
             await _connection.SendAsync(DesignerHostMessageTypes.ApplyDesignerPatch, requestId, _documentId, payload, _cancellation.Token);
-            SetStatus("Изменения отправлены в Visual Studio...");
+            if (_pendingPatch?.RequestId == requestId)
+                SetStatus("Изменения отправлены в Visual Studio...");
             Log("VSHOST_PATCH_SENT", $"document={_document.FilePath}; edits={payload.Edits.Count}; version={payload.ExpectedVersion}");
         }
         catch (Exception ex)
@@ -322,6 +323,7 @@ public sealed partial class VsHostBridge : IDisposable
             case DesignerHostMessageTypes.CloseDocument:
                 if (message.DocumentId != _documentId)
                     return;
+                _window.SaveRecoveryCopy = null;
                 _document = null;
                 _pendingRefresh = null;
                 _documentId = string.Empty;
@@ -457,6 +459,7 @@ public sealed partial class VsHostBridge : IDisposable
 
             Log("AXAML_SESSION_REOPEN", $"oldVersion={_document?.Version}; newVersion={document.Version}; oldChecksum={_document?.Checksum}; receivedChecksum={document.Checksum}; calculatedChecksum={calculatedChecksum}");
             _document = document;
+            _window.SaveRecoveryCopy = null;
             _requiresReload=false;
             _documentId = documentId;
             _sessionId = _viewModel.DocumentSessionId;
@@ -613,7 +616,10 @@ public sealed partial class VsHostBridge : IDisposable
     {
         if (string.Equals(error.Code, "SOURCE_VERSION_CONFLICT", StringComparison.Ordinal))
         {
-            SetStatus("AXAML был изменён в Visual Studio после открытия Designer. Перезагрузите документ.");
+            // Only a rejection correlated with the outstanding Apply reaches here.
+            // Keep the original snapshot as the base for a local copy until reload.
+            _window.SaveRecoveryCopy = SaveRecoveryCopyAsync;
+            SetStatus(RecoveryHint);
             Log("VSHOST_DOCUMENT_RELOAD", "reason=source-version-conflict");
             return;
         }

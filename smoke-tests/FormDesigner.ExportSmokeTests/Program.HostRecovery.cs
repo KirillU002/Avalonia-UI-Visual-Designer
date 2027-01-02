@@ -3,6 +3,7 @@ using System.Reflection;
 using System.Text;
 using Avalonia.Controls;
 using Avalonia.Input;
+using Avalonia.VisualTree;
 using AvaloniaDesigner.Host.Protocol;
 using AvaloniaDesigner.VSIX;
 using AvaloniaDesigner.VsHost;
@@ -13,27 +14,29 @@ namespace FormDesigner.ExportSmokeTests;
 internal static partial class Program
 {
     // Stage the VSIX's VsHost/ directory next to the runner for the client restart.
-    private static int RunHostRecoveryChecks(string folder)
+    private static int RunHostRecoveryChecks(string folder, bool connectedConflict = false)
     {
         RequireCapability(!Directory.Exists(folder), "Use a fresh recovery test directory");
         var failures = 0;
-        foreach (var scenario in new[]
-        {
-            "Restart", "LostAck", "Redo", "Cancel", "Conflict", "Batch", "Workspace", "Structure",
-            "Clean", "Repeat", "Reconnect", "ReconnectGone", "WrongForm", "NoFolder"
-        })
+        var prefix = connectedConflict ? "VS_CONFLICT_" : "RECOVERY_";
+        var scenarios = connectedConflict
+            ? new[] { "Copy", "Cancel", "Conflict", "Structure", "Redo", "LateAck", "CancelReload",
+                "Reload", "ReloadDuringPicker", "Disconnect", "WrongError", "NoFolder", "Repeat", "NewerEdit", "OtherFailure" }
+            : new[] { "Restart", "LostAck", "Redo", "Cancel", "Conflict", "Batch", "Workspace", "Structure",
+                "Clean", "Repeat", "Reconnect", "ReconnectGone", "WrongForm", "NoFolder" };
+        foreach (var scenario in scenarios)
         {
             try
             {
-                VerifyHostRecovery(Directory.CreateDirectory(Path.Combine(folder, scenario)).FullName, scenario);
-                Console.WriteLine("PASS RECOVERY_" + scenario);
+                VerifyHostRecovery(Directory.CreateDirectory(Path.Combine(folder, scenario)).FullName, scenario, connectedConflict);
+                Console.WriteLine("PASS " + prefix + scenario);
             }
-            catch (Exception ex) { failures++; Console.Error.WriteLine($"FAIL RECOVERY_{scenario} {ex}"); }
+            catch (Exception ex) { failures++; Console.Error.WriteLine($"FAIL {prefix}{scenario} {ex}"); }
         }
         return failures == 0 ? 0 : 1;
     }
 
-    private static void VerifyHostRecovery(string folder, string scenario)
+    private static void VerifyHostRecovery(string folder, string scenario, bool connectedConflict)
     {
         const string source = "<Window xmlns='https://github.com/avaloniaui'>\r\n  <Grid Name='Host'><!--keep-->" +
             "<TextBlock Name='Label' Text='Before'/><TextBlock Text='{Binding Value}'/></Grid>\r\n</Window>";
@@ -99,8 +102,86 @@ internal static partial class Program
             else if (scenario == "Workspace") vm.AddBindingSource();
             else if (scenario == "WrongForm") vm.CreateNewForm("Grid");
             else if (scenario != "Clean") Edit("Local");
-            var applied = scenario is "LostAck" or "Redo";
-            if (applied)
+            // In these cases only the VS text buffer is substituted. The real client
+            // returns SOURCE_VERSION_CONFLICT through its patch exception handler.
+            var manual = Buffer(source.Replace("Before", "VS only"), 2);
+            var rejected = new TaskCompletionSource<DesignerHostEnvelope>(TaskCreationOptions.RunContinuationsAsynchronously);
+            var reload = new TaskCompletionSource<DesignerHostEnvelope>(TaskCreationOptions.RunContinuationsAsynchronously);
+            void Barrier()
+            {
+                var ping = (Task<DesignerHostEnvelope>)type.GetMethod("SendRequestAsync", flags)!
+                    .MakeGenericMethod(typeof(HelloPayload)).Invoke(client, new object?[]
+                        { DesignerHostMessageTypes.Hello, path, new HelloPayload(), null })!;
+                Pump(ping.WaitAsync(token));
+                RequireCapability(ping.Result.MessageType == DesignerHostMessageTypes.HelloAck, "No pipe barrier");
+            }
+            void Reload(bool discard = true)
+            {
+                window.UpdateLayout();
+                ClickWindowControl(window, window.GetVisualDescendants().OfType<Button>().Single(b =>
+                    Equals(b.Content, "Перезагрузить из Visual Studio")), leaveWindow: true);
+                ClickCloseDecision(window, discard ? "Не сохранять" : "Отмена");
+                if (!discard) return;
+                Pump(reload.Task.WaitAsync(token));
+                Pump(client.ReloadDocumentAsync(manual, reload.Task.Result).WaitAsync(token));
+                RequireCapability(!vm.HasUnsavedChanges && Named4C(vm, "Label").Text == "VS only", "Reload missed the live VS buffer");
+            }
+            var applied = connectedConflict || scenario is "LostAck" or "Redo";
+            string? conflictHint = null;
+            if (connectedConflict)
+            {
+                client.ReloadRequested += request => { reload.TrySetResult(request); return Task.CompletedTask; };
+                client.PatchReceived += (request, patch) =>
+                {
+                    if (!rejected.TrySetResult(request) || scenario is "WrongError" or "NewerEdit") return Task.CompletedTask;
+                    if (scenario == "OtherFailure") throw new InvalidOperationException("Unrelated failure");
+                    if (patch.ExpectedChecksum != manual.Checksum) throw new VsSourceVersionConflictException("Manual VS edit");
+                    manual.Text = "Unexpected overwrite";
+                    return Task.CompletedTask;
+                };
+                Shortcut(false);
+                Pump(rejected.Task.WaitAsync(token));
+                var request = rejected.Task.Result;
+                void Conflict(string id, string document) => Pump(connection.SendAsync(DesignerHostMessageTypes.Error,
+                    id, document, new ErrorPayload { Code = "SOURCE_VERSION_CONFLICT", Message = "Manual VS edit" }, token));
+                if (scenario is "WrongError" or "NewerEdit")
+                {
+                    Conflict("stale", path);
+                    Conflict(request.RequestId, path + ".other");
+                    Barrier();
+                    Shortcut(true);
+                    RequireCapability(calls == 0 && PatchCount() == 1, "Unrelated conflict enabled recovery");
+                    if (scenario == "NewerEdit")
+                    {
+                        Edit("Later");
+                        expected = source.Replace("Before", "Later");
+                    }
+                    Conflict(request.RequestId, path);
+                }
+                WaitForClosingState(() => typeof(VsHostBridge).GetField("_pendingPatch", flags)!.GetValue(bridge) == null,
+                    "No reply to the current Apply");
+                Barrier();
+                Console.WriteLine($"{scenario} rejected: {status.Text}; dirty={vm.HasUnsavedChanges}; patches={PatchCount()}");
+                RequireCapability(PatchCount() == 1 && patches.Single().ExpectedChecksum == DesignerHostProtocol.ComputeChecksum(source)
+                    && vm.HasUnsavedChanges && vm.ActiveSession.CanUndo && server.GetValue(bridge) != null, "Conflict setup failed");
+                if (scenario == "OtherFailure")
+                {
+                    Shortcut(true);
+                    Barrier();
+                    RequireCapability(calls == 0 && Copies().Length == 0 && vm.HasUnsavedChanges &&
+                        PatchCount() == 1 && File.ReadAllBytes(path).SequenceEqual(original), "Wrong error enabled recovery");
+                    return;
+                }
+                conflictHint = status.Text;
+                if (scenario == "CancelReload")
+                {
+                    Reload(discard: false);
+                    Barrier();
+                    RequireCapability(!reload.Task.IsCompleted && vm.HasUnsavedChanges, "Cancel sent a reload");
+                }
+                if (scenario == "Redo") vm.UndoCommand.Execute(null);
+            }
+            else if (applied)
             {
                 Shortcut(true); // Connected Save As retains its existing Apply behavior.
                 WaitForClosingState(() => PatchCount() == 1, "Missing Apply");
@@ -118,9 +199,13 @@ internal static partial class Program
                     expected = source.Replace("Before", "Later");
                 }
             }
-            connection.Dispose();
-            Pump(receive);
-            WaitForClosingState(() => server.GetValue(bridge) == null, "Old server did not disconnect");
+            void Disconnect()
+            {
+                connection.Dispose();
+                Pump(receive);
+                WaitForClosingState(() => server.GetValue(bridge) == null, "Old server did not disconnect");
+            }
+            if (!connectedConflict) Disconnect();
             if (scenario == "Redo")
             {
                 Shortcut(true);
@@ -162,9 +247,13 @@ internal static partial class Program
                     "Recovery changed local state");
             }
             Shortcut(false);
-            RequireCapability(calls == 0, "Disconnected Ctrl+S chose a destination");
+            RequireCapability(calls == 0, "Ctrl+S chose a destination");
             Shortcut(true);
             Console.WriteLine($"{scenario} picker={calls} status={status.Text}");
+            if (connectedConflict)
+                RequireCapability(calls == 1 && conflictHint!.Contains("Ctrl+Shift+S") &&
+                    status.Text!.Contains("Ctrl+Shift+S") && !status.Text.Contains("Нет связи"),
+                    "Connected conflict did not offer a local copy");
             if (scenario is "Clean" or "Workspace" or "WrongForm" or "Batch")
             {
                 RequireCapability(calls == 0 && Copies().Length == 0, "Unsafe recovery");
@@ -173,7 +262,7 @@ internal static partial class Program
             }
             else
             {
-                RequireCapability(calls == 1, "Disconnected Save As did not offer a recovery copy");
+                RequireCapability(calls == 1, "Save As did not offer a recovery copy");
                 CheckState();
                 Shortcut(true);
                 RequireCapability(calls == 1, "Duplicate picker");
@@ -188,15 +277,30 @@ internal static partial class Program
                     WaitForClosingState(() => server.GetValue(bridge) == null, "Replacement client did not disconnect");
                 }
                 if (scenario == "Conflict") Edit("Changed while choosing");
+                if (scenario == "Disconnect") Disconnect();
+                if (scenario == "LateAck")
+                {
+                    Pump(client.SendPatchAppliedAsync(rejected.Task.Result.RequestId, path, Buffer(expected, 3)));
+                    Barrier();
+                    CheckState();
+                }
+                if (scenario == "ReloadDuringPicker") Reload();
                 var prior = status.Text;
                 pick.SetResult(scenario == "Cancel" ? null : scenario == "NoFolder" ? path : folder);
+                if (scenario == "ReloadDuringPicker")
+                {
+                    WaitForClosingState(() => !(bool)typeof(VsHostBridge).GetField("_savingCopy", flags)!.GetValue(bridge)!, "Picker still active");
+                    RequireCapability(Copies().Length == 0 && status.Text == prior && !vm.HasUnsavedChanges &&
+                        File.ReadAllBytes(path).SequenceEqual(original) && PatchCount() == 1, "Obsolete picker changed new session");
+                    return;
+                }
                 WaitForClosingState(() => status.Text != prior, "No recovery result");
                 Console.WriteLine($"{scenario} result={status.Text}");
                 if (scenario == "Conflict")
                     RequireCapability(Named4C(vm, "Label").Text == "Changed while choosing" && vm.HasUnsavedChanges,
                         "Lost later edits");
                 else CheckState();
-                if (scenario is "Cancel" or "Conflict" or "Reconnect" or "ReconnectGone" or "NoFolder")
+                if (scenario is "Cancel" or "Conflict" or "Reconnect" or "ReconnectGone" or "NoFolder" or "Disconnect")
                 {
                     var message = scenario switch
                     {
@@ -227,9 +331,24 @@ internal static partial class Program
                     RequireCapability(session.CanRedo && vm.CaptureLiveDocumentSnapshot() != live, "Undo did nothing");
                     vm.RedoCommand.Execute(null);
                     RequireCapability(vm.CaptureLiveDocumentSnapshot() == live && vm.HasUnsavedWorkspaceChanges, "Undo/Redo broken");
+                    if (scenario == "Reload")
+                    {
+                        Reload();
+                        Pump(client.SendPatchAppliedAsync(rejected.Task.Result.RequestId, path, Buffer(expected, 3)));
+                        Barrier();
+                        RequireCapability(File.ReadAllText(files.Single()) == expected && !vm.HasUnsavedChanges &&
+                            Named4C(vm, "Label").Text == "VS only", "Late ACK changed reloaded buffer");
+                        Edit("Fresh");
+                        Shortcut(true);
+                        WaitForClosingState(() => calls > 1 || PatchCount() == 2, "Normal Save As unavailable after reload");
+                        RequireCapability(calls == 1 && patches.Last().ExpectedChecksum == manual.Checksum &&
+                            patches.Last().ExpectedVersion == 2, "Recovery persisted after reload");
+                    }
                 }
             }
-            RequireCapability(PatchCount() == (applied ? 1 : 0) &&
+            if (connectedConflict && scenario != "Disconnect") Barrier();
+            RequireCapability(PatchCount() == (scenario == "Reload" ? 2 : applied ? 1 : 0) &&
+                manual.Text == source.Replace("Before", "VS only") &&
                 File.ReadAllBytes(path).SequenceEqual(original) && File.ReadAllText(sibling) == "unrelated",
                 "Patch replayed or existing file changed");
         }

@@ -8,21 +8,24 @@ namespace AvaloniaDesigner.VsHost;
 
 public sealed partial class VsHostBridge
 {
-    private const string RecoveryHint = "Нет связи с VS. Ctrl+Shift+S — копия AXAML для сравнения.";
+    private string RecoveryHint => _connection == null
+        ? "Нет связи с VS. Ctrl+Shift+S — копия AXAML для сравнения."
+        : "Конфликт с VS. Ctrl+Shift+S — копия локального AXAML. Сравните с буфером VS перед перезагрузкой.";
     private long _connectionGeneration;
     private bool _savingCopy;
 
     private async Task SaveRecoveryCopyAsync(IDesignerFilePickerService picker)
     {
         if (_disposed || _savingCopy) return;
+        var document = _document;
         _savingCopy = true;
         try
         {
-            var document = _document;
-            if (document is null || _connection != null || _viewModel.DocumentSessionId != _sessionId ||
+            var connection = _connection;
+            if (document is null || _window.SaveRecoveryCopy == null || _viewModel.DocumentSessionId != _sessionId ||
                 !_viewModel.IsAxamlRoundTripDocument)
             {
-                SetStatus("Копия недоступна. Активная форма не соответствует отключённому документу.");
+                SetStatus("Копия недоступна. Активная форма не соответствует исходному документу.");
                 return;
             }
             if (_window.InspectorHint(_viewModel.IsPropertyEditorFocused) is { } hint)
@@ -40,14 +43,19 @@ public sealed partial class VsHostBridge
             var session = _viewModel.ActiveSession;
             var revision = session.Revision;
             var snapshot = _viewModel.CaptureLiveDocumentSnapshot();
-            bool IsCurrent() => !_disposed && _window.IsVisible && _connection == null &&
+            bool IsCurrent() => !_disposed && _window.IsVisible && ReferenceEquals(connection, _connection) &&
                 generation == _connectionGeneration && ReferenceEquals(document, _document) &&
                 ReferenceEquals(session, _viewModel.ActiveSession) && !session.IsDisposed &&
                 _viewModel.DocumentSessionId == _sessionId && session.Revision == revision &&
                 !_viewModel.IsUndoBatchActive && !_viewModel.IsAxamlStructureBusy && !_window.HasInspectorDraft &&
                 _viewModel.CaptureLiveDocumentSnapshot() == snapshot;
+            void ReportCancelled()
+            {
+                if (!_disposed && ReferenceEquals(document, _document))
+                    SetStatus("Копия отменена. Документ или соединение изменились.");
+            }
 
-            // Never consult the file on disk or replay a patch to another host.
+            // Replay only against the original snapshot, never the live VS buffer or disk.
             var patch = _viewModel.CreateLiveAxamlPatch(document.Text);
             if (!patch.CanApply || !patch.HasChanges)
             {
@@ -63,7 +71,7 @@ public sealed partial class VsHostBridge
             var folder = await picker.SelectFolderAsync("Выберите папку для отдельной копии активного AXAML в формате .txt");
             if (!IsCurrent())
             {
-                if (!_disposed) SetStatus("Копия отменена. Документ или соединение изменились.");
+                ReportCancelled();
                 return;
             }
             if (string.IsNullOrWhiteSpace(folder))
@@ -90,12 +98,14 @@ public sealed partial class VsHostBridge
                 }
                 if (!IsCurrent())
                 {
-                    if (!_disposed) SetStatus("Копия отменена. Документ или соединение изменились.");
+                    ReportCancelled();
                     return;
                 }
                 File.Move(temp, target, overwrite: false);
                 staged = false;
-                SetStatus($"Копия AXAML сохранена отдельно. Состояние буфера VS не подтверждено. Файл — {target}");
+                SetStatus(connection == null
+                    ? $"Копия AXAML сохранена отдельно. Состояние буфера VS не подтверждено. Файл — {target}"
+                    : $"Копия сохранена. Правки не применены к буферу VS. Файл — {target}");
             }
             finally
             {
@@ -104,7 +114,8 @@ public sealed partial class VsHostBridge
         }
         catch (Exception ex)
         {
-            if (!_disposed) SetStatus($"Не удалось сохранить копию AXAML. {ex.Message}");
+            if (!_disposed && ReferenceEquals(document, _document))
+                SetStatus($"Не удалось сохранить копию AXAML. {ex.Message}");
         }
         finally { _savingCopy = false; }
     }
