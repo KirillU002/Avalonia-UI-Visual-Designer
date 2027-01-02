@@ -9495,6 +9495,13 @@ public partial class MainWindowViewModel : ObservableObject
         return _projectWorkspaceService.SerializeWorkspace(Workspace);
     }
 
+    internal RecoveryWorkspaceSnapshot CaptureRecoveryWorkspace()
+    {
+        PersistActiveFormDocumentState();
+        _projectWorkspaceService.EnsureWorkspaceDefaults(Workspace);
+        return new RecoveryWorkspaceSnapshot(Workspace);
+    }
+
     public string ExportWorkspaceJson()
     {
         PersistActiveFormDocumentState();

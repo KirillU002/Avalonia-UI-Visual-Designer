@@ -100,6 +100,7 @@ public partial class MainWindow
 
     private void StopWindowTimers()
     {
+        _pendingAutosave?.Cancel();
         _autosaveTimer.Stop();
         _previewFilterRefreshTimer.Stop();
         _settingsSaveTimer.Stop();

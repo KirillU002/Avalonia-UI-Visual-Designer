@@ -153,6 +153,7 @@ internal static partial class Program
         if (args.Contains("--universal-metadata-checks")) return RunUniversalMetadataChecks();
         if (args.Contains("--universal-metadata-profile")) return RunUniversalMetadataProfile();
         if (args.Contains("--rc-package-checks")) return RunReleaseCandidatePackageChecks();
+        if (args.Contains("--autosave-checks")) return RunAutosaveChecks();
         if (args.Contains("--beta-readiness-checks")) return RunBetaReadinessChecks();
         if (args.Contains("--beta-workflow")) return RunBetaWorkflow();
         if (args is ["--close-checks", var closeFolder]) return RunClosingChecks(closeFolder);

@@ -29,6 +29,7 @@ using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace FormDesigner.Views;
@@ -139,6 +140,7 @@ public partial class MainWindow : Window
     private string _dragGestureSessionId = string.Empty;
     private string _resizeGestureSessionId = string.Empty;
     private bool _isAutosaveRunning;
+    private CancellationTokenSource? _pendingAutosave;
     private bool _hasCheckedRecoveryOnStartup;
     private bool _isApplyingAppSettings;
     private bool _isCloseConfirmed;
@@ -371,6 +373,7 @@ public partial class MainWindow : Window
 
     private void MainWindow_DataContextChanged(object? sender, EventArgs e)
     {
+        _pendingAutosave?.Cancel();
         // Окно живет дольше конкретной ViewModel, поэтому аккуратно переподписываемся,
         // чтобы не держать старый документ в памяти и не получать двойные события.
         if (_attachedViewModel is not null)
@@ -613,6 +616,7 @@ public partial class MainWindow : Window
         if (string.Equals(_lastObservedDocumentSessionId, viewModel.DocumentSessionId, StringComparison.Ordinal))
             return;
 
+        _pendingAutosave?.Cancel();
         _lastObservedDocumentSessionId = viewModel.DocumentSessionId;
         ResetDocumentVisualState(viewModel.DocumentSessionId);
         RenderDesigner();
@@ -1581,7 +1585,7 @@ public partial class MainWindow : Window
     private async void AutosaveTimer_Tick(object? sender, EventArgs e)
     {
         if (_templateDraft != null || DataContext is not MainWindowViewModel form) return;
-        if (UsesHostDocumentBuffer || form.IsAxamlRoundTripDocument || _isAutosaveRunning
+        if (UsesHostDocumentBuffer || form.IsAxamlRoundTripDocument || _isAutosaveRunning || _isCloseConfirmed
             || !form.HasUnsavedWorkspaceChanges
             || form.IsBusy
             || _isDragging
@@ -1599,7 +1603,12 @@ public partial class MainWindow : Window
             return;
         }
 
+        var scope = CaptureDocumentSaveScope();
+        using var pending = new CancellationTokenSource();
+        _pendingAutosave = pending;
         _isAutosaveRunning = true;
+        bool IsCurrent() => !pending.IsCancellationRequested && !_isCloseConfirmed && !_hasUnresolvedRecoveryDraft
+            && IsSaveDocumentCurrent(scope) && !UsesHostDocumentBuffer && !form.IsAxamlRoundTripDocument;
 
         try
         {
@@ -1609,23 +1618,34 @@ public partial class MainWindow : Window
                 DocumentPath = form.CurrentDocumentPath,
                 DocumentDisplayName = form.GetRecoveryDisplayName(),
                 LastAutosaveUtc = DateTime.UtcNow,
-                HasUnsavedChanges = true,
-                DocumentJson = form.ExportDocumentJson()
+                HasUnsavedChanges = true
             };
 
-            await _autosaveRecoveryService.SaveDraftAsync(draft);
-            form.AutosaveStatusText = $"Черновик автосохранён: {DateTime.Now:HH:mm:ss}";
+            var snapshot = form.CaptureRecoveryWorkspace();
+            var revision = scope.Session.Revision;
+            var saved = scope.Session.SavedSnapshot;
+            bool CanPublish() => IsCurrent() && form.HasUnsavedWorkspaceChanges
+                && form.CurrentDocumentPath == draft.DocumentPath && ReferenceEquals(saved, scope.Session.SavedSnapshot);
+            await _autosaveRecoveryService.SaveWorkspaceAsync(draft, snapshot,
+                async () => await Dispatcher.UIThread.InvokeAsync(CanPublish, DispatcherPriority.Normal, pending.Token),
+                pending.Token);
+            if (!IsCurrent()) return;
+            form.AutosaveStatusText = revision == scope.Session.Revision
+                ? $"Черновик автосохранён: {DateTime.Now:HH:mm:ss}"
+                : "Черновик сохранён. Более поздние изменения в него ещё не вошли.";
             _appSettings.Autosave.LastAutosaveUtc = draft.LastAutosaveUtc;
             _appSettings.Autosave.LastDraftPath = _autosaveRecoveryService.RecoveryFilePath;
             form.LogWorkspace(WorkspaceLogLevel.Success, MainWindowViewModel.OutputCategoryBackgroundTasks, "Autosave completed.", _autosaveRecoveryService.RecoveryFilePath);
             ScheduleSettingsSave();
         }
+        catch (OperationCanceledException) { /* Session changed or the recovery copy was explicitly cleared. */ }
         catch (Exception ex)
         {
-            form.AutosaveStatusText = $"Ошибка автосохранения: {ex.Message}";
+            if (IsCurrent()) form.AutosaveStatusText = $"Ошибка автосохранения: {ex.Message}";
         }
         finally
         {
+            _pendingAutosave = null;
             _isAutosaveRunning = false;
         }
     }
@@ -1646,6 +1666,7 @@ public partial class MainWindow : Window
 
     private async Task<bool> CheckRecoveryOnStartupAsync()
     {
+        _pendingAutosave?.Cancel();
         _hasUnresolvedRecoveryDraft = File.Exists(_autosaveRecoveryService.RecoveryFilePath);
         var draft = await _autosaveRecoveryService.TryLoadDraftAsync();
         if (draft is null)
@@ -1702,8 +1723,11 @@ public partial class MainWindow : Window
         }
     }
 
-    private bool TryDeleteCurrentRecoveryDraft() =>
-        !_hasUnresolvedRecoveryDraft && _autosaveRecoveryService.TryDeleteDraft();
+    private bool TryDeleteCurrentRecoveryDraft()
+    {
+        _pendingAutosave?.Cancel();
+        return !_hasUnresolvedRecoveryDraft && _autosaveRecoveryService.TryDeleteDraft();
+    }
 
     private async Task LoadStandaloneDocumentAsync(string path)
     {
@@ -11010,6 +11034,7 @@ public partial class MainWindow : Window
             await _hostServices.FileSystem.WriteAllTextAtomicallyAsync(path, json);
             if (IsSaveWorkspaceCurrent(scope))
             {
+                _pendingAutosave?.Cancel();
                 VM.MarkWorkspaceSaved(path, json);
                 VM.AddOrUpdateRecentFile(path);
                 if (CanClearSavedDraft()) TryDeleteCurrentRecoveryDraft();
@@ -11052,6 +11077,7 @@ public partial class MainWindow : Window
 
             if (IsSaveWorkspaceCurrent(scope))
             {
+                _pendingAutosave?.Cancel();
                 VM.MarkWorkspaceSaved(file.Name, json);
                 if (CanClearSavedDraft()) TryDeleteCurrentRecoveryDraft();
                 VM.AutosaveStatusText = "Записана выбранная ревизия проекта.";
