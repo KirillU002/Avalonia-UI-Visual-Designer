@@ -548,7 +548,8 @@ public partial class MainWindow : Window
 
         if (e.PropertyName is nameof(MainWindowViewModel.SelectedLayoutGridRow) or nameof(MainWindowViewModel.SelectedLayoutGridColumn) or nameof(MainWindowViewModel.SelectedGridTrackIsRow))
         {
-            if (!IsGridEditorPointerInteraction) ScheduleDesignerRender();
+            // Selection also rebinds the grid ruler. Definition edits still raise DesignerChanged.
+            if (!IsGridEditorPointerInteraction) ScheduleDesignerRender(selectionOnly: true);
         }
         if (e.PropertyName == nameof(MainWindowViewModel.IsBusy))
             LogStartupEvent("BUSY_STATE_CHANGED");
@@ -1781,7 +1782,10 @@ public partial class MainWindow : Window
     private void ViewModel_DesignerChanged(object? sender, EventArgs e)
     {
         LayoutDropProfile.Note("DesignerChanged:"+e.GetType().Name);
-        if(e is not MainWindowViewModel.NativeDropRenderChange)_hasPendingAuthoredDesignerChange=true;
+        var selectionOnly = e is FormDesigner.DesignerSystem.DesignerDocumentSessionSelectionChangedEventArgs
+            && _nativeDropVisualChange is null;
+        if (!selectionOnly && e is not MainWindowViewModel.NativeDropRenderChange)
+            _hasPendingAuthoredDesignerChange = true;
         _nativeDropVisualChange = e as MainWindowViewModel.NativeDropRenderChange;
         if (VM.IsPropertyEditorFocused)
         {
@@ -1793,11 +1797,13 @@ public partial class MainWindow : Window
             return;
         }
 
-        ScheduleDesignerRender();
+        ScheduleDesignerRender(selectionOnly);
     }
 
-    private void ScheduleDesignerRender()
+    private void ScheduleDesignerRender(bool selectionOnly = false)
     {
+        // A selection cannot supersede a queued edit, native preview or layout change.
+        _selectionOnlyRenderScheduled = selectionOnly && (!_isDesignerRenderScheduled || _selectionOnlyRenderScheduled);
         _scheduledDesignerRenderSessionId = VM.DocumentSessionId;
         _isDesignerRenderScheduled = true;
         if (!_designerRenderTimer.IsEnabled)
@@ -1820,7 +1826,8 @@ public partial class MainWindow : Window
             return;
 
         var stopwatch = Stopwatch.StartNew();
-        RenderDesigner();
+        if (!_selectionOnlyRenderScheduled || !TryRefreshSingleSelection())
+            RenderDesigner();
         stopwatch.Stop();
         if (stopwatch.Elapsed.TotalMilliseconds >= 16)
             Debug.WriteLine($"[FormDesigner:Perf] Designer render: {stopwatch.Elapsed.TotalMilliseconds:0.0} ms");

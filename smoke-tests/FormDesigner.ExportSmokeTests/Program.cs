@@ -163,6 +163,7 @@ internal static partial class Program
         if (args is ["--host-conflict-checks", var conflictFolder]) return RunHostRecoveryChecks(conflictFolder, connectedConflict: true);
         if (args is ["--host-inspector-checks", var inspectorFolder]) return RunHostInspectorChecks(inspectorFolder);
         if (args is ["--inspector-navigation-checks"]) return RunInspectorNavigationChecks();
+        if (args is ["--inspector-surface-checks"]) return RunInspectorSurfaceChecks();
         if (args is ["--settings-help-checks", var themeFolder]) return RunSettingsHelpChecks(themeFolder);
         if (args.Contains("--beta-performance")) return RunBetaPerformance();
         if (args.Contains("--grid-first-checks")) return RunGridFirstChecks();

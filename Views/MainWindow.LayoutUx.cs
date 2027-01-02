@@ -19,6 +19,7 @@ public partial class MainWindow
     private int _nativeRenderedSelectionCount;
     private string _renderedPrimaryControlId="";
     private bool _hasPendingAuthoredDesignerChange;
+    private bool _selectionOnlyRenderScheduled;
     private IPointer? _contextMenuPointer;
     private readonly System.Collections.Generic.Dictionary<string,string> _nativeContentKeys=new();
     private int _previewContentRevision;
@@ -132,13 +133,67 @@ public partial class MainWindow
         return true;
     }
 
+    private bool TryRefreshSingleSelection()
+    {
+        if (_hasPendingAuthoredDesignerChange || _nativeDropVisualChange is not null || _templateDraft is not null ||
+            _gridDragAnnounced || _inlineCanvasEditor is not null ||
+            _nativePreviewPermission is not null || VM.IsUserPreviewMode || VM.IsUndoBatchActive ||
+            VM.CanvasRenderedDocumentId != VM.ActiveDocumentId || _nativeRenderedSelectionCount > 1 || VM.HasMultipleSelection)
+            return false;
+
+        var previous = VM.GetControl(_renderedPrimaryControlId);
+        var current = VM.SelectedControl;
+        if (_renderedPrimaryControlId.Length != 0 && previous is null) return false;
+
+        // AXAML item containers and template content may own their own selection chrome.
+        bool CanRefresh(DesignControlModel? model) => model is null ||
+            (_wrapperByControlId.TryGetValue(model.Id, out var wrapper) && ReferenceEquals(wrapper.Tag, model)
+             && wrapper.Child is Canvas && wrapper.Parent is Canvas);
+        if (!CanRefresh(previous) || !CanRefresh(current)) return false;
+
+        using var stage = LayoutDropProfile.Stage("RefreshSingleSelection");
+        void Refresh(DesignControlModel model)
+        {
+            var wrapper = _wrapperByControlId[model.Id];
+            // A bound table builds column grips and hit targets inside its preview.
+            if (model.Type == DesignerControlTypes.DataGrid && GetActiveBindingSource(model.BindingSourceId) is not null)
+            {
+                var host = (Canvas)wrapper.Parent!;
+                var replacement = CreateDesignerWrapper(model, wrapper.Width, wrapper.Height);
+                Canvas.SetLeft(replacement, Canvas.GetLeft(wrapper));
+                Canvas.SetTop(replacement, Canvas.GetTop(wrapper));
+                replacement.ZIndex = wrapper.ZIndex;
+                host.Children[host.Children.IndexOf(wrapper)] = replacement;
+                _wrapperByControlId[model.Id] = replacement;
+                LayoutDropProfile.Count("DesignerWrappersReplaced");
+            }
+            else
+            {
+                RefreshNativeWrapperSelection(wrapper, model);
+                LayoutDropProfile.Count("DesignerWrappersUpdated");
+            }
+        }
+
+        if (previous is not null && previous != current) Refresh(previous);
+        if (current is not null) Refresh(current);
+        ClearGuideOverlay();
+        RenderIdleSelectionOverlay();
+        RenderControlNameBadge();
+        RenderNativeGridEditorOverlay();
+        RenderMiniMap();
+        _nativeRenderedSelection = NativeSelectionStamp();
+        _nativeRenderedSelectionCount = VM.SelectedControlIds.Count;
+        _renderedPrimaryControlId = current?.Id ?? "";
+        return true;
+    }
+
     private void RefreshNativeWrapperSelection(Border wrapper, DesignControlModel model)
     {
         if (wrapper.Child is not Canvas root) return;
         var selected = VM.IsControlSelected(model); var primary = VM.SelectedControl?.Id == model.Id;
         wrapper.BorderBrush = new SolidColorBrush(Color.Parse(selected ? (model.IsLocked ? "#0F766E" : "#2563EB") : (model.IsLocked ? "#64748B" : "#66CBD5E1")));
         if(!VM.UsesNativeLayout)wrapper.BorderThickness=new Thickness(selected?(primary?2:1.5):1);
-        if (root.Children.OfType<Avalonia.Controls.Shapes.Rectangle>().LastOrDefault() is { } frame)
+        if (VM.UsesNativeLayout && root.Children.OfType<Avalonia.Controls.Shapes.Rectangle>().LastOrDefault() is { } frame)
         { frame.Stroke = wrapper.BorderBrush; frame.StrokeThickness = selected ? 2 : 1; }
         foreach (var outline in root.Children.OfType<Avalonia.Controls.Shapes.Rectangle>().Where(r=>r.StrokeDashArray?.Count > 0)) outline.StrokeThickness=selected?2.5:1.5;
         foreach (var grip in root.Children.OfType<Border>().Where(b => (b.Width == 18 && b.Height == 18) || (b.Width == 11 && b.Height == 11)))

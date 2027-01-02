@@ -2716,7 +2716,7 @@ public partial class MainWindowViewModel : ObservableObject
 
         HandleSelectedControlChanging(e.OldSelectedControl, e.SelectedControl);
         OnPropertyChanged(nameof(SelectedControl));
-        HandleSelectedControlChanged(e.SelectedControl);
+        HandleSelectedControlChanged(e);
         RefreshStructureSelection();
         TraceDocumentDebug(
             "DOCUMENT_SESSION_SELECTION_CHANGED",
@@ -23654,9 +23654,10 @@ public partial class MainWindowViewModel : ObservableObject
             toOutput: false);
     }
 
-    private void HandleSelectedControlChanged(DesignControlModel? value)
+    private void HandleSelectedControlChanged(DesignerDocumentSessionSelectionChangedEventArgs selection)
     {
         using var profile = LayoutDropProfile.Stage("Selection.Changed");
+        var value = selection.SelectedControl;
         if (_selectedSourceNode != null) SelectedSourceNode = null;
         if (_suppressNextSelectedControlChangedForSameSelection)
         {
@@ -23671,6 +23672,9 @@ public partial class MainWindowViewModel : ObservableObject
             OnPropertyChanged(nameof(HasNoSelectedControl));
             OnPropertyChanged(nameof(SelectedControlSummary));
             RaiseSelectionProperties();
+            // The primary can stay the same when members of a group are deselected.
+            if (!_isSwitchingActiveForm && !selection.OldSelectedControlIds.SequenceEqual(selection.SelectedControlIds))
+                NotifyDesignerStateChanged(trackHistory: false, selection: selection);
             return;
         }
 
@@ -23742,7 +23746,7 @@ public partial class MainWindowViewModel : ObservableObject
         RaiseSelectionProperties();
         RebuildLayoutDefinitionEditor();
         RaiseActiveLayoutProperties();
-        NotifyDesignerStateChanged(trackHistory: false);
+        NotifyDesignerStateChanged(trackHistory: false, selection: selection);
     }
 
     partial void OnSelectedBindingSourceChanged(BindingSourceModel? value)
@@ -25203,7 +25207,7 @@ public partial class MainWindowViewModel : ObservableObject
         string TargetFormId,
         string TargetFormName);
 
-    private void NotifyDesignerStateChanged(bool trackHistory = true)
+    private void NotifyDesignerStateChanged(bool trackHistory = true, DesignerDocumentSessionSelectionChangedEventArgs? selection = null)
     {
         using var profile = LayoutDropProfile.Stage("DesignerStateChanged");
         _axamlSnapshotIsCurrent=false;
@@ -25228,7 +25232,7 @@ public partial class MainWindowViewModel : ObservableObject
         ScheduleEditorCommandRefresh();
         var nativeDropChange = _nativeDropRenderChange;
         _nativeDropRenderChange = null;
-        DesignerChanged?.Invoke(this, nativeDropChange ?? EventArgs.Empty);
+        DesignerChanged?.Invoke(this, (EventArgs?)nativeDropChange ?? selection ?? EventArgs.Empty);
     }
 }
 
