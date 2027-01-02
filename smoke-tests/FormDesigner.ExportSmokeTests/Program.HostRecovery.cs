@@ -21,7 +21,8 @@ internal static partial class Program
         var prefix = connectedConflict ? "VS_CONFLICT_" : "RECOVERY_";
         var scenarios = connectedConflict
             ? new[] { "Copy", "Cancel", "Conflict", "Structure", "Redo", "LateAck", "CancelReload",
-                "Reload", "ReloadDuringPicker", "Disconnect", "WrongError", "NoFolder", "Repeat", "NewerEdit", "OtherFailure" }
+                "Reload", "ReloadDuringPicker", "Disconnect", "WrongError", "NoFolder", "Repeat", "NewerEdit", "OtherFailure",
+                "AckBeforeResize", "AckDuringResize", "AckAfterResize" }
             : new[] { "Restart", "LostAck", "Redo", "Cancel", "Conflict", "Batch", "Workspace", "Structure",
                 "Clean", "Repeat", "Reconnect", "ReconnectGone", "WrongForm", "NoFolder" };
         foreach (var scenario in scenarios)
@@ -38,8 +39,12 @@ internal static partial class Program
 
     private static void VerifyHostRecovery(string folder, string scenario, bool connectedConflict)
     {
-        const string source = "<Window xmlns='https://github.com/avaloniaui'>\r\n  <Grid Name='Host'><!--keep-->" +
-            "<TextBlock Name='Label' Text='Before'/><TextBlock Text='{Binding Value}'/></Grid>\r\n</Window>";
+        var resize = scenario is "AckBeforeResize" or "AckDuringResize" or "AckAfterResize";
+        var source = resize
+            ? "<Window xmlns='https://github.com/avaloniaui' Width='600' Height='400'><Canvas><!--keep-->" +
+              "<TextBlock Name='Label' Canvas.Left='60' Canvas.Top='40' Width='120' Height='40' Text='Before'/></Canvas></Window>"
+            : "<Window xmlns='https://github.com/avaloniaui'>\r\n  <Grid Name='Host'><!--keep-->" +
+              "<TextBlock Name='Label' Text='Before'/><TextBlock Text='{Binding Value}'/></Grid>\r\n</Window>";
         var path = Path.Combine(folder, "MainWindow.axaml");
         var disk = new UTF8Encoding(true, true);
         File.WriteAllText(path, source.Replace("Before", "Disk"), disk);
@@ -125,6 +130,66 @@ internal static partial class Program
                 Pump(reload.Task.WaitAsync(token));
                 Pump(client.ReloadDocumentAsync(manual, reload.Task.Result).WaitAsync(token));
                 RequireCapability(!vm.HasUnsavedChanges && Named4C(vm, "Label").Text == "VS only", "Reload missed the live VS buffer");
+            }
+            if (resize)
+            {
+                var submitted = new TaskCompletionSource<DesignerHostEnvelope>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var buffer = source;
+                client.PatchReceived += (request, patch) =>
+                {
+                    if (patch.ExpectedChecksum != DesignerHostProtocol.ComputeChecksum(buffer))
+                        throw new VsSourceVersionConflictException("VS Undo changed the buffer");
+                    foreach (var edit in VsTextPatch.Validate(buffer, patch.Edits))
+                        buffer = buffer.Remove(edit.Start, edit.Length).Insert(edit.Start, edit.NewText);
+                    submitted.SetResult(request);
+                    return Task.CompletedTask;
+                };
+                var label = Named4C(vm, "Label");
+                using var pointer = new PointerFixture(window);
+                var start = pointer.ResizePoint(label);
+                var end = start + new Avalonia.Vector(60, 0);
+                // Model a recent edit even when the initial layout was slow.
+                vm.ActiveSession.LastHistoryMutationUtc = DateTime.UtcNow;
+                Shortcut(false);
+                Pump(submitted.Task.WaitAsync(token));
+                var accepted = vm.ActiveSession.CurrentSnapshot;
+                RequireCapability(buffer == expected, "Wrong initial AXAML");
+                void Ack()
+                {
+                    Pump(client.SendPatchAppliedAsync(submitted.Task.Result.RequestId, path, Buffer(expected, 2)));
+                    Barrier();
+                    RequireCapability(vm.ActiveSession.SavedSnapshot == accepted, "Wrong saved snapshot");
+                    buffer = source; // VS Undo restores the buffer without notifying the Designer.
+                }
+
+                if (scenario == "AckBeforeResize") Ack();
+                pointer.Down(start);
+                pointer.Move(end);
+                RequireCapability(vm.IsUndoBatchActive && label.Width > 120, "Missing live resize");
+                if (scenario == "AckDuringResize") Ack();
+                pointer.Up(end);
+                pointer.AssertIdle();
+                if (scenario == "AckAfterResize") Ack();
+
+                var resized = vm.CaptureLiveDocumentSnapshot();
+                var width = label.Width;
+                Shortcut(false);
+                WaitForClosingState(() => status.Text?.Contains("Ctrl+Shift+S") == true, "No VS Undo conflict");
+                Barrier();
+                RequireCapability(PatchCount() == 2 && patches.Last().ExpectedVersion == 2 &&
+                    patches.Last().ExpectedChecksum == DesignerHostProtocol.ComputeChecksum(expected) &&
+                    buffer == source && vm.HasUnsavedChanges && width > 120, "Conflict changed buffer or lost resize");
+                vm.UndoCommand.Execute(null);
+                var restored = Named4C(vm, "Label");
+                Console.WriteLine($"{scenario} Undo: text={restored.Text} width={restored.Width} dirty={vm.HasUnsavedChanges}");
+                RequireCapability(vm.CaptureLiveDocumentSnapshot() == accepted && !vm.HasUnsavedChanges &&
+                    restored.Id == label.Id && restored.Text == "Local" && restored.Width == 120,
+                    "Resize Undo skipped the acknowledged text edit");
+                vm.RedoCommand.Execute(null);
+                RequireCapability(vm.CaptureLiveDocumentSnapshot() == resized && vm.HasUnsavedChanges &&
+                    Named4C(vm, "Label").Width == width && File.ReadAllBytes(path).SequenceEqual(original) &&
+                    buffer == source && PatchCount() == 2, "Redo lost resize or replayed Apply");
+                return;
             }
             var applied = connectedConflict || scenario is "LostAck" or "Redo";
             string? conflictHint = null;

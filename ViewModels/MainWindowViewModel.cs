@@ -9737,7 +9737,10 @@ public partial class MainWindowViewModel : ObservableObject
         CurrentDocumentPath = path;
         CurrentProjectPath = path;
         _savedSnapshot = acknowledgedSnapshot ?? _currentSnapshot;
-        PersistActiveFormDocumentState(refreshProjectViews: false);
+        // An ACK can arrive mid-gesture. Only CommitUndoBatch may advance
+        // the current snapshot to the live edit and record its Undo step.
+        if (acknowledgedSnapshot is null || !IsUndoBatchActive)
+            PersistActiveFormDocumentState(refreshProjectViews: false);
         foreach (var form in CurrentProject.Forms)
         {
             if (string.Equals(form.Id, ActiveFormDocument?.Id, StringComparison.OrdinalIgnoreCase))

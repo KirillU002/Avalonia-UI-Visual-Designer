@@ -154,20 +154,32 @@ internal static partial class Program
         private readonly IInputDevice _mouse;
         private readonly Action<RawInputEventArgs> _input;
         private ulong _timestamp = 1000;
-        public MainWindowViewModel Vm { get; } = CreateViewModel("DesignerPointer");
+        private readonly bool _ownsWindow;
+        public MainWindowViewModel Vm { get; }
         public MainWindow Window { get; }
         public DesignerSurface Surface { get; }
         public Avalonia.Input.Pointer Pointer { get; } = new(42, PointerType.Mouse, true);
         public DesignControlModel First => Vm.Controls.First();
-        public PointerFixture()
+        public PointerFixture(MainWindow? existing = null)
         {
-            Vm.DesignWidth = 900; Vm.DesignHeight = 600;
-            Vm.Controls.Add(Control(DesignerControlTypes.Button, "PointerButton", 180, 130, 160, 40, text: "Button"));
-            Vm.Controls.Add(Control(DesignerControlTypes.TextBox, "PointerInput", 420, 130, 160, 40));
-            Window = CreateSmokeWindow(Vm); Window.Width = 1600; Window.Height = 1000;
-            Window.ShowInTaskbar = false; Window.ShowActivated = false;
-            Window.Position = new PixelPoint(-3000, -3000); Window.Show();
-            NativeItemsUiWait(300); Vm.CloseStartScreenCommand.Execute(null); Refresh();
+            _ownsWindow = existing is null;
+            if (existing is null)
+            {
+                Vm = CreateViewModel("DesignerPointer");
+                Vm.DesignWidth = 900; Vm.DesignHeight = 600;
+                Vm.Controls.Add(Control(DesignerControlTypes.Button, "PointerButton", 180, 130, 160, 40, text: "Button"));
+                Vm.Controls.Add(Control(DesignerControlTypes.TextBox, "PointerInput", 420, 130, 160, 40));
+                Window = CreateSmokeWindow(Vm); Window.Width = 1600; Window.Height = 1000;
+                Window.ShowInTaskbar = false; Window.ShowActivated = false;
+                Window.Position = new PixelPoint(-3000, -3000); Window.Show();
+                NativeItemsUiWait(300); Vm.CloseStartScreenCommand.Execute(null);
+            }
+            else
+            {
+                Window = existing;
+                Vm = (MainWindowViewModel)existing.DataContext!;
+            }
+            Refresh();
             Surface = Window.GetVisualDescendants().OfType<DesignerSurface>().Single();
             _mouse = (IInputDevice)Activator.CreateInstance(typeof(MouseDevice), Flags, null, new object[] { Pointer }, null)!;
             _input = (Action<RawInputEventArgs>)typeof(Avalonia.Platform.ITopLevelImpl).GetProperty("Input")!.GetValue(Window.PlatformImpl)!;
@@ -195,10 +207,10 @@ internal static partial class Program
                 throw new Exception($"Native hit test missed component {model.Id} at {point}: {target?.GetType().Name}:{(target as Control)?.Name}.");
             return point;
         }
-        public Point ResizePoint()
+        public Point ResizePoint(DesignControlModel? target = null)
         {
             var wrappers = (Dictionary<string, Border>)typeof(MainWindow).GetField("_wrapperByControlId", Flags)!.GetValue(Window)!;
-            var handle = wrappers[First.Id].GetVisualDescendants().OfType<Border>().Single(b => b.Width == 18 && b.Height == 18 && b.Tag is DesignControlModel && b.IsVisible);
+            var handle = wrappers[(target ?? First).Id].GetVisualDescendants().OfType<Border>().Single(b => b.Width == 18 && b.Height == 18 && b.Tag is DesignControlModel && b.IsVisible);
             var p = handle.TranslatePoint(new Point(3, 3), Window)!.Value;
             if (!ReferenceEquals(Window.InputHitTest(p), handle)) throw new Exception("Native hit test missed the resize handle.");
             return p;
@@ -242,6 +254,6 @@ internal static partial class Program
         {
             if ((bool)typeof(MainWindow).GetField("_isMarqueeSelecting", Flags)!.GetValue(Window)! || MarqueeCount != 0) throw new Exception("Marquee is armed or visible after a non-Marquee operation. " + System.Text.Json.JsonSerializer.Serialize(Window.DesignerPointerDiagnostics.TakeLast(6)));
         }
-        public void Dispose() { Pointer.Capture(null); Window.CloseForExternalHost(); Pointer.Dispose(); }
+        public void Dispose() { Pointer.Capture(null); if (_ownsWindow) Window.CloseForExternalHost(); Pointer.Dispose(); }
     }
 }

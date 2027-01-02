@@ -114,6 +114,9 @@ public sealed partial class VsHostBridge : IDisposable
             _pendingRefresh = null;
             _pendingPatch = new PendingPatch(requestId, _documentId, _document.Version, patch.PatchedText,
                 _viewModel.ActiveSession.CurrentSnapshot);
+            // The submitted state must remain reachable by Undo even if the
+            // next gesture finishes inside the grouping interval, before ACK.
+            _viewModel.ActiveSession.LastHistoryMutationUtc = DateTime.MinValue;
             Log("VSHOST_PATCH_CREATED", $"document={_document.FilePath}; edits={payload.Edits.Count}; baseVersion={payload.ExpectedVersion}; baseChecksum={payload.ExpectedChecksum}");
             await _connection.SendAsync(DesignerHostMessageTypes.ApplyDesignerPatch, requestId, _documentId, payload, _cancellation.Token);
             if (_pendingPatch?.RequestId == requestId)
