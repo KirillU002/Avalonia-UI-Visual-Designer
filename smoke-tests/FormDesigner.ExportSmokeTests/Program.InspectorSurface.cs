@@ -32,12 +32,102 @@ internal static partial class Program
         var failures = 0;
         foreach (var scenario in new[] { "Width", "Text", "Clamp", "UndoBeforeFrame", "TwoEdits", "SameBatch",
                      "ChangeSelection", "Grid", "Border", "Form", "Invalid", "OtherProperty", "EscapeBeforeFrame", "BlurThenEscape",
-                     "SnapshotHistory", "SnapshotDirty", "SnapshotDocument", "SnapshotRoundTrip" })
+                     "SnapshotHistory", "SnapshotDirty", "SnapshotDocument", "SnapshotRoundTrip",
+                     "AxamlWidth", "AxamlText", "AxamlMargin", "AxamlTableSibling", "AxamlBound", "AxamlColumns",
+                     "AxamlGrid", "AxamlNested", "AxamlPending", "AxamlUndo", "AxamlRebase", "AxamlAuto" })
         {
-            try { CheckInspectorEditSurface(scenario); Console.WriteLine("PASS INSPECTOR_EDIT_" + scenario); }
+            try
+            {
+                if (scenario.StartsWith("Axaml", StringComparison.Ordinal)) CheckImportedInspectorEdit(scenario);
+                else CheckInspectorEditSurface(scenario);
+                Console.WriteLine("PASS INSPECTOR_EDIT_" + scenario);
+            }
             catch (Exception ex) { failures++; Console.Error.WriteLine($"FAIL INSPECTOR_EDIT_{scenario} {ex}"); }
         }
         return failures == 0 ? 0 : 1;
+    }
+
+    private static void CheckImportedInspectorEdit(string scenario)
+    {
+        var vm = GridFirstVm();
+        MainWindow window = null!;
+        window = new VsHostWindow(CreateClosingHost(() => window)) { DataContext = vm, ShowInTaskbar = false };
+        try
+        {
+            window.Show();
+            vm.CloseStartScreenCommand.Execute(null);
+            var panel = scenario == "AxamlGrid" ? "Grid" : "Canvas";
+            var margin = scenario == "AxamlMargin" ? "Margin='7,4,0,0' MaxWidth='141'" : "";
+            var extra = scenario switch
+            {
+                "AxamlTableSibling" => "<DataGrid Name='Table' Width='100' Height='40'/><MaskedTextBox Width='80' Height='25'/>",
+                "AxamlBound" => "<TextBlock Text='{Binding Title}' Width='80' Height='25'/>",
+                "AxamlColumns" => "<DataGrid Width='110' Height='50'><DataGrid.Columns><DataGridTextColumn Header='Name'/></DataGrid.Columns></DataGrid>",
+                "AxamlNested" => "<Canvas Width='100' Height='60'><Button Width='90' Height='30'/></Canvas>",
+                _ => ""
+            };
+            var size = scenario == "AxamlAuto" ? "" : "Width='105' Height='35'";
+            var xml = $"<Window xmlns='https://github.com/avaloniaui' Width='600' Height='400'><{panel}>" +
+                $"<Button Name='First' Width='100' Height='35' Canvas.Left='15' Canvas.Top='8' {margin}/><!-- keep -->" +
+                $"<TextBox Name='Second' Text='Old' {size} Canvas.Left='200'/>{extra}</{panel}></Window>";
+            vm.LoadAxamlImportedDocument(new AxamlImportService().Import(xml, "Test.axaml"), "Test.axaml");
+            var text = scenario is "AxamlText" or "AxamlAuto";
+            var target = Named4C(vm, text ? "Second" : "First");
+            vm.SelectSingleControl(target);
+            const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+            var scheduled = typeof(MainWindow).GetField("_isDesignerRenderScheduled", flags)!;
+            void Flush()
+            {
+                Dispatcher.UIThread.RunJobs();
+                DropPumpUntil(() => !(bool)scheduled.GetValue(window)!, "Imported Inspector edit");
+                DropFrame(window);
+            }
+            Flush();
+            var before = DropWrappers(window).ToDictionary(p => p.Key, p => p.Value);
+            var prior = vm.CaptureLiveDocumentSnapshot();
+            var key = text ? "Text" : "Width";
+            var field = window.GetVisualDescendants().OfType<PropertyGridTextEditor>()
+                .Single(x => x.IsEffectivelyVisible && x.Row?.Key == key && x.Row.ContextControlId == target.Id);
+            EnterText(field, text ? "Edited" : "164");
+            InspectorKey(field, Key.Enter);
+            if (scenario == "AxamlUndo") vm.UndoCommand.Execute(null);
+            if (scenario == "AxamlPending") Named4C(vm, "Second").Width = 160;
+            if (scenario == "AxamlRebase")
+            {
+                var previous = vm.ActiveAxamlSourceDocument!.SourceMap;
+                vm.MarkAxamlRoundTripSaved("Test.axaml", xml.Replace("Width='100'", "Width='164'"), vm.ActiveSession.CurrentSnapshot);
+                RequireCapability(previous != vm.ActiveAxamlSourceDocument.SourceMap && !vm.HasUnsavedChanges, "Missing source rebase");
+            }
+            Flush();
+            var wrappers = DropWrappers(window);
+            var replaced = before.Count(p => !ReferenceEquals(wrappers[p.Key], p.Value));
+            var partial = scenario is "AxamlWidth" or "AxamlText" or "AxamlAuto" or "AxamlMargin" or "AxamlTableSibling";
+            RequireCapability(replaced == (partial ? 1 : before.Count) && !ReferenceEquals(before[target.Id], wrappers[target.Id]),
+                $"Recreated {replaced}/{before.Count} wrappers, expected partial={partial}");
+            var edited = vm.CaptureLiveDocumentSnapshot();
+            if (scenario == "AxamlUndo") RequireCapability(edited == prior, "Stale edit survived Undo");
+            else if (text) RequireCapability(wrappers[target.Id].GetVisualDescendants().OfType<TextBox>().Any(t => t.Text == "Edited"),
+                "Missing TextBox edit");
+            else RequireCapability(target.Width == 164, "Missing Width edit");
+            var rendered = wrappers.ToDictionary(p => p.Key, p => (p.Value.Bounds, p.Value.ZIndex, vm.AxamlLayoutBounds[p.Key]));
+            typeof(MainWindow).GetMethod("RenderDesigner", flags)!.Invoke(window, null);
+            Flush();
+            var full = DropWrappers(window);
+            RequireCapability(rendered.Count == full.Count && rendered.All(p => p.Value ==
+                (full[p.Key].Bounds, full[p.Key].ZIndex, vm.AxamlLayoutBounds[p.Key])), "Projection differs from full layout");
+            if (!partial) return;
+            vm.UndoCommand.Execute(null);
+            Flush();
+            RequireCapability(vm.CaptureLiveDocumentSnapshot() == prior, "Wrong imported Undo");
+            vm.RedoCommand.Execute(null);
+            Flush();
+            RequireCapability(vm.CaptureLiveDocumentSnapshot() == edited, "Wrong imported Redo");
+        }
+        finally
+        {
+            window.CloseForExternalHost();
+            Dispose5AProfileVm(vm);
+        }
     }
 
     private static void CheckInspectorEditSurface(string scenario)

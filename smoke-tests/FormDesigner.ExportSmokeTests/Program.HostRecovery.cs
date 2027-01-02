@@ -7,6 +7,8 @@ using Avalonia.VisualTree;
 using AvaloniaDesigner.Host.Protocol;
 using AvaloniaDesigner.VSIX;
 using AvaloniaDesigner.VsHost;
+using FormDesigner.Controls;
+using FormDesigner.DesignerSystem.AxamlRoundTrip;
 using FormDesigner.Views;
 
 namespace FormDesigner.ExportSmokeTests;
@@ -22,7 +24,7 @@ internal static partial class Program
         var scenarios = connectedConflict
             ? new[] { "Copy", "Cancel", "Conflict", "Structure", "Redo", "LateAck", "CancelReload",
                 "Reload", "ReloadDuringPicker", "Disconnect", "WrongError", "NoFolder", "Repeat", "NewerEdit", "OtherFailure",
-                "AckBeforeResize", "AckDuringResize", "AckAfterResize" }
+                "AckBeforeResize", "AckDuringResize", "AckAfterResize", "CanvasInspector" }
             : new[] { "Restart", "LostAck", "Redo", "Cancel", "Conflict", "Batch", "Workspace", "Structure",
                 "Clean", "Repeat", "Reconnect", "ReconnectGone", "WrongForm", "NoFolder" };
         foreach (var scenario in scenarios)
@@ -40,11 +42,16 @@ internal static partial class Program
     private static void VerifyHostRecovery(string folder, string scenario, bool connectedConflict)
     {
         var resize = scenario is "AckBeforeResize" or "AckDuringResize" or "AckAfterResize";
+        var inspector = scenario == "CanvasInspector";
         var source = resize
             ? "<Window xmlns='https://github.com/avaloniaui' Width='600' Height='400'><Canvas><!--keep-->" +
               "<TextBlock Name='Label' Canvas.Left='60' Canvas.Top='40' Width='120' Height='40' Text='Before'/></Canvas></Window>"
             : "<Window xmlns='https://github.com/avaloniaui'>\r\n  <Grid Name='Host'><!--keep-->" +
               "<TextBlock Name='Label' Text='Before'/><TextBlock Text='{Binding Value}'/></Grid>\r\n</Window>";
+        if (inspector)
+            source = "<Window xmlns='https://github.com/avaloniaui' xmlns:u='using:Unknown'>\r\n  <Canvas><!--keep-->\r\n" +
+                "    <Button Name='First' Width='120' Content='Before' u:Extra.Flag='opaque'/>\r\n" +
+                "    <Button Name='Second' Width='160' Canvas.Top='60'/>\r\n  </Canvas>\r\n</Window>";
         var path = Path.Combine(folder, "MainWindow.axaml");
         var disk = new UTF8Encoding(true, true);
         File.WriteAllText(path, source.Replace("Before", "Disk"), disk);
@@ -59,7 +66,7 @@ internal static partial class Program
         var vm = GridFirstVm();
         VsHostWindow window = null!;
         var host = (TestDesignerHostServices)CreateClosingHost(() => window);
-        window = new VsHostWindow(host) { DataContext = vm, ShowInTaskbar = false, ShowActivated = false };
+        window = new VsHostWindow(host) { DataContext = vm, ShowInTaskbar = false, ShowActivated = inspector };
         var pipe = $"{DesignerHostProtocol.PipePrefix}.recovery.{Guid.NewGuid():N}";
         using var bridge = new VsHostBridge(vm, window, pipe);
         using var client = new VsHostBridgeClient(new Microsoft.VisualStudio.Shell.AsyncPackage());
@@ -98,7 +105,8 @@ internal static partial class Program
             var receive = (Task)type.GetMethod("ReceiveLoopAsync", flags)!.Invoke(client, new object[] { connection })!;
             Pump(client.OpenDocumentAsync(Buffer(source, 1)));
             var expected = source.Replace("Before", "Local");
-            if (scenario == "Structure")
+            if (inspector) expected = source.Replace("Width='120'", "Width='145'");
+            else if (scenario == "Structure")
             {
                 vm.InsertAxamlControl("Button", Named4C(vm, "Host").Id, 0, 0);
                 expected = Text4C(vm);
@@ -131,7 +139,7 @@ internal static partial class Program
                 Pump(client.ReloadDocumentAsync(manual, reload.Task.Result).WaitAsync(token));
                 RequireCapability(!vm.HasUnsavedChanges && Named4C(vm, "Label").Text == "VS only", "Reload missed the live VS buffer");
             }
-            if (resize)
+            if (resize || inspector)
             {
                 var submitted = new TaskCompletionSource<DesignerHostEnvelope>(TaskCreationOptions.RunContinuationsAsynchronously);
                 var buffer = source;
@@ -144,6 +152,67 @@ internal static partial class Program
                     submitted.SetResult(request);
                     return Task.CompletedTask;
                 };
+                if (inspector)
+                {
+                    vm.ShowAxamlSourceTree = true;
+                    void Layout() { Avalonia.Threading.Dispatcher.UIThread.RunJobs(); window.UpdateLayout(); }
+                    Layout();
+                    var tabs = window.GetVisualDescendants().OfType<TabControl>().Single(t =>
+                        t.Items.OfType<TabItem>().Any(item => item.Header as string == "Структура"));
+                    tabs.SelectedItem = tabs.Items.OfType<TabItem>().Single(item => item.Header as string == "Структура");
+                    Layout();
+                    var tree = window.GetVisualDescendants().OfType<TreeView>().Single(t =>
+                        t.IsEffectivelyVisible && t.ItemsSource is IEnumerable<AxamlElementSyntax>);
+                    var first = Named4C(vm, "First").Id;
+                    var second = Named4C(vm, "Second").Id;
+                    PropertyGridTextEditor SelectWidth(string id)
+                    {
+                        tree.SetCurrentValue(TreeView.SelectedItemProperty, vm.ActiveAxamlSourceDocument!.SourceMap.ByControlId[id].Element);
+                        Layout();
+                        RequireCapability(vm.SelectedControl?.Id == id, "Source tree selected the wrong button");
+                        return window.GetVisualDescendants().OfType<PropertyGridTextEditor>().Single(f =>
+                            f.IsEffectivelyVisible && f.Row?.Key == "Width" && f.Row.ContextControlId == id);
+                    }
+                    var initial = vm.CaptureLiveDocumentSnapshot();
+                    var depth = vm.ActiveSession.UndoSnapshots.Count;
+                    EnterText(SelectWidth(first), "145");
+                    RequireCapability(vm.IsUndoBatchActive, "Width editor did not open a draft");
+                    RequireCapability(SelectWidth(second).Text == "160", "Draft leaked to the second button");
+                    RequireCapability(SelectWidth(first).Text == "145" && !vm.IsUndoBatchActive &&
+                        vm.ActiveSession.UndoSnapshots.Count == depth + 1, "Selection did not commit the draft once");
+                    var edited = vm.CaptureLiveDocumentSnapshot();
+                    vm.UndoCommand.Execute(null);
+                    Layout();
+                    RequireCapability(!vm.HasUnsavedChanges && vm.CaptureLiveDocumentSnapshot() == initial &&
+                        Text4C(vm) == source, "Undo changed the imported Canvas");
+                    vm.RedoCommand.Execute(null);
+                    Layout();
+                    Barrier();
+                    RequireCapability(vm.HasUnsavedChanges && vm.CaptureLiveDocumentSnapshot() == edited &&
+                        vm.GetControl(first)?.Width == 145 && vm.GetControl(second)?.Width == 160 &&
+                        PatchCount() == 0 && buffer == source, "Redo lost button identity or applied edits prematurely");
+                    Shortcut(false);
+                    Pump(submitted.Task.WaitAsync(token));
+                    var sent = patches.Single();
+                    var change = sent.Edits.Single();
+                    RequireCapability(sent.ExpectedVersion == 1 && change.Start == source.IndexOf("120", StringComparison.Ordinal) &&
+                        change.Length == 3 && change.NewText == "145" && buffer == expected && vm.HasUnsavedChanges,
+                        "Expected one Width literal patch awaiting ACK");
+                    Pump(client.SendPatchAppliedAsync(submitted.Task.Result.RequestId, path, Buffer(buffer, 2)));
+                    Barrier();
+                    RequireCapability(!vm.HasUnsavedChanges && vm.ActiveSession.SavedSnapshot == edited &&
+                        Text4C(vm) == expected, "ACK lost the submitted Canvas state");
+                    buffer = expected.Replace("Before", "VS only");
+                    vm.UndoCommand.Execute(null);
+                    Shortcut(false);
+                    WaitForClosingState(() => status.Text?.Contains("Ctrl+Shift+S") == true, "Missing conflict on Undo");
+                    Barrier();
+                    RequireCapability(PatchCount() == 2 && patches.Last().ExpectedVersion == 2 &&
+                        patches.Last().ExpectedChecksum == DesignerHostProtocol.ComputeChecksum(expected) &&
+                        vm.HasUnsavedChanges && Text4C(vm) == source && buffer == expected.Replace("Before", "VS only") &&
+                        File.ReadAllBytes(path).SequenceEqual(original), "Conflict overwrote local, VS or on-disk AXAML");
+                    return;
+                }
                 var label = Named4C(vm, "Label");
                 using var pointer = new PointerFixture(window);
                 var start = pointer.ResizePoint(label);

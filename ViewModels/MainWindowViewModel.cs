@@ -191,10 +191,11 @@ public partial class MainWindowViewModel : ObservableObject
     private bool _undoBatchTrackHistory;
     private EventArgs? _batchRenderChange;
 
-    internal sealed class InspectorRenderChange(string session, string controlId) : EventArgs
+    internal sealed class InspectorRenderChange(string session, string controlId, AxamlSourceMap? sourceMap) : EventArgs
     {
         public string Session { get; } = session;
         public string ControlId { get; } = controlId;
+        public AxamlSourceMap? SourceMap { get; } = sourceMap;
     }
 
     private bool _suppressNextSelectedControlChangedForSameSelection;
@@ -23399,10 +23400,13 @@ public partial class MainWindowViewModel : ObservableObject
         var singleEdit = _undoBatchDepth == 1 && _isPropertyGridEditUndoBatchOpen &&
             e.PropertyName is nameof(DesignControlModel.Width) or nameof(DesignControlModel.Text) &&
             e.PropertyName == _editingPropertyGridKey && _editingPropertyGridDocumentId == ActiveDocumentId &&
-            SelectedControl?.Id == _editingPropertyGridControlId && ReferenceEquals(sender, SelectedControl) &&
-            !HasMultipleSelection && !UsesNativeLayout && !IsAxamlRoundTripDocument;
+            SelectedControl is { } edited && edited.Id == _editingPropertyGridControlId && ReferenceEquals(sender, edited) &&
+            !HasMultipleSelection && !UsesNativeLayout &&
+            (!IsAxamlRoundTripDocument || (ActiveAxamlSourceDocument?.SourceMap.CanvasElement is not null &&
+                (edited.Type, e.PropertyName) is ("Button", "Width") or ("TextBox", "Text") &&
+                CanEditAxamlProperty(edited, e.PropertyName)));
         NotifyDesignerStateChanged(change: singleEdit
-            ? new InspectorRenderChange(DocumentSessionId, _editingPropertyGridControlId) : null);
+            ? new InspectorRenderChange(DocumentSessionId, _editingPropertyGridControlId, ActiveAxamlSourceDocument?.SourceMap) : null);
     }
 
     private void BindingSources_CollectionChanged(object? sender, NotifyCollectionChangedEventArgs e)

@@ -21,9 +21,10 @@ internal static partial class Program
         foreach (var vs in new[] { false, true })
         foreach (var scenario in new[] { "Select", "Rejected", "Blur", "Form", "FormInvalid", "Delete", "DeleteInvalid",
             "DeleteOther", "DeleteCommand", "Undo", "Redo", "History", "Late", "LostFocus", "Escape", "Source",
-            "SourceInvalid", "Correct", "FormTab", "FormLate", "FormClose", "Pointer", "PointerInvalid", "PointerClean" })
+            "SourceInvalid", "Correct", "FormTab", "FormLate", "FormClose", "Pointer", "PointerInvalid", "PointerClean", "DropOnB" })
         {
             if (!vs && scenario.StartsWith("Source", StringComparison.Ordinal)) continue;
+            if (vs && scenario == "DropOnB") continue;
             var id = $"INSPECTOR_NAV_{(vs ? "VsHost" : "Standalone")}_{scenario}";
             try { CheckInspectorNavigation(vs, scenario); Console.WriteLine("PASS " + id); }
             catch (Exception ex) { failures++; Console.Error.WriteLine($"FAIL {id} {ex}"); }
@@ -119,6 +120,42 @@ internal static partial class Program
             }
             PropertyGridTextEditor Field(string key) => window.GetVisualDescendants().OfType<PropertyGridTextEditor>()
                 .Single(x => x.IsEffectivelyVisible && x.Row?.Key == key && x.Row.ContextControlId == vm.SelectedControl!.Id);
+            if (scenario == "DropOnB")
+            {
+                var original = vm.CaptureLiveDocumentSnapshot();
+                var formB = vm.CreateNewForm("Absolute");
+                using var fixture = new PointerFixture(window);
+                fixture.DropToolbox(new Point(120, 80));
+                fixture.Refresh();
+                var sibling = vm.Controls.Single();
+                var siblingWidth = sibling.Width;
+                fixture.DropToolbox(new Point(120, 200));
+                fixture.Refresh();
+                var dropped = vm.Controls.Single(c => c.Id != sibling.Id);
+                RequireCapability(vm.ActiveDocumentId == formB.Id && vm.SelectedControl == dropped && dropped.Width != 217,
+                    "Second Toolbox drop did not select the new component on form B");
+                var prior = vm.CaptureLiveDocumentSnapshot();
+                var depth = vm.ActiveSession.UndoSnapshots.Count;
+                EnterText(Field("Width"), "217");
+                Select(sibling.Id);
+                RequireCapability(vm.SelectedControl == sibling && sibling.Width == siblingWidth, "Draft moved to the sibling");
+                Select(dropped.Id);
+                RequireCapability(vm.SelectedControl == dropped && dropped.Width == 217 && Field("Width").Text == "217" &&
+                    !vm.IsUndoBatchActive && vm.ActiveSession.UndoSnapshots.Count == depth + 1 &&
+                    vm.ActiveSession.UndoSnapshots.Peek() == prior, "Selection did not commit exactly one edit on form B");
+                var edited = vm.CaptureLiveDocumentSnapshot();
+                vm.UndoCommand.Execute(null);
+                Layout();
+                RequireCapability(vm.ActiveDocumentId == formB.Id && vm.CaptureLiveDocumentSnapshot() == prior,
+                    "Undo failed to restore the complete post-drop state on form B");
+                vm.RedoCommand.Execute(null);
+                Layout();
+                RequireCapability(vm.ActiveDocumentId == formB.Id && vm.CaptureLiveDocumentSnapshot() == edited,
+                    "Redo changed the wrong control on form B");
+                RequireCapability(vm.OpenFormDocument(document) && vm.CaptureLiveDocumentSnapshot() == original &&
+                    !vm.ActiveSession.CanUndo && !vm.ActiveSession.CanRedo, "Form B edits changed form A or its history");
+                return;
+            }
             void Trace(string label)
             {
                 Console.WriteLine($"{scenario} {label} doc={vm.ActiveDocumentId} selected={vm.SelectedControl?.Name} " +

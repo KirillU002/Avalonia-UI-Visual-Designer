@@ -3,6 +3,8 @@ using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Media;
 using Avalonia.VisualTree;
+using FormDesigner.DesignerSystem.AxamlRoundTrip;
+using FormDesigner.DesignerSystem.Metadata;
 using FormDesigner.Models;
 using FormDesigner.Services;
 using FormDesigner.ViewModels;
@@ -135,10 +137,11 @@ public partial class MainWindow
 
     private bool TryRefreshCanvasEdit(MainWindowViewModel.InspectorRenderChange edit)
     {
+        var source = VM.ActiveAxamlSourceDocument;
         if (VM.SelectedControl is not { } target || target.Id != edit.ControlId || edit.Session != VM.DocumentSessionId ||
             VM.CanvasRenderedDocumentId != VM.ActiveDocumentId || _nativeRenderedSelection != NativeSelectionStamp() ||
             VM.HasMultipleSelection || VM.IsUndoBatchActive || VM.IsUserPreviewMode || VM.UsesNativeLayout ||
-            VM.IsAxamlRoundTripDocument || !DesignerLayoutModes.IsAbsolute(VM.SurfaceLayoutMode) ||
+            !ReferenceEquals(edit.SourceMap, source?.SourceMap) || !DesignerLayoutModes.IsAbsolute(VM.SurfaceLayoutMode) ||
             _templateDraft is not null || _inlineCanvasEditor is not null || _nativePreviewPermission is not null ||
             _gridDragAnnounced || _nativeDropVisualChange is not null || _isApplyingTextChanges ||
             target.Type is not ("Button" or "TextBox" or "TextBlock" or "MaskedTextBox"))
@@ -146,8 +149,10 @@ public partial class MainWindow
 
         // Only a flat absolute Canvas. Managed layouts, nested children and background
         // borders can change the bounds or stacking order of other elements.
-        if (VM.AxamlLayoutBounds.Count != 0 || VM.Controls.Count != DesignerCanvas.Children.Count ||
+        if (VM.Controls.Count != DesignerCanvas.Children.Count ||
             VM.Controls.Count != _wrapperByControlId.Count)
+            return false;
+        if (source is null ? VM.AxamlLayoutBounds.Count != 0 : !IsFlatImportedCanvas(source))
             return false;
         RefreshPreviewMetrics();
         var chrome = VM.FormHasSystemDecorations ? DesignPreviewChromeHeight : 0;
@@ -160,27 +165,48 @@ public partial class MainWindow
         for (var i = 0; i < VM.Controls.Count; i++)
         {
             var model = VM.Controls[i];
-            if (model.Type is not ("Button" or "TextBox" or "TextBlock" or "MaskedTextBox" or "DataGrid") ||
+            if ((source is null && model.Type is not ("Button" or "TextBox" or "TextBlock" or "MaskedTextBox" or "DataGrid")) ||
                 (!string.IsNullOrEmpty(model.DescriptorId) && model.DescriptorId != model.Type) ||
                 !string.IsNullOrEmpty(model.ParentId) || model.IsTemplateInstance || model.ItemTemplate is not null ||
                 !string.IsNullOrEmpty(model.BindingSourceId) || !string.IsNullOrEmpty(model.TextBindingPath) ||
                 !_wrapperByControlId.TryGetValue(model.Id, out var wrapper) || !ReferenceEquals(wrapper.Tag, model) ||
-                !ReferenceEquals(DesignerCanvas.Children[i], wrapper) || wrapper.ZIndex != i ||
-                Canvas.GetLeft(wrapper) != model.X || Canvas.GetTop(wrapper) != model.Y ||
-                wrapper.Height != model.Height || (model != target && wrapper.Width != model.Width))
+                !ReferenceEquals(DesignerCanvas.Children[i], wrapper) || wrapper.ZIndex != i)
+                return false;
+            if (source is not null)
+            {
+                if (!VM.AxamlLayoutBounds.TryGetValue(model.Id, out var old) ||
+                    Canvas.GetLeft(wrapper) != old.X || Canvas.GetTop(wrapper) != old.Y ||
+                    wrapper.Width != old.Width || wrapper.Height != old.Height)
+                    return false;
+            }
+            else if (Canvas.GetLeft(wrapper) != model.X || Canvas.GetTop(wrapper) != model.Y ||
+                     wrapper.Height != model.Height || (model != target && wrapper.Width != model.Width))
                 return false;
             if (model == target) index = i;
         }
         if (index < 0) return false;
 
         using var stage = LayoutDropProfile.Stage("RefreshCanvasEdit");
+        var frame = new Rect(target.X, target.Y, target.Width, target.Height);
+        if (source is not null)
+        {
+            // Canvas measures its children independently. Use the same projection as a
+            // full render for Auto dimensions, margins, constraints and layout rounding.
+            var measured = AxamlLayoutProjection.Arrange(source, [target], VM.PreviewFormWidth, VM.PreviewFormHeight);
+            if (!measured.TryGetValue(target.Id, out frame) || !(frame.Width > 0 && frame.Height > 0))
+                return false;
+            VM.AxamlLayoutBounds = new System.Collections.Generic.Dictionary<string, Rect>(VM.AxamlLayoutBounds)
+            {
+                [target.Id] = frame
+            };
+        }
         _hasPendingAuthoredDesignerChange = false;
         _isApplyingTextChanges = true;
         try
         {
-            var replacement = CreateDesignerWrapper(target, target.Width, target.Height);
-            Canvas.SetLeft(replacement, target.X);
-            Canvas.SetTop(replacement, target.Y);
+            var replacement = CreateDesignerWrapper(target, frame.Width, frame.Height);
+            Canvas.SetLeft(replacement, frame.X);
+            Canvas.SetTop(replacement, frame.Y);
             replacement.ZIndex = index;
             DesignerCanvas.Children[index] = replacement;
             _wrapperByControlId[target.Id] = replacement;
@@ -193,6 +219,39 @@ public partial class MainWindow
             return true;
         }
         finally { _isApplyingTextChanges = false; }
+    }
+
+    private bool IsFlatImportedCanvas(AxamlRoundTripDocument source)
+    {
+        static bool HasMarkup(AxamlElementSyntax element) =>
+            element.Attributes.Any(a => a.Value.Contains('{') || a.Value.Contains("&#", StringComparison.Ordinal));
+
+        var map = source.SourceMap;
+        if (map.CanvasElement is not { } canvas || canvas.Parent != source.Syntax.Root ||
+            source.Syntax.Root.Children.Count != 1 || canvas.Children.Count != VM.Controls.Count ||
+            map.Controls.Count != VM.Controls.Count || VM.AxamlLayoutBounds.Count != VM.Controls.Count ||
+            source.MeasuredGridTracks.Count != 0 || !source.CapabilityReport.CanSafelyPatch ||
+            HasMarkup(source.Syntax.Root) || HasMarkup(canvas))
+            return false;
+
+        foreach (var model in VM.Controls)
+        {
+            if (!map.TryGet(model.Id, out var reference) || reference.ProjectComponent is not null ||
+                reference.Element.Parent != canvas || !string.IsNullOrEmpty(reference.ParentId) || reference.ControlType != model.Type ||
+                reference.Element.Children.Count != 0 || HasMarkup(reference.Element) || reference.ExpressionValues.Count != 0 ||
+                model.CustomProperties.Any(p => p.Key.StartsWith(PropertyExpressions.Prefix, StringComparison.Ordinal)))
+                return false;
+
+            // Unbound, empty tables and masks can be passive siblings only.
+            // The importer's Group alias alone is not proof of the source type.
+            var type = reference.Element.LocalName;
+            if (type is "Button" or "TextBox" or "TextBlock" && type == model.Type)
+                continue;
+            if (type is not ("MaskedTextBox" or "DataGrid") || model == VM.SelectedControl ||
+                reference.Element.Attributes.Any(a => a.Name is not ("Name" or "x:Name" or "Width" or "Height" or "Canvas.Left" or "Canvas.Top")))
+                return false;
+        }
+        return true;
     }
 
     private bool TryRefreshSingleSelection()
