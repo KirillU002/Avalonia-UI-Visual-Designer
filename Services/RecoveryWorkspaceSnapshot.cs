@@ -1,4 +1,5 @@
 using FormDesigner.Models;
+using System.Buffers;
 using System.Collections.Immutable;
 using System.Linq;
 using System.Text.Json;
@@ -39,7 +40,7 @@ internal sealed class RecoveryWorkspaceSnapshot
             form.UndoSnapshots?.ToImmutableArray(), form.RedoSnapshots?.ToImmutableArray())).ToImmutableArray();
     }
 
-    internal byte[] Serialize(JsonSerializerOptions options)
+    internal void WriteTo(IBufferWriter<byte> destination, JsonSerializerOptions options)
     {
         var root = JsonObject.Create(_workspace)!;
         var forms = root[nameof(WorkspaceModel.Project)]![nameof(DesignerProjectModel.Forms)]!.AsArray();
@@ -52,6 +53,7 @@ internal sealed class RecoveryWorkspaceSnapshot
             form[nameof(DesignerFormDocument.UndoSnapshots)] = JsonValue.Create(history.Undo);
             form[nameof(DesignerFormDocument.RedoSnapshots)] = JsonValue.Create(history.Redo);
         }
-        return JsonSerializer.SerializeToUtf8Bytes(root, options);
+        using var writer = new Utf8JsonWriter(destination, new JsonWriterOptions { Indented = options.WriteIndented });
+        root.WriteTo(writer, options);
     }
 }

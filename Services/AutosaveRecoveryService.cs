@@ -106,11 +106,10 @@ public sealed class AutosaveRecoveryService
     private static void WriteTemporary(string path, byte[] header, RecoveryWorkspaceSnapshot? snapshot,
         CancellationToken cancellation)
     {
-        var workspace = snapshot?.Serialize(JsonOptions);
         cancellation.ThrowIfCancellationRequested();
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
-        if (workspace == null)
+        if (snapshot == null)
         {
             output.Write(header);
             return;
@@ -126,18 +125,52 @@ public sealed class AutosaveRecoveryService
         int split = checked((int)reader.TokenStartIndex + 1);
         output.Write(header.AsSpan(0, split));
         cancellation.ThrowIfCancellationRequested();
-        ReadOnlySpan<byte> json = workspace;
-        var buffer = new byte[64 * 1024];
-        while (!json.IsEmpty)
-        {
-            cancellation.ThrowIfCancellationRequested();
-            var status = JavaScriptEncoder.Default.EncodeUtf8(json, buffer, out int consumed, out int written);
-            if (consumed == 0 || status is not (OperationStatus.Done or OperationStatus.DestinationTooSmall))
-                throw new JsonException("Ошибка кодирования черновика.");
-            output.Write(buffer, 0, written);
-            json = json[consumed..];
-        }
+        snapshot.WriteTo(new DocumentJsonWriter(output, cancellation), JsonOptions);
         output.Write(header.AsSpan(split));
+    }
+
+    // Utf8JsonWriter commits complete spans to Advance. Escape them straight into
+    // the outer JSON string, without pooling a buffer for the entire Undo history.
+    private sealed class DocumentJsonWriter : IBufferWriter<byte>
+    {
+        private readonly Stream _output;
+        private readonly CancellationToken _cancellation;
+        private readonly byte[] _encoded = new byte[64 * 1024];
+        private byte[] _input = new byte[64 * 1024];
+
+        public DocumentJsonWriter(Stream output, CancellationToken cancellation)
+        {
+            _output = output;
+            _cancellation = cancellation;
+        }
+
+        public Memory<byte> GetMemory(int sizeHint = 0)
+        {
+            _cancellation.ThrowIfCancellationRequested();
+            if (_input.Length < sizeHint)
+            {
+                // Consecutive history entries often grow by just a few characters.
+                var capacity = Math.Min(Array.MaxLength, _input.Length + _input.Length / 4L);
+                _input = new byte[Math.Max(sizeHint, capacity)];
+            }
+            return _input;
+        }
+
+        public Span<byte> GetSpan(int sizeHint = 0) => GetMemory(sizeHint).Span;
+
+        public void Advance(int count)
+        {
+            ReadOnlySpan<byte> json = _input.AsSpan(0, count);
+            while (!json.IsEmpty)
+            {
+                _cancellation.ThrowIfCancellationRequested();
+                var status = JavaScriptEncoder.Default.EncodeUtf8(json, _encoded, out int consumed, out int written);
+                if (consumed == 0 || status is not (OperationStatus.Done or OperationStatus.DestinationTooSmall))
+                    throw new JsonException("Ошибка кодирования черновика.");
+                _output.Write(_encoded, 0, written);
+                json = json[consumed..];
+            }
+        }
     }
 
     public async Task<RecoveryDraftFileModel?> TryLoadDraftAsync()

@@ -54,10 +54,9 @@ internal static partial class Program
         {
             var service = new AutosaveRecoveryService(Path.Combine(BetaFolder, "recovery-publication"));
             Pump(service.SaveDraftAsync(new RecoveryDraftFileModel { DocumentJson = "old-json" }));
-            using var reader = new FileStream(service.RecoveryFilePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var reader = OpenRecoveryReader(service.RecoveryFilePath);
             Pump(service.SaveDraftAsync(new RecoveryDraftFileModel { DocumentJson = "new-json" }));
-            using var text = new StreamReader(reader);
-            var old = JsonSerializer.Deserialize<RecoveryDraftFileModel>(text.ReadToEnd());
+            var old = JsonSerializer.Deserialize<RecoveryDraftFileModel>(reader.ReadToEnd());
             RequireCapability(old?.DocumentJson == "old-json", "Publishing recovery mutated bytes belonging to an existing reader.");
             var current = service.TryLoadDraftAsync(); Pump(current);
             RequireCapability(current.Result?.DocumentJson == "new-json", "The committed recovery draft was not published.");

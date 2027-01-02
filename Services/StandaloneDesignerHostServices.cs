@@ -265,8 +265,20 @@ public sealed class PhysicalDesignerFileSystem : IDesignerFileSystem
             Directory.CreateDirectory(directory);
 
         var temporaryPath = $"{path}.{Guid.NewGuid():N}.tmp";
-        await File.WriteAllTextAsync(temporaryPath, contents, encoding ?? new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), cancellationToken);
-        File.Move(temporaryPath, path, overwrite: true);
+        try
+        {
+            await File.WriteAllTextAsync(temporaryPath, contents, encoding ?? new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), cancellationToken);
+            File.Move(temporaryPath, path, overwrite: true);
+        }
+        catch
+        {
+            // A failed replace can leave the entire project next to the original.
+            // Preserve the save error even if the temporary file is locked too.
+            try { File.Delete(temporaryPath); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+            throw;
+        }
     }
 
     public void DeleteFile(string path)

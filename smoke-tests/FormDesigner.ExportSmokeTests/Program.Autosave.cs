@@ -1,5 +1,6 @@
 using Avalonia.Controls;
 using Avalonia.Input;
+using Avalonia.Threading;
 using Avalonia.VisualTree;
 using FormDesigner.Controls;
 using FormDesigner.Models;
@@ -12,12 +13,15 @@ namespace FormDesigner.ExportSmokeTests;
 
 internal static partial class Program
 {
+    private static StreamReader OpenRecoveryReader(string path) =>
+        new(new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete));
+
     private static int RunAutosaveChecks()
     {
         int failed = 0;
         foreach (var scenario in new[] { "Exact", "LaterEdit", "Discard", "Reload", "Close", "SwitchBack",
                      "NewerFile", "PublishDenied", "NoDirectory", "PendingRecovery", "SaveAndEdit",
-                     "SameStamp", "NewerRead", "LegacyRestore" })
+                     "SameStamp", "NewerRead", "LegacyRestore", "DiskSave", "DiskSaveDenied", "History" })
         {
             try { CheckAutosave(scenario); Console.WriteLine("PASS AUTOSAVE_" + scenario); }
             catch (Exception ex) { failed++; Console.Error.WriteLine("FAIL AUTOSAVE_" + scenario + " " + ex); }
@@ -68,6 +72,19 @@ internal static partial class Program
                 vm.UndoCommand.Execute(null);
                 RequireCapability(vm.ActiveSession.RedoSnapshots.Count != 0, "Missing Redo fixture");
             }
+            if (scenario == "History")
+            {
+                Edit("History");
+                // Exercise multiple writer buffers, including increasingly large escaped tokens.
+                for (int i = 0; i < 20; i++)
+                {
+                    var document = JsonSerializer.Deserialize<DesignerDocumentFileModel>(vm.ActiveSession.CurrentSnapshot)!;
+                    document.Controls.Single().Text = $"Шаг {i} 😀\r\n\"<&>\\" + new string('a', 65_531 + i * 137);
+                    var snapshot = JsonSerializer.Serialize(document);
+                    if (i < 15) vm.ActiveSession.PushUndoSnapshot(snapshot);
+                    else vm.ActiveSession.PushRedoSnapshot(snapshot);
+                }
+            }
             // Large enough to span multiple writes. The first UI turn owns every
             // operation up to Finish, including cancellation or a newer edit.
             var resource = new DesignerResourceModel { Content =
@@ -76,6 +93,73 @@ internal static partial class Program
             var project = new ProjectWorkspaceService();
             var undo = vm.ActiveSession.GetUndoSnapshotsForPersistence().ToArray();
             var redo = vm.ActiveSession.GetRedoSnapshotsForPersistence().ToArray();
+            if (scenario is "DiskSave" or "DiskSaveDenied")
+            {
+                var denied = scenario == "DiskSaveDenied";
+                var folder = Directory.CreateDirectory(Path.Combine(service.RecoveryDirectoryPath, "documents"));
+                var disk = Path.Combine(folder.FullName, "project.json");
+                var initial = (Task<bool>)type.GetMethod("SaveDocumentToPathAsync", flags)!.Invoke(window, new object[] { disk })!;
+                Pump(initial);
+                RequireCapability(initial.Result && !vm.HasUnsavedWorkspaceChanges, "Initial save failed");
+                var before = File.ReadAllText(disk);
+                Edit("A");
+                Tick();
+                Finish();
+                var a = Read().DocumentJson;
+                RequireCapability(project.TryDeserializeWorkspace(a, out var savedA) &&
+                    savedA.Project.Forms.Single(f => f.Id == second.Id).Document.Controls.Single().Text == "A", "Missing A");
+                using var reader = OpenRecoveryReader(path);
+                Tick();
+                var pendingA = project.SerializeWorkspace(vm.Workspace); // Each capture updates UpdatedUtc.
+                RequireCapability(Busy() && SpinWait.SpinUntil(() =>
+                {
+                    var temp = Directory.EnumerateFiles(service.RecoveryDirectoryPath, "*.tmp").SingleOrDefault();
+                    if (temp == null) return false;
+                    try { return JsonSerializer.Deserialize<RecoveryDraftFileModel>(File.ReadAllText(temp))?.DocumentJson == pendingA; }
+                    catch (IOException) { return false; } // Still open for exclusive writing.
+                }, TimeSpan.FromSeconds(15)), "A did not reach publication");
+                Edit("B");
+                RequireCapability(vm.Controls.Single().Text == "B" && vm.HasUnsavedWorkspaceChanges, "Missing B");
+                bool released = false;
+                Dispatcher.UIThread.Post(() => released = true, DispatcherPriority.Normal);
+                using (var locked = denied ? File.Open(disk, FileMode.Open, FileAccess.Read, FileShare.Read) : null)
+                {
+                    // Await only Save's continuations. A's publication requires Normal priority.
+                    var previous = SynchronizationContext.Current;
+                    try
+                    {
+                        SynchronizationContext.SetSynchronizationContext(new AvaloniaSynchronizationContext(DispatcherPriority.Send));
+                        var save = (Task<bool>)type.GetMethod("SaveCurrentDocumentAsync", flags)!.Invoke(window, null)!;
+                        RequireCapability(SpinWait.SpinUntil(() =>
+                        {
+                            Dispatcher.UIThread.RunJobs(DispatcherPriority.Send);
+                            return save.IsCompleted;
+                        }, TimeSpan.FromSeconds(15)) && save.Result == !denied, "Explicit Save failed to settle " + vm.StatusText);
+                    }
+                    finally { SynchronizationContext.SetSynchronizationContext(previous); }
+                }
+                var written = File.ReadAllText(disk);
+                RequireCapability(Busy() && !released && (denied ? written == before :
+                    project.TryDeserializeWorkspace(written, out var savedB) &&
+                    savedB.Project.Forms.Single(f => f.Id == second.Id).Document.Controls.Single().Text == "B") &&
+                    vm.HasUnsavedWorkspaceChanges == denied, "Wrong disk or saved state before releasing A");
+                Finish();
+                var current = service.TryLoadDraftAsync();
+                Pump(current);
+                RequireCapability(released && File.ReadAllText(disk) == written &&
+                    vm.HasUnsavedWorkspaceChanges == denied && vm.Controls.Single().Text == "B" &&
+                    (denied ? current.Result?.DocumentJson is string draft && (draft == a || draft == pendingA)
+                            : current.Result == null && !File.Exists(path)) &&
+                    JsonSerializer.Deserialize<RecoveryDraftFileModel>(reader.ReadToEnd())?.DocumentJson == a,
+                    "Stale publication, lost recovery or corrupt open reader");
+                vm.UndoCommand.Execute(null);
+                RequireCapability(vm.Controls.Single().Text == "A" && vm.HasUnsavedWorkspaceChanges, "Undo to A");
+                vm.RedoCommand.Execute(null);
+                RequireCapability(vm.Controls.Single().Text == "B" && vm.HasUnsavedWorkspaceChanges == denied, "Redo to B");
+                RequireCapability(!Directory.EnumerateFiles(service.RecoveryDirectoryPath, "*.tmp", SearchOption.AllDirectories).Any(),
+                    "Abandoned temporary file after explicit Save");
+                return;
+            }
             if (scenario == "LegacyRestore")
             {
                 var legacy = new RecoveryDraftFileModel { DocumentJson = vm.ExportWorkspaceJson() };
@@ -121,6 +205,9 @@ internal static partial class Program
                 RequireCapability(Busy(), "Must exercise in-flight write");
                 switch (scenario)
                 {
+                    case "History":
+                        RequireCapability(undo.Length >= 15 && redo.Length == 5, "Missing history fixture");
+                        goto case "Exact";
                     case "Exact":
                         var expected = project.SerializeWorkspace(vm.Workspace);
                         Finish();
