@@ -9639,8 +9639,12 @@ public partial class MainWindowViewModel : ObservableObject
             throw new InvalidOperationException("Активный документ не был открыт через AXAML Import.");
 
         PersistActiveFormDocumentState(refreshProjectViews: false);
-        return CreateAxamlSnapshotPatch(CreateDocumentFileModel(), currentSourceText);
+        return CreateLiveAxamlPatch(currentSourceText);
     }
+
+    // Exporting an unacknowledged copy must not commit an editor snapshot or advance Undo.
+    public AxamlPatchResult CreateLiveAxamlPatch(string? currentSourceText) =>
+        CreateAxamlSnapshotPatch(CreateDocumentFileModel(), currentSourceText);
 
     // Both Save and VS Apply compare against the last acknowledged buffer.
     // The active projection can already contain unsaved structural edits.

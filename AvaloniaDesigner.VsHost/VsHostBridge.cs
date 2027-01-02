@@ -13,8 +13,8 @@ using System.Threading.Tasks;
 namespace AvaloniaDesigner.VsHost;
 
 /// <summary>
-/// Owns one Visual Studio document snapshot. It never writes an AXAML file: ApplyAsync returns
-/// source-preserving edits to the bridge, and only the editor buffer decides when to persist them.
+/// Only Visual Studio persists the original document. A disconnected editor can
+/// export a separate text copy without changing the acknowledged AXAML snapshot.
 /// </summary>
 public sealed partial class VsHostBridge : IDisposable
 {
@@ -58,6 +58,7 @@ public sealed partial class VsHostBridge : IDisposable
 
     public async Task ApplyAsync()
     {
+        if (_window.SaveRecoveryCopy != null) { SetStatus(RecoveryHint); return; }
         if(_requiresReload){SetStatus("Состояние буфера не подтверждено. Перезагрузите AXAML из Visual Studio перед Apply.");return;}
         if (_pendingPatch is not null)
         {
@@ -206,6 +207,8 @@ public sealed partial class VsHostBridge : IDisposable
             await server.WaitForConnectionAsync(_cancellation.Token);
             _connection = new NamedPipeProtocolConnection(server);
             connected=true;
+            _window.SaveRecoveryCopy = null;
+            _connectionGeneration++;
             SetStatus("Visual Studio подключена.");
             Log("VSHOST_PROTOCOL_HANDSHAKE", "pipe connected");
 
@@ -232,9 +235,11 @@ public sealed partial class VsHostBridge : IDisposable
             _pendingRefresh = null;
             if(connected){_pendingPatch=null;_requiresReload=_document is not null;}
             if (!_disposed)
-                SetStatus(_viewModel.HasUnsavedChanges
-                    ? "Visual Studio отключена. Неприменённые изменения сохранены в открытом Designer. Не закрывайте окно до восстановления соединения."
-                    : "Avalonia Designer отключён от Visual Studio.");
+            {
+                if (connected && _document != null)
+                    _window.SaveRecoveryCopy = SaveRecoveryCopyAsync;
+                SetStatus(_window.SaveRecoveryCopy != null ? RecoveryHint : "Avalonia Designer отключён от Visual Studio.");
+            }
             Log("VSHOST_DISCONNECTED", "pipe closed");
         }
         return connected;
@@ -666,6 +671,7 @@ public sealed partial class VsHostBridge : IDisposable
         _disposed = true;
         _pendingRefresh = null;
         _window.HasPendingDocumentChanges = null;
+        _window.SaveRecoveryCopy = null;
         _cancellation.Cancel();
         _connection?.Dispose();
         _cancellation.Dispose();

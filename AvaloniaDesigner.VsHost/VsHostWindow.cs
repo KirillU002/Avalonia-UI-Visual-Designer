@@ -17,10 +17,12 @@ namespace AvaloniaDesigner.VsHost;
 public sealed class VsHostWindow : MainWindow
 {
     private readonly TextBlock _statusText;
+    private readonly IDesignerFilePickerService _filePicker;
 
     public VsHostWindow(IDesignerHostServices hostServices)
         : base(hostServices, DesignerDocumentPersistence.HostBuffer)
     {
+        _filePicker = hostServices.FilePicker;
         var applyButton = new Button
         {
             Content = "Применить изменения",
@@ -75,6 +77,10 @@ public sealed class VsHostWindow : MainWindow
     public event EventHandler? ProjectRefreshRequested;
 
     internal Func<bool>? HasPendingDocumentChanges { get; set; }
+    internal Func<IDesignerFilePickerService, Task>? SaveRecoveryCopy { get; set; }
+
+    protected override Task SaveHostDocumentAsAsync() =>
+        SaveRecoveryCopy?.Invoke(_filePicker) ?? base.SaveHostDocumentAsAsync();
 
     protected override bool HasChangesToConfirm() => HasPendingDocumentChanges?.Invoke() ?? base.HasChangesToConfirm();
 

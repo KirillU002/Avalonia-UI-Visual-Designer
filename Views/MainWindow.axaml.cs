@@ -151,6 +151,7 @@ public partial class MainWindow : Window
     private readonly DesignerDocumentPersistence _documentPersistence;
     protected bool UsesHostDocumentBuffer => _documentPersistence == DesignerDocumentPersistence.HostBuffer;
     protected virtual Task<bool> ApplyHostDocumentAsync() => Task.FromResult(false);
+    protected virtual Task SaveHostDocumentAsAsync() => ApplyHostDocumentAsync();
     protected virtual bool HasChangesToConfirm() => VM.HasUnsavedWorkspaceChanges;
     protected virtual void ReloadHostDocument() { }
 
@@ -10761,7 +10762,7 @@ public partial class MainWindow : Window
 
     private async void SaveDocumentAsButton_Click(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
     {
-        if (UsesHostDocumentBuffer) { await ApplyHostDocumentAsync(); return; }
+        if (UsesHostDocumentBuffer) { await SaveHostDocumentAsAsync(); return; }
         if (VM.IsAxamlRoundTripDocument)
             await SaveAxamlDocumentAsAsync();
         else
