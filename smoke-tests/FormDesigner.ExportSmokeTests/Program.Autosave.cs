@@ -21,7 +21,7 @@ internal static partial class Program
         int failed = 0;
         foreach (var scenario in new[] { "Exact", "LaterEdit", "Discard", "Reload", "Close", "SwitchBack",
                      "NewerFile", "PublishDenied", "NoDirectory", "PendingRecovery", "SaveAndEdit",
-                     "SameStamp", "NewerRead", "LegacyRestore", "DiskSave", "DiskSaveDenied", "History" })
+                     "SameStamp", "NewerRead", "LegacyRestore", "DiskSave", "DiskSaveDenied", "History", "SameContent", "ChangedContent" })
         {
             try { CheckAutosave(scenario); Console.WriteLine("PASS AUTOSAVE_" + scenario); }
             catch (Exception ex) { failed++; Console.Error.WriteLine("FAIL AUTOSAVE_" + scenario + " " + ex); }
@@ -65,6 +65,51 @@ internal static partial class Program
                     x.IsEffectivelyVisible && x.Row?.Key == "Text" && x.Row.ContextControlId == box.Id);
                 EnterText(field, text);
                 InspectorKey(field, Key.Enter);
+            }
+            if (scenario is "SameContent" or "ChangedContent")
+            {
+                Edit("Кавычки \" & ёж 😀");
+                box.PlaceholderText = new string('a', 70_000);
+                var property = new DesignPropertyValueModel { Key = "Extra", ValueJson = "1" };
+                box.CustomProperties.Add(property);
+                vm.ExportDocumentJson();
+                var previous = vm.ActiveSession.CurrentSnapshot;
+                var revision = vm.ActiveSession.Revision;
+                var priorUndo = vm.ActiveSession.GetUndoSnapshotsForPersistence().ToArray();
+                var priorRedo = vm.ActiveSession.GetRedoSnapshotsForPersistence().ToArray();
+                var inactive = vm.Workspace.Project.Forms.Single(f => f.Id == first);
+                var inactiveHistory = inactive.CurrentSnapshot;
+                inactive.Document.FormTitle = "Несохранённый заголовок";
+                if (scenario == "ChangedContent")
+                    property.ValueJson = "2"; // Same length, not an Inspector transaction.
+                var expected = vm.CaptureLiveDocumentSnapshot();
+                RequireCapability(previous.Length == expected.Length && previous.Length > 70_000 &&
+                    (previous == expected) == (scenario == "SameContent") && vm.ActiveSession.CurrentSnapshot == previous &&
+                    vm.ActiveSession.Revision == revision,
+                    "Expected the existing snapshot to predate a direct model edit");
+                Tick();
+                var workspace = new ProjectWorkspaceService();
+                var expectedJson = workspace.SerializeWorkspace(vm.Workspace);
+                inactive.Document.FormTitle = "После захвата";
+                Finish();
+                var recovery = Read();
+                RequireCapability(recovery.DocumentJson == expectedJson, "Captured workspace differs from explicit serialization");
+                RequireCapability(workspace.TryDeserializeWorkspace(recovery.DocumentJson, out var saved), "Invalid recovery");
+                var active = saved.Project.Forms.Single(f => f.Id == second.Id);
+                var other = saved.Project.Forms.Single(f => f.Id == first);
+                RequireCapability(other.Document.FormTitle == "Несохранённый заголовок" && other.CurrentSnapshot == inactiveHistory &&
+                    active.Document.Controls.Single().PlaceholderText == box.PlaceholderText &&
+                    active.Document.Controls.Single().CustomProperties.Single(p => p.Key == "Extra").ValueJson == property.ValueJson &&
+                    active.CurrentSnapshot == expected && vm.ActiveSession.CurrentSnapshot == expected &&
+                    vm.ActiveSession.Revision > revision && vm.HasUnsavedWorkspaceChanges &&
+                    active.UndoSnapshots.SequenceEqual(priorUndo) && active.RedoSnapshots.SequenceEqual(priorRedo) &&
+                    vm.ActiveSession.GetUndoSnapshotsForPersistence().SequenceEqual(priorUndo) &&
+                    vm.ActiveSession.GetRedoSnapshotsForPersistence().SequenceEqual(priorRedo),
+                    "Autosave changed history or reused stale content");
+                if (scenario == "SameContent")
+                    RequireCapability(ReferenceEquals(previous, vm.ActiveSession.CurrentSnapshot),
+                        "Autosave allocated a duplicate long snapshot");
+                return;
             }
             if (scenario == "Exact")
             {

@@ -8514,7 +8514,7 @@ public partial class MainWindowViewModel : ObservableObject
         DesignerChanged?.Invoke(this, EventArgs.Empty);
     }
 
-    private void PersistActiveFormDocumentState(bool refreshProjectViews = true)
+    private void PersistActiveFormDocumentState(bool refreshProjectViews = true, bool forRecovery = false)
     {
         if (_isApplyingDocument || ActiveFormDocument is null)
             return;
@@ -8523,7 +8523,9 @@ public partial class MainWindowViewModel : ObservableObject
         form.Document = CreateDocumentFileModel();
         ActiveSession.UpdateDocument(form.Document, form);
         form.Name = string.IsNullOrWhiteSpace(form.Document.FormTitle) ? form.DisplayName : form.Document.FormTitle;
-        var freshSnapshot = JsonSerializer.Serialize(form.Document, JsonOptions);
+        var freshSnapshot = forRecovery
+            ? RecoveryWorkspaceSnapshot.CaptureDocument(form.Document, _currentSnapshot, JsonOptions)
+            : JsonSerializer.Serialize(form.Document, JsonOptions);
         // Reading an AXAML patch for VS must not restart the typing interval
         // after an explicit command has closed its Undo transaction.
         if (!IsAxamlRoundTripDocument || _currentSnapshot != freshSnapshot)
@@ -9497,9 +9499,9 @@ public partial class MainWindowViewModel : ObservableObject
 
     internal RecoveryWorkspaceSnapshot CaptureRecoveryWorkspace()
     {
-        PersistActiveFormDocumentState();
+        PersistActiveFormDocumentState(forRecovery: true);
         _projectWorkspaceService.EnsureWorkspaceDefaults(Workspace);
-        return new RecoveryWorkspaceSnapshot(Workspace);
+        return new RecoveryWorkspaceSnapshot(Workspace, JsonOptions);
     }
 
     public string ExportWorkspaceJson()
