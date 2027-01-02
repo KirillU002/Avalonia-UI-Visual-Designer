@@ -2,7 +2,9 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Layout;
 using Avalonia.Media;
+using FormDesigner.Controls;
 using FormDesigner.DesignerSystem.Hosting;
+using FormDesigner.ViewModels;
 using FormDesigner.Views;
 using System;
 using System.Threading.Tasks;
@@ -17,6 +19,7 @@ namespace AvaloniaDesigner.VsHost;
 public sealed class VsHostWindow : MainWindow
 {
     private readonly TextBlock _statusText;
+    private readonly Button _detailsButton;
     private readonly IDesignerFilePickerService _filePicker;
 
     public VsHostWindow(IDesignerHostServices hostServices)
@@ -38,8 +41,8 @@ public sealed class VsHostWindow : MainWindow
         reloadButton.Click += (_, _) => ReloadHostDocument();
         var refreshComponents = new Button { Content = "Обновить компоненты", Classes = { "toolbar-button" } };
         refreshComponents.Click += (_, _) => ProjectRefreshRequested?.Invoke(this, EventArgs.Empty);
-        var detailsButton = new Button { Content = "Подробнее", Classes = { "toolbar-button" } };
-        detailsButton.Click += (_, _) => ShowAxamlImportReport();
+        _detailsButton = new Button { Content = "Подробнее", Classes = { "toolbar-button" } };
+        _detailsButton.Click += (_, _) => ShowAxamlImportReport();
 
         _statusText = new TextBlock
         {
@@ -65,7 +68,7 @@ public sealed class VsHostWindow : MainWindow
             {
                 Orientation = Orientation.Horizontal,
                 Spacing = 8,
-                Children = { _statusText, detailsButton, applyButton, reloadButton, refreshComponents }
+                Children = { _statusText, _detailsButton, applyButton, reloadButton, refreshComponents }
             }
         };
 
@@ -78,6 +81,34 @@ public sealed class VsHostWindow : MainWindow
 
     internal Func<bool>? HasPendingDocumentChanges { get; set; }
     internal Func<IDesignerFilePickerService, Task>? SaveRecoveryCopy { get; set; }
+
+    internal bool HasInspectorDraft => PendingInspectorRow != null;
+
+    internal void PrepareRecoveryPickerFocus()
+    {
+        // After Enter/Esc the field still has focus. Restoring it when the native
+        // picker closes would start an empty Undo batch and invalidate the copy.
+        if (FocusManager?.GetFocusedElement() is PropertyGridTextEditor)
+            _detailsButton.Focus();
+    }
+
+    internal string? InspectorHint(bool includeActiveField = false)
+    {
+        var row = PendingInspectorRow;
+        if (row?.ValidationState == PropertyGridValidationState.Error)
+            return $"Исправьте {row.Key} или нажмите Esc в этом поле.";
+        if (row == null && !(includeActiveField && FocusManager?.GetFocusedElement() is PropertyGridTextEditor))
+            return null;
+        return "Enter — принять ввод, Esc — отменить." +
+            (SaveRecoveryCopy != null ? " Затем Ctrl+Shift+S." : "");
+    }
+
+    protected override bool CanLeaveHostEditor()
+    {
+        if (InspectorHint() is not { } hint) return true;
+        SetBridgeStatus(hint);
+        return false;
+    }
 
     protected override Task SaveHostDocumentAsAsync() =>
         SaveRecoveryCopy?.Invoke(_filePicker) ?? base.SaveHostDocumentAsAsync();

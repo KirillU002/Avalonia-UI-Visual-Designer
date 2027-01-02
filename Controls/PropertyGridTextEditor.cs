@@ -22,6 +22,12 @@ public sealed class PropertyGridTextEditor : TextBox
     private bool _isApplyingText;
     private bool _isCancelling;
     private string _initialText = "";
+    private string? _valueBeforeError;
+
+    // TextBox edits are not part of the document snapshot until the row accepts them.
+    internal bool HasPendingInput => _attachedRow is { IsReadOnly: false, IsStyleDraft: false } row &&
+        ((_valueBeforeError != null && row.ValidationState == PropertyGridValidationState.Error) ||
+         ((_isEditing || IsFocused) && (Text ?? "") != row.Value));
 
     public PropertyGridTextEditor()
     {
@@ -143,6 +149,7 @@ public sealed class PropertyGridTextEditor : TextBox
 
     private void DetachRow()
     {
+        _valueBeforeError = null;
         if (_attachedRow is not null)
             _attachedRow.PropertyChanged -= Row_PropertyChanged;
 
@@ -185,8 +192,15 @@ public sealed class PropertyGridTextEditor : TextBox
 
         var text = Text ?? "";
         var viewModel = GetViewModel();
+        var previous = row.Value;
         if (row.IsStyleDraft) row.Value = text;
         else viewModel?.CommitPropertyGridEdit(row, text);
+        // The validator keeps the rejected text in row.Value. Esc must restore
+        // the accepted value even after a blur, refocus or another failed attempt.
+        if (row.ValidationState == PropertyGridValidationState.Error && ReferenceEquals(row, _attachedRow))
+            _valueBeforeError ??= previous;
+        else
+            _valueBeforeError = null;
         _isEditing = false;
         _initialText = row.Value;
         viewModel?.EndPropertyGridTextEdit(row);
@@ -202,6 +216,12 @@ public sealed class PropertyGridTextEditor : TextBox
         _isApplyingText = true;
         try
         {
+            if (_valueBeforeError is { } accepted && row?.ValidationState == PropertyGridValidationState.Error)
+            {
+                row.Value = _initialText = accepted;
+                row.ValidationMessage = "";
+            }
+            _valueBeforeError = null;
             Text = _initialText;
         }
         finally

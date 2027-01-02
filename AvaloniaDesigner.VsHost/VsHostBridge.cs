@@ -58,7 +58,7 @@ public sealed partial class VsHostBridge : IDisposable
 
     public async Task ApplyAsync()
     {
-        if (_window.SaveRecoveryCopy != null) { SetStatus(RecoveryHint); return; }
+        if (_window.SaveRecoveryCopy != null) { SetStatus(_window.InspectorHint() ?? RecoveryHint); return; }
         if(_requiresReload){SetStatus("Состояние буфера не подтверждено. Перезагрузите AXAML из Visual Studio перед Apply.");return;}
         if (_pendingPatch is not null)
         {
@@ -238,7 +238,7 @@ public sealed partial class VsHostBridge : IDisposable
             {
                 if (connected && _document != null)
                     _window.SaveRecoveryCopy = SaveRecoveryCopyAsync;
-                SetStatus(_window.SaveRecoveryCopy != null ? RecoveryHint : "Avalonia Designer отключён от Visual Studio.");
+                SetStatus(_window.SaveRecoveryCopy != null ? _window.InspectorHint() ?? RecoveryHint : "Avalonia Designer отключён от Visual Studio.");
             }
             Log("VSHOST_DISCONNECTED", "pipe closed");
         }
@@ -439,7 +439,7 @@ public sealed partial class VsHostBridge : IDisposable
                 // can still leave a new Redo branch, so dirty alone is insufficient.
                 if (!requested && MustKeepWorkspaceOnOpen()) return false;
                 if (requested && (!IsCurrentRefresh(request) || (reload
-                    ? _pendingRefresh!.ConfirmedSnapshot != _viewModel.CaptureLiveDocumentSnapshot()
+                    ? _window.HasInspectorDraft || _pendingRefresh!.ConfirmedSnapshot != _viewModel.CaptureLiveDocumentSnapshot()
                     : HasPendingDocumentChanges())))
                     return false;
                 _pendingRefresh = null;
@@ -516,7 +516,7 @@ public sealed partial class VsHostBridge : IDisposable
     {
         // Designer preferences (e.g. snapping) change the workspace snapshot but have
         // no representation in the VS buffer. Only trust a matching, acknowledged session.
-        if (_pendingPatch is not null) return true;
+        if (_pendingPatch is not null || _window.HasInspectorDraft) return true;
         // Reading a patch persists the active snapshot. Never advance the baseline
         // of a gesture that has not yet registered its Undo entry.
         if (_viewModel.IsUndoBatchActive && HasLiveChanges()) return true;

@@ -152,6 +152,12 @@ public partial class MainWindow : Window
     protected bool UsesHostDocumentBuffer => _documentPersistence == DesignerDocumentPersistence.HostBuffer;
     protected virtual Task<bool> ApplyHostDocumentAsync() => Task.FromResult(false);
     protected virtual Task SaveHostDocumentAsAsync() => ApplyHostDocumentAsync();
+    protected virtual bool CanLeaveHostEditor() => true;
+    // A collapsed category can still own an invalid draft. Only consider editors
+    // attached to the current Inspector, never an old row from a recycled view.
+    protected PropertyGridRowViewModel? PendingInspectorRow => DesignerPropertyInspector
+        .GetVisualDescendants().OfType<FormDesigner.Controls.PropertyGridTextEditor>()
+        .FirstOrDefault(editor => editor.HasPendingInput)?.Row;
     protected virtual bool HasChangesToConfirm() => VM.HasUnsavedWorkspaceChanges;
     protected virtual void ReloadHostDocument() { }
 
@@ -482,7 +488,7 @@ public partial class MainWindow : Window
             var revision = scope.Session.Revision;
             var snapshot = VM.CaptureLiveDocumentSnapshot();
             await SaveAppSettingsNowAsync();
-            return IsVisible && IsSaveDocumentCurrent(scope) && scope.Session.Revision == revision &&
+            return IsVisible && CanLeaveHostEditor() && IsSaveDocumentCurrent(scope) && scope.Session.Revision == revision &&
                 snapshot == VM.CaptureLiveDocumentSnapshot();
         }
         finally { _hostClosePending = false; }
@@ -10731,6 +10737,8 @@ public partial class MainWindow : Window
 
     protected async Task<bool> ConfirmDocumentChangeAsync(bool forReload)
     {
+        // Showing a modal first would move focus and commit the draft before Cancel.
+        if (UsesHostDocumentBuffer && !CanLeaveHostEditor()) return false;
         if (DataContext is not MainWindowViewModel || !HasChangesToConfirm())
             return true;
 

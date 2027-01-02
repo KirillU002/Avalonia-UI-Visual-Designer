@@ -25,6 +25,11 @@ public sealed partial class VsHostBridge
                 SetStatus("Копия недоступна. Активная форма не соответствует отключённому документу.");
                 return;
             }
+            if (_window.InspectorHint(_viewModel.IsPropertyEditorFocused) is { } hint)
+            {
+                SetStatus(hint);
+                return;
+            }
             if (_viewModel.IsUndoBatchActive || _viewModel.IsAxamlStructureBusy)
             {
                 SetStatus("Завершите редактирование перед созданием копии AXAML.");
@@ -39,7 +44,7 @@ public sealed partial class VsHostBridge
                 generation == _connectionGeneration && ReferenceEquals(document, _document) &&
                 ReferenceEquals(session, _viewModel.ActiveSession) && !session.IsDisposed &&
                 _viewModel.DocumentSessionId == _sessionId && session.Revision == revision &&
-                !_viewModel.IsUndoBatchActive && !_viewModel.IsAxamlStructureBusy &&
+                !_viewModel.IsUndoBatchActive && !_viewModel.IsAxamlStructureBusy && !_window.HasInspectorDraft &&
                 _viewModel.CaptureLiveDocumentSnapshot() == snapshot;
 
             // Never consult the file on disk or replay a patch to another host.
@@ -54,6 +59,7 @@ public sealed partial class VsHostBridge
                 return;
             }
 
+            _window.PrepareRecoveryPickerFocus();
             var folder = await picker.SelectFolderAsync("Выберите папку для отдельной копии активного AXAML в формате .txt");
             if (!IsCurrent())
             {
