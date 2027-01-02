@@ -60,6 +60,10 @@ public sealed class DesignerDocumentSession : IDisposable
     public event EventHandler? HistoryChanged;
     public event EventHandler? DirtyStateChanged;
 
+    // These callbacks can change nested document values without advancing Revision.
+    internal bool HasSnapshotObservers =>
+        HistoryChanged is not null || DirtyStateChanged is not null || DocumentChanged is not null;
+
     public void UpdateDocument(DesignerDocumentFileModel document, DesignerFormDocument? formDocument = null)
     {
         ThrowIfDisposed();

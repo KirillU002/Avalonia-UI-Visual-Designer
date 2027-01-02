@@ -31,7 +31,8 @@ internal static partial class Program
     {
         var failures = 0;
         foreach (var scenario in new[] { "Width", "Text", "Clamp", "UndoBeforeFrame", "TwoEdits", "SameBatch",
-                     "ChangeSelection", "Grid", "Border", "Form", "Invalid", "OtherProperty", "EscapeBeforeFrame", "BlurThenEscape" })
+                     "ChangeSelection", "Grid", "Border", "Form", "Invalid", "OtherProperty", "EscapeBeforeFrame", "BlurThenEscape",
+                     "SnapshotHistory", "SnapshotDirty", "SnapshotDocument", "SnapshotRoundTrip" })
         {
             try { CheckInspectorEditSurface(scenario); Console.WriteLine("PASS INSPECTOR_EDIT_" + scenario); }
             catch (Exception ex) { failures++; Console.Error.WriteLine($"FAIL INSPECTOR_EDIT_{scenario} {ex}"); }
@@ -54,7 +55,12 @@ internal static partial class Program
             if (scenario == "Clamp") item.X = document.DesignWidth - 95;
             if (scenario == "Border") document.Controls[2].Type = document.Controls[2].DescriptorId = "Border";
             if (scenario == "Text") document.Controls[3].Type = document.Controls[3].DescriptorId = "DataGrid";
+            bool snapshotScenario = scenario.StartsWith("Snapshot", StringComparison.Ordinal);
+            if (snapshotScenario)
+                document.StyleSourceValues = new() { ["Marker"] = "original" };
             vm.LoadDocumentJson(JsonSerializer.Serialize(document));
+            // Start the byte comparison from a workspace saved with the editor's normalized window settings.
+            if (snapshotScenario) vm.LoadDocumentJson(vm.ExportDocumentJson());
             var selected = Named4C(vm, "Item1");
             var neighbor = Named4C(vm, "Item0");
             var scheduled = typeof(MainWindow).GetField("_isDesignerRenderScheduled", BindingFlags.Instance | BindingFlags.NonPublic)!;
@@ -81,6 +87,55 @@ internal static partial class Program
             var index = ((Canvas)old.Parent!).Children.IndexOf(old);
             var before = vm.CaptureLiveDocumentSnapshot();
             var undo = vm.ActiveSession.UndoSnapshots.Count;
+            if (snapshotScenario)
+            {
+                var session = vm.ActiveSession;
+                var form = vm.ActiveFormDocument!;
+                // A one-shot subscriber can change nested data without another session revision.
+                void ChangeStyle(object? sender, EventArgs args)
+                {
+                    session.HistoryChanged -= ChangeStyle;
+                    session.DirtyStateChanged -= ChangeStyle;
+                    session.DocumentChanged -= ChangeStyle;
+                    session.Document.StyleSourceValues!["Marker"] = "changed";
+                }
+                if (scenario == "SnapshotHistory") session.HistoryChanged += ChangeStyle;
+                if (scenario == "SnapshotDirty") session.DirtyStateChanged += ChangeStyle;
+                if (scenario == "SnapshotDocument") session.DocumentChanged += ChangeStyle;
+
+                void CheckState(string expected, bool dirty)
+                {
+                    RequireCapability(session.CurrentSnapshot == expected && form.CurrentSnapshot == expected &&
+                        vm.CaptureLiveDocumentSnapshot() == expected && form.SavedSnapshot == before &&
+                        session.IsDirty == dirty && form.IsDirty == dirty, "History, live form and dirty state diverged");
+                }
+                CheckState(before, false);
+                Enter("Width", "122");
+                var committed = vm.CaptureLiveDocumentSnapshot();
+                CheckState(committed, true);
+                var marker = scenario == "SnapshotRoundTrip" ? "original" : "changed";
+                RequireCapability(JsonSerializer.Deserialize<DesignerDocumentFileModel>(committed)!.StyleSourceValues!["Marker"] == marker &&
+                    selected.Width == 122 && session.UndoSnapshots.Count == undo + 1 &&
+                    session.UndoSnapshots.Peek() == before && form.UndoSnapshots.Last() == before,
+                    "Enter lost the original snapshot or a change from a session callback");
+                if (scenario == "SnapshotRoundTrip")
+                {
+                    Flush();
+                    Enter("Width", "75");
+                    CheckState(before, false);
+                    RequireCapability(session.UndoSnapshots.Count == undo + 2 && session.UndoSnapshots.Peek() == committed,
+                        "Returning to the saved value merged two distinct edits");
+                    vm.UndoCommand.Execute(null);
+                    CheckState(committed, true);
+                }
+                vm.UndoCommand.Execute(null);
+                CheckState(before, false);
+                RequireCapability(session.RedoSnapshots.Peek() == committed && form.RedoSnapshots.Last() == committed,
+                    "Undo recorded a stale Redo snapshot");
+                vm.RedoCommand.Execute(null);
+                CheckState(committed, true);
+                return;
+            }
             if (scenario == "Invalid")
             {
                 var field = Field("Width");
